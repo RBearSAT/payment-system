@@ -253,6 +253,32 @@ OUTBOX_DIR=./outbox PORT=3004 cargo run -p settlement-app
 PORT=3001 cargo run -p payment-app
 ```
 
+## Tests
+
+```bash
+cargo test --workspace         # unit tests (CI runs these, plus fmt and clippy)
+python tests/regression.py     # end-to-end regression: about 220 checks, a few minutes
+```
+
+The regression test needs Docker, cargo and Python 3.9+ (no packages). It builds the
+workspace, then starts a **throwaway** stack: its own Postgres container, every service,
+and freshly generated keys. It never touches Compose or the cluster, and removes everything
+when it's done. It covers:
+
+- opening every account kind, and every validation rule and duplicate case;
+- every rail, the rails' limits, and every instruction and account status change;
+- the Settlement API (token, batch rules, concurrent claims) and each file format's
+  structure and totals;
+- skipped (frozen) accounts, a sealed number moved to another account, and a Settlement
+  app with the wrong private key;
+- the web pages and the hub;
+- that full numbers appear in none of the database, the HTTP responses or the logs; only in
+  the transaction files.
+
+It prints each check and exits non-zero if any fail. `--keep` keeps the logs, keys and
+outbox files for a look afterwards; `--no-build` skips the build. Postgres uses port 55433
+(`REGRESSION_DB_PORT` to change it), and the services use 18181 and 13100–13105.
+
 ## Where things go
 
 | To… | Edit |
@@ -277,6 +303,7 @@ PORT=3001 cargo run -p payment-app
 | Change one app's wording (labels, placeholders) | the `PAGES` settings in its `src/main.rs` |
 | Give an app pages of its own | add `src/pages.rs` + `templates/` and pass the routes to `webapp::run`. To extend the shared `base.html`, add an `askama.toml` with `[general] dirs = ["templates", "../../crates/common/templates"]` |
 | Change Kubernetes settings | `k8s/` |
+| Add an end-to-end check | `tests/regression.py` (one function per area; `check(name, condition)`) |
 
 ## Endpoints
 
