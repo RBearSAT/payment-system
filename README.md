@@ -14,7 +14,7 @@ A Payment Broker in front of a Postgres database, used by three web apps:
 
 | Service | Folder | Role |
 |---|---|---|
-| `broker` | `services/broker/` | JSON API. The only service that talks to the database. Will manage payment instructions (payments, transfers, disbursements). |
+| `broker` | `services/broker/` | JSON API. The only service that talks to the database. Manages payment instructions (payments, transfers, disbursements). |
 | `payment-app` | `services/payment-app/` | Web interface for payments. |
 | `transfer-app` | `services/transfer-app/` | Web interface for transfers. |
 | `account-app` | `services/account-app/` | Web interface for accounts. |
@@ -22,9 +22,45 @@ A Payment Broker in front of a Postgres database, used by three web apps:
 
 All of it is Rust (axum, sqlx, askama) in one Cargo workspace.
 
-**Current stage: connectivity.** Each web app's home page checks the full path
-(app → Broker → database) live and shows each hop as up or down, along with the pod
-names, versions and timings. The same check is available as JSON at `/status`.
+**Current stage:** the Broker stores and manages payment instructions (see below). Each web
+app's home page still shows the connectivity check: the full path (app → Broker → database),
+live, hop by hop, with pod names, versions and timings (also as JSON at `/status`).
+
+## Payment instructions
+
+Every instruction moves money from a **debtor** account (money comes from) to a
+**creditor** account (money goes to). `kind` says what it is:
+
+| Kind | Example |
+|---|---|
+| `payment` | A customer paying a merchant |
+| `transfer` | Moving money between two accounts |
+| `disbursement` | Paying money out: refunds, payroll, loan payouts |
+
+- **Amounts** are whole numbers of the currency's minor unit (`amount_minor: 12550` with
+  `currency: "USD"` is $125.50), so there's no floating-point rounding.
+- **Status:** every instruction starts `pending` and moves once to `completed`, `failed`
+  or `cancelled`. Final instructions can't change (409 Conflict).
+- **No delete.** Financial records are cancelled, never removed.
+- Rules live in `crates/common/src/instructions.rs` (shared with the web apps); the
+  database has matching CHECK constraints as a backstop.
+- The table is created by `services/broker/migrations/`, applied automatically when the
+  Broker starts.
+
+```bash
+# Create
+curl -X POST localhost:8080/instructions -H 'content-type: application/json' -d '{
+  "kind": "payment", "amount_minor": 12550, "currency": "USD",
+  "debtor_account": "ACC-1", "creditor_account": "MERCHANT-9", "reference": "Invoice 42"
+}'
+# List (newest first; all filters optional)
+curl 'localhost:8080/instructions?kind=payment&status=pending&limit=20'
+# Complete it
+curl -X PATCH localhost:8080/instructions/1 -H 'content-type: application/json' -d '{"status": "completed"}'
+```
+
+Errors are always JSON: `{"error": "..."}` with 400 (invalid input), 404, 409 (already final)
+or 503 (database unavailable).
 
 ## Run on Kubernetes (Rancher Desktop)
 
@@ -82,7 +118,9 @@ PORT=3001 cargo run -p payment-app
 
 | To… | Edit |
 |---|---|
-| Add a Broker endpoint | `services/broker/src/` |
+| Add a Broker endpoint | `services/broker/src/` (instructions: `instructions.rs`) |
+| Change the database schema | add a new file in `services/broker/migrations/` (never edit an applied one) |
+| Change instruction rules | `crates/common/src/instructions.rs` |
 | Change a type the Broker returns | `crates/common/src/broker.rs` (shared by the Broker and the apps) |
 | Call a new Broker endpoint from the apps | `crates/common/src/broker.rs` (`BrokerClient`) |
 | Change the shared page or styles | `crates/common/templates/`, `crates/common/static/style.css` |
@@ -98,6 +136,10 @@ PORT=3001 cargo run -p payment-app
 | GET | `/health` | Process is up (liveness and readiness probes) |
 | GET | `/health/db` | 200 if the database answers, 503 if not |
 | GET | `/status` | Broker identity plus a live database check (JSON; always 200) |
+| POST | `/instructions` | Create an instruction (body above); 201 |
+| GET | `/instructions` | List, newest first. Optional `?kind=`, `?status=`, `?limit=` (1–200, default 50) |
+| GET | `/instructions/{id}` | Fetch one |
+| PATCH | `/instructions/{id}` | `{"status": "completed" \| "failed" \| "cancelled"}`; only from `pending` |
 
 **Each web app** (port 3000 in the container)
 

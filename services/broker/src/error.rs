@@ -1,0 +1,64 @@
+use axum::{
+    Json,
+    http::StatusCode,
+    response::{IntoResponse, Response},
+};
+use serde::Serialize;
+
+/// One error type for every handler; becomes a JSON response: {"error": "..."}.
+pub enum AppError {
+    NotFound,
+    /// The request is invalid; the message is safe to show to users.
+    BadRequest(String),
+    /// The request is valid but conflicts with the current state (e.g. changing a
+    /// completed instruction).
+    Conflict(String),
+    Database(sqlx::Error),
+    /// Something that should never happen (e.g. an unknown value read from the database).
+    Internal(String),
+}
+
+impl From<sqlx::Error> for AppError {
+    fn from(e: sqlx::Error) -> Self {
+        match e {
+            sqlx::Error::RowNotFound => AppError::NotFound,
+            // A database CHECK caught something validation missed: still the caller's input.
+            sqlx::Error::Database(ref db) if db.is_check_violation() => {
+                AppError::BadRequest("the request breaks a data rule".into())
+            }
+            other => AppError::Database(other),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct ErrorBody {
+    error: String,
+}
+
+impl IntoResponse for AppError {
+    fn into_response(self) -> Response {
+        let (status, message) = match self {
+            AppError::NotFound => (StatusCode::NOT_FOUND, "not found".to_string()),
+            AppError::BadRequest(msg) => (StatusCode::BAD_REQUEST, msg),
+            AppError::Conflict(msg) => (StatusCode::CONFLICT, msg),
+            AppError::Database(e) => {
+                // Log the real error; don't leak database details to callers.
+                tracing::error!("database error: {e}");
+                match e {
+                    // Couldn't reach the database: temporary, worth retrying.
+                    sqlx::Error::PoolTimedOut | sqlx::Error::Io(_) | sqlx::Error::Tls(_) => (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "database unavailable".into(),
+                    ),
+                    _ => (StatusCode::INTERNAL_SERVER_ERROR, "internal error".into()),
+                }
+            }
+            AppError::Internal(msg) => {
+                tracing::error!("internal error: {msg}");
+                (StatusCode::INTERNAL_SERVER_ERROR, "internal error".into())
+            }
+        };
+        (status, Json(ErrorBody { error: message })).into_response()
+    }
+}

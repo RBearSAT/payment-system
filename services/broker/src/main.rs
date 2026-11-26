@@ -1,6 +1,9 @@
 //! Payment Broker: the only service that talks to the database. The web apps call its
-//! JSON API. For now it only reports its own health and its database connection; the
-//! payment-instruction endpoints (payments, transfers, disbursements) come next.
+//! JSON API to manage payment instructions (payments, transfers, disbursements; see
+//! `instructions.rs`), and it reports its own health and its database connection.
+
+mod error;
+mod instructions;
 
 use std::{
     env,
@@ -20,8 +23,8 @@ use sqlx::{
 };
 
 #[derive(Clone)]
-struct AppState {
-    db: PgPool,
+pub struct AppState {
+    pub db: PgPool,
     hostname: Arc<str>,
     /// Where we connect, without credentials, e.g. "db:5432/payments".
     db_target: Arc<str>,
@@ -48,6 +51,11 @@ async fn main() -> anyhow::Result<()> {
         .connect_lazy_with(options);
     tracing::info!("Broker starting, database at {db_target}");
 
+    // Apply any new files in ./migrations (embedded at compile time). If the database
+    // isn't reachable this fails and the Broker exits; Kubernetes restarts it.
+    sqlx::migrate!("./migrations").run(&db).await?;
+    tracing::info!("database migrations applied");
+
     let state = AppState {
         db,
         hostname: server::hostname().into(),
@@ -58,6 +66,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/health", get(|| async { "ok" }))
         .route("/health/db", get(health_db))
         .route("/status", get(status))
+        .merge(instructions::routes())
         .with_state(state);
 
     server::serve(router, server::port_from_env(8080)).await
