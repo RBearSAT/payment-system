@@ -22,10 +22,11 @@ A Payment Broker in front of a Postgres database, used by three web apps:
 
 All of it is Rust (axum, sqlx, askama) in one Cargo workspace.
 
-**Current stage:** the Broker stores and manages payment instructions (see below), and the
-**Payments app** has its first real page: a payment list with status tabs, a form to create
-payments, and Complete / Fail / Cancel buttons for pending ones. Transfers and Accounts don't
-have pages yet, so their `/` goes to the connectivity page.
+**Current stage:** the Broker stores and manages payment instructions (see below). The
+**Payments** and **Transfers** apps each have a list with status tabs, a form to create one,
+and Complete / Fail / Cancel buttons for pending ones. Both are the same shared page
+(`crates/common/src/instruction_pages.rs`) set up for their kind, and each only sees and
+changes its own kind. Accounts doesn't have pages yet, so its `/` goes to the connectivity page.
 
 Every app has a **Connectivity** page (`/connectivity`, linked in the header): the full path
 (app → Broker → database), checked live, hop by hop, with pod names, versions and timings
@@ -130,7 +131,9 @@ PORT=3001 cargo run -p payment-app
 | Call a new Broker endpoint from the apps | `crates/common/src/broker.rs` (`BrokerClient`) |
 | Change the shared layout, connectivity or error pages, or styles | `crates/common/templates/`, `crates/common/static/style.css` |
 | Change how amounts are typed or shown | `crates/common/src/money.rs` |
-| Add pages to one app | its `src/pages.rs` + `templates/` (see payment-app). To extend the shared `base.html`, add an `askama.toml` like payment-app's and pass the routes to `webapp::run` |
+| Change the payment / transfer pages (both at once) | `crates/common/src/instruction_pages.rs`, `crates/common/templates/instructions.html` |
+| Change one app's wording (labels, placeholders) | the `PAGES` settings in its `src/main.rs` |
+| Give an app pages of its own | add `src/pages.rs` + `templates/` and pass the routes to `webapp::run`. To extend the shared `base.html`, add an `askama.toml` with `[general] dirs = ["templates", "../../crates/common/templates"]` |
 | Change Kubernetes settings | `k8s/` |
 
 ## Endpoints
@@ -147,19 +150,21 @@ PORT=3001 cargo run -p payment-app
 | GET | `/instructions/{id}` | Fetch one |
 | PATCH | `/instructions/{id}` | `{"status": "completed" \| "failed" \| "cancelled"}`; only from `pending` |
 
-**Payments app** (http://payments.localhost)
+**Payments app** (http://payments.localhost) and **Transfers app** (http://transfers.localhost)
+
+Same pages; `{kind}` is `payments` or `transfers`.
 
 | Method | Path | What |
 |---|---|---|
-| GET | `/` | Payment list (`?status=pending` etc.) and the new-payment form |
-| POST | `/payments` | Create a payment, then redirect to the list |
-| POST | `/payments/{id}/status` | Complete / fail / cancel a pending payment, then redirect |
+| GET | `/` | List (`?status=pending` etc.) and the new-instruction form |
+| POST | `/{kind}` | Create one, then redirect to the list |
+| POST | `/{kind}/{id}/status` | Complete / fail / cancel a pending one, then redirect |
 
 **Every web app** (port 3000 in the container)
 
 | Method | Path | What |
 |---|---|---|
-| GET | `/connectivity` | Connectivity page (Transfers and Accounts also redirect `/` here) |
+| GET | `/connectivity` | Connectivity page (Accounts also redirects `/` here) |
 | GET | `/status` | The same check as JSON |
 | GET | `/health` | Process is up |
 | GET | `/static/style.css` | Stylesheet (compiled into the binary) |

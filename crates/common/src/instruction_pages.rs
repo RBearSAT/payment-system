@@ -1,13 +1,18 @@
-//! The Payments pages:
+//! A ready-made set of pages for one kind of payment instruction: a list with status
+//! tabs, a form to create one, and Complete / Fail / Cancel for pending ones.
 //!
-//! | Method | Path                     | What                                          |
-//! |--------|--------------------------|-----------------------------------------------|
-//! | GET    | `/`                      | Payment list (`?status=` tabs) + new-payment form |
-//! | POST   | `/payments`              | Create a payment, then back to the list       |
-//! | POST   | `/payments/{id}/status`  | Complete / fail / cancel a pending payment    |
+//! The Payments and Transfers apps are each this module plus an [`InstructionPages`]
+//! describing their kind and wording. For `slug = "transfers"` the routes are:
+//!
+//! | Method | Path                      | What                                               |
+//! |--------|---------------------------|----------------------------------------------------|
+//! | GET    | `/`                       | List (`?status=` tabs) + new-instruction form      |
+//! | POST   | `/transfers`              | Create one, then back to the list                  |
+//! | POST   | `/transfers/{id}/status`  | Complete / fail / cancel a pending one             |
 //!
 //! Every write ends in a redirect (Post/Redirect/Get), so refreshing the page never
 //! submits a form twice. A rejected form is re-shown with the user's input and the reason.
+//! An app only ever sees and changes instructions of its own kind.
 
 use askama::Template;
 use axum::{
@@ -17,37 +22,63 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
 };
-use common::{
+use serde::Deserialize;
+
+use crate::{
     broker::BrokerError,
     instructions::{Instruction, InstructionKind, InstructionStatus, NewInstruction},
     money,
     webapp::{AppContext, AppInfo, Notice, PageError, render},
 };
-use serde::Deserialize;
 
-/// How many payments the list shows (newest first).
+/// How many instructions the list shows (newest first).
 const LIST_LIMIT: i64 = 50;
 
-pub fn routes() -> Router<AppContext> {
+/// Which kind of instruction the pages manage, and how to talk about it.
+pub struct InstructionPages {
+    pub kind: InstructionKind,
+    /// Lowercase plural, used in URLs and sentences: "transfers".
+    pub slug: &'static str,
+    /// "Transfer": headings, buttons and messages ("Transfer #3 created.").
+    pub noun: &'static str,
+    /// "Transfers": page title.
+    pub plural: &'static str,
+    /// Labels and examples for the form's two account fields.
+    pub from_label: &'static str,
+    pub from_placeholder: &'static str,
+    pub to_label: &'static str,
+    pub to_placeholder: &'static str,
+    pub reference_placeholder: &'static str,
+}
+
+/// The routes for `pages`, to pass to [`crate::webapp::run`].
+pub fn routes(pages: &'static InstructionPages) -> Router<AppContext> {
     Router::new()
-        .route("/", get(list))
-        .route("/payments", post(create))
-        .route("/payments/{id}/status", post(change_status))
+        .route("/", get(move |State(ctx), Query(q)| list(pages, ctx, q)))
+        .route(
+            &format!("/{}", pages.slug),
+            post(move |State(ctx), Form(form)| create(pages, ctx, form)),
+        )
+        .route(
+            &format!("/{}/{{id}}/status", pages.slug),
+            post(move |State(ctx), Path(id), Form(form)| change_status(pages, ctx, id, form)),
+        )
 }
 
 // ---- View models: what the template shows ----
 
 #[derive(Template)]
-#[template(path = "payments.html")]
-struct PaymentsPage {
+#[template(path = "instructions.html")]
+struct ListPage {
     app: &'static AppInfo,
+    pages: &'static InstructionPages,
     tabs: Vec<Tab>,
     filter: Option<InstructionStatus>,
-    payments: Vec<PaymentRow>,
+    rows: Vec<Row>,
     limit: i64,
     notice: Option<Notice>,
-    /// Values for the new-payment form (refilled after a rejected submit).
-    form: PaymentForm,
+    /// Values for the new-instruction form (refilled after a rejected submit).
+    form: NewForm,
     form_error: Option<String>,
 }
 
@@ -57,8 +88,8 @@ struct Tab {
     active: bool,
 }
 
-/// One payment, formatted for display.
-struct PaymentRow {
+/// One instruction, formatted for display.
+struct Row {
     id: i64,
     created: String,
     from: String,
@@ -70,7 +101,7 @@ struct PaymentRow {
     pending: bool,
 }
 
-impl From<Instruction> for PaymentRow {
+impl From<Instruction> for Row {
     fn from(i: Instruction) -> Self {
         Self {
             id: i.id,
@@ -112,28 +143,30 @@ fn list_url(filter: Option<InstructionStatus>) -> String {
     }
 }
 
-/// Fetch the payments and render the list page.
+/// Fetch this kind's instructions and render the list page.
 async fn list_page(
+    pages: &'static InstructionPages,
     ctx: &AppContext,
     filter: Option<InstructionStatus>,
     notice: Option<Notice>,
-    form: PaymentForm,
+    form: NewForm,
     form_error: Option<String>,
 ) -> Result<Response, PageError> {
-    let payments = ctx
+    let instructions = ctx
         .broker
-        .list_instructions(Some(InstructionKind::Payment), filter, LIST_LIMIT)
+        .list_instructions(Some(pages.kind), filter, LIST_LIMIT)
         .await?;
     let status = if form_error.is_some() || notice.as_ref().is_some_and(|n| n.is_error) {
         StatusCode::BAD_REQUEST
     } else {
         StatusCode::OK
     };
-    let page = render(PaymentsPage {
+    let page = render(ListPage {
         app: ctx.app,
+        pages,
         tabs: tabs(filter),
         filter,
-        payments: payments.into_iter().map(PaymentRow::from).collect(),
+        rows: instructions.into_iter().map(Row::from).collect(),
         limit: LIST_LIMIT,
         notice,
         form,
@@ -155,7 +188,7 @@ fn parse_filter(raw: Option<&str>) -> Result<Option<InstructionStatus>, PageErro
 #[derive(Deserialize)]
 struct ListQuery {
     status: Option<String>,
-    /// Set after a create: show "Payment #N created."
+    /// Set after a create: show "<Noun> #N created."
     created: Option<i64>,
     /// Set after a status change, together with `to`.
     changed: Option<i64>,
@@ -163,26 +196,30 @@ struct ListQuery {
 }
 
 async fn list(
-    State(ctx): State<AppContext>,
-    Query(q): Query<ListQuery>,
+    pages: &'static InstructionPages,
+    ctx: AppContext,
+    q: ListQuery,
 ) -> Result<Response, PageError> {
     let filter = parse_filter(q.status.as_deref())?;
     // Only fixed wording plus parsed numbers/statuses, so nothing in the URL is echoed raw.
     let notice = match (q.created, q.changed, q.to.as_deref().map(str::parse)) {
-        (Some(id), _, _) => Some(Notice::info(format!("Payment #{id} created."))),
+        (Some(id), _, _) => Some(Notice::info(format!("{} #{id} created.", pages.noun))),
         (_, Some(id), Some(Ok(status))) => {
             let status: InstructionStatus = status;
-            Some(Notice::info(format!("Payment #{id} is now {status}.")))
+            Some(Notice::info(format!(
+                "{} #{id} is now {status}.",
+                pages.noun
+            )))
         }
         _ => None,
     };
-    list_page(&ctx, filter, notice, PaymentForm::default(), None).await
+    list_page(pages, &ctx, filter, notice, NewForm::default(), None).await
 }
 
-// ---- POST /payments ----
+// ---- POST /{slug} ----
 
 #[derive(Deserialize)]
-pub struct PaymentForm {
+struct NewForm {
     #[serde(default)]
     amount: String,
     #[serde(default)]
@@ -195,7 +232,7 @@ pub struct PaymentForm {
     reference: String,
 }
 
-impl Default for PaymentForm {
+impl Default for NewForm {
     fn default() -> Self {
         Self {
             amount: String::new(),
@@ -207,13 +244,13 @@ impl Default for PaymentForm {
     }
 }
 
-impl PaymentForm {
+impl NewForm {
     /// Turn the form into a validated instruction, using the same rules as the Broker.
-    fn to_instruction(&self) -> Result<NewInstruction, String> {
+    fn to_instruction(&self, kind: InstructionKind) -> Result<NewInstruction, String> {
         let currency = self.currency.trim().to_ascii_uppercase();
         let amount_minor = money::parse_amount(&self.amount, &currency)?;
         NewInstruction {
-            kind: InstructionKind::Payment,
+            kind,
             amount_minor,
             currency,
             debtor_account: self.debtor_account.clone(),
@@ -225,24 +262,27 @@ impl PaymentForm {
 }
 
 async fn create(
-    State(ctx): State<AppContext>,
-    Form(form): Form<PaymentForm>,
+    pages: &'static InstructionPages,
+    ctx: AppContext,
+    form: NewForm,
 ) -> Result<Response, PageError> {
-    let new = match form.to_instruction() {
+    let new = match form.to_instruction(pages.kind) {
         Ok(new) => new,
-        Err(msg) => return list_page(&ctx, None, None, form, Some(capitalize(&msg))).await,
+        Err(msg) => {
+            return list_page(pages, &ctx, None, None, form, Some(capitalize(&msg))).await;
+        }
     };
     match ctx.broker.create_instruction(&new).await {
-        Ok(payment) => Ok(Redirect::to(&format!("/?created={}", payment.id)).into_response()),
+        Ok(created) => Ok(Redirect::to(&format!("/?created={}", created.id)).into_response()),
         // Our checks passed but the Broker still refused: show its reason on the form.
         Err(BrokerError::Rejected(msg)) => {
-            list_page(&ctx, None, None, form, Some(capitalize(&msg))).await
+            list_page(pages, &ctx, None, None, form, Some(capitalize(&msg))).await
         }
         Err(e) => Err(e.into()),
     }
 }
 
-// ---- POST /payments/{id}/status ----
+// ---- POST /{slug}/{id}/status ----
 
 #[derive(Deserialize)]
 struct StatusForm {
@@ -253,16 +293,17 @@ struct StatusForm {
 }
 
 async fn change_status(
-    State(ctx): State<AppContext>,
-    Path(id): Path<i64>,
-    Form(form): Form<StatusForm>,
+    pages: &'static InstructionPages,
+    ctx: AppContext,
+    id: i64,
+    form: StatusForm,
 ) -> Result<Response, PageError> {
     let filter = parse_filter(Some(&form.filter))?;
     let next: InstructionStatus = form.status.parse().map_err(PageError::BadRequest)?;
 
-    // Make sure it's a payment: this app shouldn't change transfers or disbursements.
+    // Only this app's kind: the Payments app mustn't change a transfer, and vice versa.
     let current = ctx.broker.get_instruction(id).await?;
-    if current.kind != InstructionKind::Payment {
+    if current.kind != pages.kind {
         return Err(PageError::NotFound);
     }
 
@@ -277,13 +318,13 @@ async fn change_status(
             let latest = ctx.broker.get_instruction(id).await?;
             let notice = if latest.status.is_final() {
                 Notice::error(format!(
-                    "Payment #{id} is already {} and can't be changed.",
-                    latest.status
+                    "{} #{id} is already {} and can't be changed.",
+                    pages.noun, latest.status
                 ))
             } else {
                 Notice::error(capitalize(&msg))
             };
-            list_page(&ctx, filter, Some(notice), PaymentForm::default(), None).await
+            list_page(pages, &ctx, filter, Some(notice), NewForm::default(), None).await
         }
         Err(e) => Err(e.into()),
     }

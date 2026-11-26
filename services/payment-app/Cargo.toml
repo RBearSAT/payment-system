@@ -9,6 +9,3 @@ publish.workspace = true
 common.workspace = true
 anyhow.workspace = true
 tokio.workspace = true
-askama.workspace = true
-axum.workspace = true
-serde.workspace = true

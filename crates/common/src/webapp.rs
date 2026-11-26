@@ -5,9 +5,11 @@
 //! stylesheet, `/health`, error pages and security headers. Each app passes in its own
 //! pages as a [`Router<AppContext>`] when it calls [`run`].
 //!
-//! An app's own templates can extend the shared layout with `{% extends "base.html" %}`
-//! once its `askama.toml` lists `crates/common/templates` (see payment-app). The page
-//! struct then needs an `app: &'static AppInfo` field for the header.
+//! For a list of one instruction kind, use [`crate::instruction_pages`] (as the Payments
+//! and Transfers apps do). For pages of its own, an app's templates can extend the shared
+//! layout with `{% extends "base.html" %}` once the app has an `askama.toml` containing
+//! `[general] dirs = ["templates", "../../crates/common/templates"]`. The page struct
+//! then needs an `app: &'static AppInfo` field for the header.
 
 use std::{
     env,

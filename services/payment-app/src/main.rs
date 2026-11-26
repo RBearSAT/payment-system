@@ -1,10 +1,12 @@
 //! Payments web app. It talks only to the Payment Broker, never to the database.
-//! Pages are in `pages.rs`; the header, connectivity page and error pages come from
-//! the shared shell in `common::webapp`.
+//! Its pages are the shared instruction pages (`common::instruction_pages`) set up for
+//! payments; the header, connectivity and error pages come from `common::webapp`.
 
-mod pages;
-
-use common::webapp::{self, AppInfo, NavLink};
+use common::{
+    instruction_pages::{self, InstructionPages},
+    instructions::InstructionKind,
+    webapp::{self, AppInfo, NavLink},
+};
 
 static APP: AppInfo = AppInfo {
     name: "Payments",
@@ -16,7 +18,19 @@ static APP: AppInfo = AppInfo {
     }],
 };
 
+static PAGES: InstructionPages = InstructionPages {
+    kind: InstructionKind::Payment,
+    slug: "payments",
+    noun: "Payment",
+    plural: "Payments",
+    from_label: "From account",
+    from_placeholder: "e.g. CUST-1001",
+    to_label: "To account",
+    to_placeholder: "e.g. MERCHANT-9",
+    reference_placeholder: "e.g. Invoice 42",
+};
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    webapp::run(&APP, pages::routes()).await
+    webapp::run(&APP, instruction_pages::routes(&PAGES)).await
 }
