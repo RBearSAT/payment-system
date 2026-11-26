@@ -18,7 +18,8 @@ RUN --mount=type=cache,id=paysys-cargo-registry,target=/usr/local/cargo/registry
 
 # ---- Runtime stage: small image with just the binary ----
 FROM debian:bookworm-slim
-RUN useradd --system --uid 10001 app     # The Settlement app's outbox; a fresh volume mounted here takes this ownership.
+# /outbox is the Settlement app's outbox; a fresh volume mounted there takes this ownership.
+RUN useradd --system --uid 10001 app \
     && mkdir /outbox && chown app /outbox && chmod 700 /outbox
 COPY --from=build /usr/local/bin/service /usr/local/bin/service
 USER app
