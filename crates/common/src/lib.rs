@@ -7,8 +7,6 @@
 //! - [`instructions`]: payment instructions (payments, transfers, disbursements) and their rules.
 //! - [`instruction_pages`]: ready-made list / create / status pages for one instruction kind.
 //! - [`money`]: parsing and formatting amounts with each currency's decimals.
-//! - [`routing_directory`]: the Federal Reserve's directory of US routing numbers and
-//!   their banks.
 //! - [`sensitive`]: [`sensitive::Sensitive`] for plain-text numbers, and masking.
 //! - [`settlement`]: what the Broker and the Settlement app exchange to write
 //!   transaction files.
@@ -54,7 +52,6 @@ pub mod broker;
 pub mod instruction_pages;
 pub mod instructions;
 pub mod money;
-pub mod routing_directory;
 pub mod sensitive;
 pub mod server;
 pub mod settlement;
