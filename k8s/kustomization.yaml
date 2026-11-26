@@ -17,6 +17,7 @@ resources:
   - payment-app.yaml
   - transfer-app.yaml
   - account-app.yaml
+  - money-app.yaml
   - ingress.yaml
 
 # Database credentials come from k8s/secrets.env (git-ignored; copy secrets.env.example).

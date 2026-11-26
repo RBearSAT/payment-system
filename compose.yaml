@@ -1,20 +1,38 @@
 # Builds the images Kubernetes runs (`docker compose build`), and can also run the whole
 # system locally without Kubernetes (`docker compose up -d`).
 #
-#   browser -> payment-app / transfer-app / account-app -> broker -> db
+#   browser -> money-app (hub) / payment-app / transfer-app / account-app -> broker -> db
 #
-# Only the three web apps publish ports. The Broker and Postgres are reachable only on
+# Only the four web apps publish ports. The Broker and Postgres are reachable only on
 # the private Compose network, by service name.
 
 x-app: &web-app
   restart: unless-stopped
   environment:
     BROKER_URL: http://broker:8080
+    HUB_URL: http://localhost:${MONEY_PORT:-8000}
     RUST_LOG: ${RUST_LOG:-info}
   depends_on:
     - broker
 
 services:
+  money-app:
+    build: { context: ., args: { SERVICE: money-app } }
+    image: paysys-money-app:latest
+    restart: unless-stopped
+    ports: ["${MONEY_PORT:-8000}:3000"]
+    environment:
+      BROKER_URL: http://broker:8080
+      PAYMENTS_URL: http://localhost:${PAYMENTS_PORT:-8001}
+      TRANSFERS_URL: http://localhost:${TRANSFERS_PORT:-8002}
+      ACCOUNTS_URL: http://localhost:${ACCOUNTS_PORT:-8003}
+      PAYMENTS_INTERNAL_URL: http://payment-app:3000
+      TRANSFERS_INTERNAL_URL: http://transfer-app:3000
+      ACCOUNTS_INTERNAL_URL: http://account-app:3000
+      RUST_LOG: ${RUST_LOG:-info}
+    depends_on:
+      - broker
+
   payment-app:
     <<: *web-app
     build: { context: ., args: { SERVICE: payment-app } }

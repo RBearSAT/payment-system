@@ -1,0 +1,22 @@
+//! Money: the hub. One page linking the Payments, Transfers and Accounts apps, with each
+//! one's live status and headline numbers, plus the Broker and database status.
+//! Like every web app it talks only to the Broker (and checks the apps' /health).
+
+mod hub;
+
+use common::webapp::{self, AppInfo, NavLink};
+
+static APP: AppInfo = AppInfo {
+    name: "Money",
+    slug: "money",
+    description: "Every part of the Payment System in one place.",
+    nav: &[NavLink {
+        label: "Overview",
+        href: "/",
+    }],
+};
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    webapp::run(&APP, hub::routes()?).await
+}

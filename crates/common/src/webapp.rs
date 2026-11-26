@@ -62,11 +62,23 @@ pub struct AppContext {
 /// Set once in `run`, so error pages (which have no request state) can show the header.
 static CURRENT_APP: OnceLock<&'static AppInfo> = OnceLock::new();
 
+/// Where the header's "Payment System" link goes: the Money hub. From HUB_URL; when it's
+/// unset (as in the hub itself) the link goes to this app's own home page.
+static HUB_URL: OnceLock<String> = OnceLock::new();
+
+/// The Money hub's address, for the shared header.
+pub fn hub_url() -> &'static str {
+    HUB_URL.get().map(String::as_str).unwrap_or("/")
+}
+
 /// Start a web app with its own `pages` merged in. Reads BROKER_URL (default
 /// http://localhost:8080) and PORT (default 3000).
 pub async fn run(app: &'static AppInfo, pages: Router<AppContext>) -> anyhow::Result<()> {
     server::init_tracing();
     CURRENT_APP.set(app).ok();
+    if let Ok(url) = env::var("HUB_URL") {
+        HUB_URL.set(url).ok();
+    }
 
     // In Kubernetes and Compose this is http://broker:8080 (the service name).
     let broker_url = env::var("BROKER_URL").unwrap_or_else(|_| "http://localhost:8080".into());

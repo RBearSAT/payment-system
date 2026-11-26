@@ -1,0 +1,15 @@
+[package]
+name = "money-app"
+description = "Money: the hub page linking every component, with live status and headline numbers."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+common.workspace = true
+anyhow.workspace = true
+askama.workspace = true
+axum.workspace = true
+reqwest.workspace = true
+tokio.workspace = true
+tracing.workspace = true

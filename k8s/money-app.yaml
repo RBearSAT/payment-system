@@ -1,0 +1,61 @@
+# Money: the hub page linking every component. Public through the Ingress
+# (money.localhost); talks to the Broker and checks each app's /health.
+apiVersion: v1
+kind: Service
+metadata:
+  name: money-app
+spec:
+  selector:
+    app.kubernetes.io/name: money-app
+  ports:
+    - name: http
+      port: 3000
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: money-app
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: money-app
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: money-app
+    spec:
+      containers:
+        - name: money-app
+          image: paysys-money-app:latest
+          imagePullPolicy: Never
+          env:
+            - name: BROKER_URL
+              value: http://broker:8080
+            # Links the browser follows (through the Ingress)...
+            - name: PAYMENTS_URL
+              value: http://payments.localhost
+            - name: TRANSFERS_URL
+              value: http://transfers.localhost
+            - name: ACCOUNTS_URL
+              value: http://accounts.localhost
+            # ...and where the hub checks each app is up (inside the cluster).
+            - name: PAYMENTS_INTERNAL_URL
+              value: http://payment-app:3000
+            - name: TRANSFERS_INTERNAL_URL
+              value: http://transfer-app:3000
+            - name: ACCOUNTS_INTERNAL_URL
+              value: http://account-app:3000
+            - name: RUST_LOG
+              value: info
+          ports:
+            - name: http
+              containerPort: 3000
+          readinessProbe:
+            httpGet: { path: /health, port: http }
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: { path: /health, port: http }
+            periodSeconds: 20
+          resources:
+            requests: { cpu: 50m, memory: 32Mi }

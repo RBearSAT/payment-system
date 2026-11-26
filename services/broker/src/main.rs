@@ -7,6 +7,7 @@ mod account_checks;
 mod accounts;
 mod error;
 mod instructions;
+mod summary;
 
 use std::{
     env,
@@ -71,6 +72,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/status", get(status))
         .merge(instructions::routes())
         .merge(accounts::routes())
+        .merge(summary::routes())
         .with_state(state);
 
     server::serve(router, server::port_from_env(8080)).await

@@ -1,6 +1,7 @@
 # Payment System
 
-A Payment Broker in front of a Postgres database, used by three web apps:
+A Payment Broker in front of a Postgres database, used by three web apps, with a hub page
+(**Money**, http://money.localhost) that links them all:
 
 ```
                  ┌──────────────┐
@@ -18,9 +19,16 @@ A Payment Broker in front of a Postgres database, used by three web apps:
 | `payment-app` | `services/payment-app/` | Web interface for payments. |
 | `transfer-app` | `services/transfer-app/` | Web interface for transfers. |
 | `account-app` | `services/account-app/` | Web interface for accounts. |
+| `money-app` | `services/money-app/` | **Money**, the hub: links every component with its live status and headline numbers. |
 | `common` | `crates/common/` | Shared code: server setup, the Broker client and its API types, and the web app shell. |
 
 All of it is Rust (axum, sqlx, askama) in one Cargo workspace.
+
+**Start at Money** (http://money.localhost). It has a card for Payments, Transfers and
+Accounts, each with an up/down indicator, headline numbers (pending/completed counts and
+completed volume per currency, or account counts by status) and a link to open it, plus the
+Broker and database status. Every app's "Payment System" header link leads back to it. If
+the Broker is down the hub still loads, just without numbers.
 
 **Current stage:** the Broker stores and manages payment instructions (see below). The
 **Payments** and **Transfers** apps each have a list with status tabs, a form to create one,
@@ -98,11 +106,12 @@ curl -X PATCH localhost:8080/accounts/1 -H 'content-type: application/json' -d '
 cp k8s/secrets.env.example k8s/secrets.env   # first time only; then set a password
 docker compose build                         # the cluster uses these locally built images
 kubectl apply -k k8s/                        # create / update everything
-kubectl -n payment-system get pods           # all five should be Running
+kubectl -n payment-system get pods           # all six should be Running
 ```
 
 Then open:
 
+- http://money.localhost (the hub)
 - http://payments.localhost
 - http://transfers.localhost
 - http://accounts.localhost
@@ -132,7 +141,7 @@ cp .env.example .env    # then set a password
 docker compose up -d --build
 ```
 
-The apps are then at http://localhost:8001 (payments), :8002 (transfers) and :8003 (accounts).
+The apps are then at http://localhost:8000 (Money hub), :8001 (payments), :8002 (transfers) and :8003 (accounts).
 
 ## Run a service with `cargo run`
 
@@ -154,6 +163,7 @@ PORT=3001 cargo run -p payment-app
 | Change account rules | `crates/common/src/accounts.rs` (Broker side: `services/broker/src/accounts.rs`) |
 | Change which accounts an instruction may use | `services/broker/src/account_checks.rs` |
 | Change the Accounts page | `services/account-app/src/pages.rs`, `services/account-app/templates/accounts.html` |
+| Change the hub | `services/money-app/src/hub.rs`, `services/money-app/templates/hub.html`; its numbers come from `services/broker/src/summary.rs` |
 | Change a type the Broker returns | `crates/common/src/broker.rs` (shared by the Broker and the apps) |
 | Call a new Broker endpoint from the apps | `crates/common/src/broker.rs` (`BrokerClient`) |
 | Change the shared layout, connectivity or error pages, or styles | `crates/common/templates/`, `crates/common/static/style.css` |
@@ -179,6 +189,7 @@ PORT=3001 cargo run -p payment-app
 | POST | `/accounts` | Open an account `{"number", "name", "currency"}`; 201, or 409 if the number exists |
 | GET | `/accounts` | List, newest first. Optional `?status=`, `?limit=` (1–200, default 50) |
 | GET | `/accounts/{id}` | Fetch one |
+| GET | `/summary` | Counts of instructions (by kind and status) and accounts (by status), plus completed volume per kind and currency; used by the hub |
 | PATCH | `/accounts/{id}` | `{"status": "active" \| "frozen" \| "closed"}`; follows the lifecycle above |
 
 **Payments app** (http://payments.localhost) and **Transfers app** (http://transfers.localhost)
@@ -190,6 +201,16 @@ Same pages; `{kind}` is `payments` or `transfers`.
 | GET | `/` | List (`?status=pending` etc.) and the new-instruction form |
 | POST | `/{kind}` | Create one, then redirect to the list |
 | POST | `/{kind}/{id}/status` | Complete / fail / cancel a pending one, then redirect |
+
+**Money hub** (http://money.localhost)
+
+| Method | Path | What |
+|---|---|---|
+| GET | `/` | The hub page |
+
+Settings: `PAYMENTS_URL` / `TRANSFERS_URL` / `ACCOUNTS_URL` (links the browser follows) and
+`PAYMENTS_INTERNAL_URL` etc. (where the hub checks `/health`); defaults suit Kubernetes. The
+other apps' `HUB_URL` sets where their header link points.
 
 **Accounts app** (http://accounts.localhost)
 

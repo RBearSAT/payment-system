@@ -192,3 +192,43 @@ button.danger-solid { background: var(--down); border-color: var(--down); }
 @media (max-width: 720px) {
   .accounts-form { grid-template-columns: 1fr; }
 }
+
+/* ---- Money hub ---- */
+.theme-money { --accent: #4a5bd4; }
+@media (prefers-color-scheme: dark) { .theme-money { --accent: #8f9cf2; } }
+
+.hub-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; margin-top: 20px; }
+.hub-card {
+  display: flex; flex-direction: column; gap: 10px; min-width: 0;
+  padding: 16px; border-radius: 8px; text-decoration: none; color: var(--text);
+  background: var(--card); border: 1px solid var(--border); border-top: 4px solid var(--accent);
+}
+.hub-card:hover, .hub-card:focus-visible { border-color: var(--accent); }
+.hub-card p { margin: 0; }
+.hub-card-head { display: flex; align-items: center; gap: 8px; }
+.hub-card-head h2 { color: var(--accent); }
+.hub-health { margin-left: auto; display: inline-flex; align-items: center; gap: 6px; font-size: 0.8rem; color: var(--muted); }
+.hub-health.ok { color: var(--ok); }
+.hub-health.down { color: var(--down); }
+.hub-stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin: 4px 0 0; }
+.hub-stats div { display: flex; flex-direction: column-reverse; }
+.hub-stats dd { font-size: 1.4rem; font-weight: 600; font-variant-numeric: tabular-nums; }
+.hub-stats dt { font-size: 0.75rem; }
+.hub-volume { font-size: 0.85rem; overflow-wrap: anywhere; }
+.hub-volume strong { font-variant-numeric: tabular-nums; }
+.hub-open { margin-top: auto; color: var(--accent); font-weight: 600; font-size: 0.9rem; }
+
+.hub-section { margin: 28px 0 10px; }
+.hub-system {
+  display: flex; flex-wrap: wrap; gap: 10px 24px; align-items: center;
+  padding: 12px 16px; background: var(--card); border: 1px solid var(--border); border-radius: 8px;
+}
+.hub-system-item { display: inline-flex; align-items: center; gap: 8px; font-size: 0.9rem; min-width: 0; }
+.hub-system-item.ok .dot { background: var(--ok); }
+.hub-system-item.down .dot { background: var(--down); }
+.hub-system-link { margin-left: auto; font-size: 0.9rem; }
+
+@media (max-width: 860px) {
+  .hub-grid { grid-template-columns: 1fr; }
+  .hub-system-link { margin-left: 0; }
+}

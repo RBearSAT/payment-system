@@ -8,6 +8,10 @@
 //! - [`money`]: parsing and formatting amounts with each currency's decimals.
 //! - [`webapp`]: the web app shell the Payment, Transfer and Account apps run on.
 
+// Lets shared templates call `common::…` functions even when they're compiled inside
+// this crate (e.g. base.html's `common::webapp::hub_url()`).
+extern crate self as common;
+
 /// Generates Display and FromStr for a status-like enum from its `ALL` list and `as_str`,
 /// so each name is written once. Defined before the modules so they can all use it.
 macro_rules! string_enum {

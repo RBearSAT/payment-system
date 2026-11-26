@@ -8,7 +8,7 @@
 </head>
 <body class="theme-{{ app.slug }}">
   <header>
-    <a class="brand" href="/">Payment System</a>
+    <a class="brand" href="{{ common::webapp::hub_url() }}" title="Money: all components">Payment System</a>
     <span class="app-badge">{{ app.name }}</span>
     <nav>
       {% for link in app.nav %}<a href="{{ link.href }}">{{ link.label }}</a>{% endfor %}

@@ -1,0 +1,249 @@
+//! The hub page (`GET /`).
+//!
+//! Each component card needs two addresses: the **public** one the browser opens (e.g.
+//! http://payments.localhost) and the **internal** one the hub uses to check it's up
+//! (e.g. http://payment-app:3000 inside the cluster). Both come from environment
+//! variables, with defaults for Kubernetes:
+//!
+//! | Component | Public link (`*_URL`)        | Health check (`*_INTERNAL_URL`) |
+//! |-----------|------------------------------|---------------------------------|
+//! | Payments  | `http://payments.localhost`  | `http://payment-app:3000`       |
+//! | Transfers | `http://transfers.localhost` | `http://transfer-app:3000`      |
+//! | Accounts  | `http://accounts.localhost`  | `http://account-app:3000`       |
+//!
+//! Everything is fetched in parallel, and each part degrades on its own: if the Broker is
+//! down the cards still show and link, just without numbers.
+
+use std::{
+    env,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use askama::Template;
+use axum::{Router, extract::State, response::Html, routing::get};
+use common::{
+    accounts::AccountStatus,
+    broker::{BrokerStatus, Summary},
+    instructions::{InstructionKind, InstructionStatus},
+    money,
+    webapp::{AppContext, AppInfo, PageError, render},
+};
+
+/// One component the hub links to.
+struct Component {
+    name: &'static str,
+    /// CSS theme, so each card has its app's colour.
+    slug: &'static str,
+    description: &'static str,
+    public_url: String,
+    health_url: String,
+    /// What the card's numbers are about.
+    shows: Shows,
+}
+
+enum Shows {
+    Instructions(InstructionKind),
+    Accounts,
+}
+
+struct Hub {
+    components: Vec<Component>,
+    http: reqwest::Client,
+}
+
+pub fn routes() -> anyhow::Result<Router<AppContext>> {
+    let setting = |name: &str, default: &str| env::var(name).unwrap_or_else(|_| default.into());
+    let component =
+        |name, slug, description, prefix: &str, public: &str, internal: &str, shows| Component {
+            name,
+            slug,
+            description,
+            public_url: setting(&format!("{prefix}_URL"), public),
+            health_url: format!(
+                "{}/health",
+                setting(&format!("{prefix}_INTERNAL_URL"), internal).trim_end_matches('/')
+            ),
+            shows,
+        };
+    let hub = Arc::new(Hub {
+        components: vec![
+            component(
+                "Payments",
+                "payments",
+                "Create and track payments.",
+                "PAYMENTS",
+                "http://payments.localhost",
+                "http://payment-app:3000",
+                Shows::Instructions(InstructionKind::Payment),
+            ),
+            component(
+                "Transfers",
+                "transfers",
+                "Move money between accounts.",
+                "TRANSFERS",
+                "http://transfers.localhost",
+                "http://transfer-app:3000",
+                Shows::Instructions(InstructionKind::Transfer),
+            ),
+            component(
+                "Accounts",
+                "accounts",
+                "Open and manage accounts.",
+                "ACCOUNTS",
+                "http://accounts.localhost",
+                "http://account-app:3000",
+                Shows::Accounts,
+            ),
+        ],
+        http: reqwest::Client::builder()
+            .timeout(Duration::from_secs(2))
+            .build()?,
+    });
+    for c in &hub.components {
+        tracing::info!(
+            "hub links {} at {} (health: {})",
+            c.name,
+            c.public_url,
+            c.health_url
+        );
+    }
+    Ok(Router::new().route("/", get(move |State(ctx)| page(hub.clone(), ctx))))
+}
+
+// ---- View model ----
+
+#[derive(Template)]
+#[template(path = "hub.html")]
+struct HubPage {
+    app: &'static AppInfo,
+    cards: Vec<Card>,
+    broker: Option<BrokerStatus>,
+    /// Set when the Broker couldn't give us numbers.
+    broker_error: Option<String>,
+}
+
+struct Card {
+    name: &'static str,
+    slug: &'static str,
+    description: &'static str,
+    url: String,
+    up: bool,
+    /// e.g. "Up · 3 ms" or "Not responding".
+    health: String,
+    /// Headline numbers, e.g. ("Pending", "2"). Empty when the Broker is unavailable.
+    stats: Vec<(&'static str, String)>,
+    /// Completed volume per currency, e.g. "1,234.50 USD".
+    volumes: Vec<String>,
+}
+
+async fn page(hub: Arc<Hub>, ctx: AppContext) -> Result<Html<String>, PageError> {
+    // Ask everything at once: three health checks, the Broker's numbers and its status.
+    let [payments, transfers, accounts] = &hub.components[..] else {
+        unreachable!("the hub has exactly three components")
+    };
+    let (h1, h2, h3, summary, status) = tokio::join!(
+        health(&hub.http, &payments.health_url),
+        health(&hub.http, &transfers.health_url),
+        health(&hub.http, &accounts.health_url),
+        ctx.broker.summary(),
+        ctx.broker.status(),
+    );
+
+    let (summary, broker_error) = match summary {
+        Ok(s) => (Some(s), None),
+        Err(e) => {
+            tracing::warn!("hub couldn't load the summary: {e}");
+            (
+                None,
+                Some("The Payment Broker isn't responding, so numbers aren't shown.".into()),
+            )
+        }
+    };
+
+    let cards = hub
+        .components
+        .iter()
+        .zip([h1, h2, h3])
+        .map(|(c, h)| card(c, h, summary.as_ref()))
+        .collect();
+
+    render(HubPage {
+        app: ctx.app,
+        cards,
+        broker: status.ok(),
+        broker_error,
+    })
+}
+
+fn card(c: &Component, health: Option<Duration>, summary: Option<&Summary>) -> Card {
+    let (stats, volumes) = match (summary, &c.shows) {
+        (Some(s), Shows::Instructions(kind)) => (
+            vec![
+                (
+                    "Pending",
+                    s.count(*kind, InstructionStatus::Pending).to_string(),
+                ),
+                (
+                    "Completed",
+                    s.count(*kind, InstructionStatus::Completed).to_string(),
+                ),
+                (
+                    "Failed / cancelled",
+                    (s.count(*kind, InstructionStatus::Failed)
+                        + s.count(*kind, InstructionStatus::Cancelled))
+                    .to_string(),
+                ),
+            ],
+            s.volumes(*kind)
+                .into_iter()
+                .map(|v| {
+                    format!(
+                        "{} {}",
+                        money::format_amount(v.amount_minor, &v.currency),
+                        v.currency
+                    )
+                })
+                .collect(),
+        ),
+        (Some(s), Shows::Accounts) => (
+            vec![
+                ("Active", s.account_count(AccountStatus::Active).to_string()),
+                ("Frozen", s.account_count(AccountStatus::Frozen).to_string()),
+                ("Closed", s.account_count(AccountStatus::Closed).to_string()),
+            ],
+            Vec::new(),
+        ),
+        (None, _) => (Vec::new(), Vec::new()),
+    };
+    Card {
+        name: c.name,
+        slug: c.slug,
+        description: c.description,
+        url: c.public_url.clone(),
+        up: health.is_some(),
+        health: match health {
+            Some(d) if d < Duration::from_millis(1) => "Up · <1 ms".into(),
+            Some(d) => format!("Up · {} ms", d.as_millis()),
+            None => "Not responding".into(),
+        },
+        stats,
+        volumes,
+    }
+}
+
+/// How long `url` took to answer 2xx, or `None` if it didn't.
+async fn health(http: &reqwest::Client, url: &str) -> Option<Duration> {
+    let started = Instant::now();
+    match http.get(url).send().await {
+        Ok(r) if r.status().is_success() => Some(started.elapsed()),
+        Ok(r) => {
+            tracing::warn!("{url} answered {}", r.status());
+            None
+        }
+        Err(e) => {
+            tracing::warn!("{url} didn't answer: {e}");
+            None
+        }
+    }
+}

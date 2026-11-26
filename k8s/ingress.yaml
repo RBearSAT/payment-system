@@ -8,6 +8,12 @@ metadata:
 spec:
   ingressClassName: traefik
   rules:
+    - host: money.localhost
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend: { service: { name: money-app, port: { name: http } } }
     - host: payments.localhost
       http:
         paths:

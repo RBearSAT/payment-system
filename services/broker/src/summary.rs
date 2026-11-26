@@ -1,0 +1,70 @@
+//! `GET /summary`: headline numbers for the Money hub, counted in the database rather
+//! than by fetching every record.
+
+use axum::{Json, Router, extract::State, routing::get};
+use common::broker::{AccountCount, CompletedVolume, InstructionCount, Summary};
+
+use crate::{AppState, error::AppError};
+
+pub fn routes() -> Router<AppState> {
+    Router::new().route("/summary", get(summary))
+}
+
+async fn summary(State(s): State<AppState>) -> Result<Json<Summary>, AppError> {
+    let instructions = sqlx::query_as::<_, (String, String, i64)>(
+        "SELECT kind, status, COUNT(*) FROM payment_instructions GROUP BY kind, status",
+    )
+    .fetch_all(&s.db)
+    .await?
+    .into_iter()
+    .map(|(kind, status, count)| {
+        Ok(InstructionCount {
+            kind: parse(kind)?,
+            status: parse(status)?,
+            count,
+        })
+    })
+    .collect::<Result<_, AppError>>()?;
+
+    // SUM of BIGINT is NUMERIC in Postgres; cast back (amounts are capped well below the limit).
+    let completed_volumes = sqlx::query_as::<_, (String, String, i64)>(
+        "SELECT kind, currency, SUM(amount_minor)::bigint FROM payment_instructions
+         WHERE status = 'completed'
+         GROUP BY kind, currency",
+    )
+    .fetch_all(&s.db)
+    .await?
+    .into_iter()
+    .map(|(kind, currency, amount_minor)| {
+        Ok(CompletedVolume {
+            kind: parse(kind)?,
+            currency,
+            amount_minor,
+        })
+    })
+    .collect::<Result<_, AppError>>()?;
+
+    let accounts =
+        sqlx::query_as::<_, (String, i64)>("SELECT status, COUNT(*) FROM accounts GROUP BY status")
+            .fetch_all(&s.db)
+            .await?
+            .into_iter()
+            .map(|(status, count)| {
+                Ok(AccountCount {
+                    status: parse(status)?,
+                    count,
+                })
+            })
+            .collect::<Result<_, AppError>>()?;
+
+    Ok(Json(Summary {
+        instructions,
+        completed_volumes,
+        accounts,
+    }))
+}
+
+/// Parse a stored TEXT value (kind or status) into its enum.
+fn parse<T: std::str::FromStr<Err = String>>(value: String) -> Result<T, AppError> {
+    value.parse().map_err(AppError::Internal)
+}

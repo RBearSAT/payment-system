@@ -1,0 +1,55 @@
+{% extends "base.html" %}
+
+{% block title %}Money{% endblock %}
+
+{% block content %}
+<h1>Money</h1>
+<p class="muted">{{ app.description }}</p>
+
+{% if let Some(msg) = broker_error %}
+  <p class="notice error" role="status">{{ msg }}</p>
+{% endif %}
+
+<div class="hub-grid">
+  {% for c in cards %}
+    {# Each card takes its app's colour from the theme class. #}
+    <a class="hub-card theme-{{ c.slug }}" href="{{ c.url }}">
+      <div class="hub-card-head">
+        <h2>{{ c.name }}</h2>
+        <span class="hub-health {% if c.up %}ok{% else %}down{% endif %}"><span class="dot" aria-hidden="true"></span>{{ c.health }}</span>
+      </div>
+      <p class="muted">{{ c.description }}</p>
+
+      {% if !c.stats.is_empty() %}
+        <dl class="hub-stats">
+          {% for stat in c.stats %}
+            <div><dt>{{ stat.0 }}</dt><dd>{{ stat.1 }}</dd></div>
+          {% endfor %}
+        </dl>
+      {% endif %}
+
+      {% if !c.volumes.is_empty() %}
+        <p class="hub-volume"><span class="muted">Completed</span>
+          {% for v in c.volumes %}<strong>{{ v }}</strong>{% if !loop.last %} · {% endif %}{% endfor %}
+        </p>
+      {% endif %}
+
+      <span class="hub-open">Open {{ c.name }} →</span>
+    </a>
+  {% endfor %}
+</div>
+
+<h2 class="hub-section">System</h2>
+<div class="hub-system">
+  {% match broker %}
+    {% when Some(b) %}
+      <div class="hub-system-item ok"><span class="dot" aria-hidden="true"></span><strong>Payment Broker</strong> <span class="muted">up · <code>{{ b.hostname }}</code> · v{{ b.version }}</span></div>
+      <div class="hub-system-item {% if b.database.connected %}ok{% else %}down{% endif %}"><span class="dot" aria-hidden="true"></span><strong>Database</strong>
+        <span class="muted">{% if b.database.connected %}connected · <code>{{ b.database.target }}</code>{% else %}down{% endif %}</span></div>
+    {% when None %}
+      <div class="hub-system-item down"><span class="dot" aria-hidden="true"></span><strong>Payment Broker</strong> <span class="muted">not responding</span></div>
+      <div class="hub-system-item"><span class="dot" aria-hidden="true"></span><strong>Database</strong> <span class="muted">unknown</span></div>
+  {% endmatch %}
+  <a class="hub-system-link" href="/connectivity">Full connectivity check →</a>
+</div>
+{% endblock %}

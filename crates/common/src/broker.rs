@@ -34,6 +34,67 @@ pub struct DatabaseStatus {
     pub error: Option<String>,
 }
 
+/// Response of the Broker's `GET /summary`: headline numbers for the Money hub,
+/// counted in the database.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Summary {
+    pub instructions: Vec<InstructionCount>,
+    /// Total amount of completed instructions, per kind and currency.
+    pub completed_volumes: Vec<CompletedVolume>,
+    pub accounts: Vec<AccountCount>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InstructionCount {
+    pub kind: InstructionKind,
+    pub status: InstructionStatus,
+    pub count: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompletedVolume {
+    pub kind: InstructionKind,
+    pub currency: String,
+    pub amount_minor: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccountCount {
+    pub status: AccountStatus,
+    pub count: i64,
+}
+
+impl Summary {
+    /// Instructions of `kind` with `status` (0 if none).
+    pub fn count(&self, kind: InstructionKind, status: InstructionStatus) -> i64 {
+        self.instructions
+            .iter()
+            .filter(|c| c.kind == kind && c.status == status)
+            .map(|c| c.count)
+            .sum()
+    }
+
+    /// Accounts with `status` (0 if none).
+    pub fn account_count(&self, status: AccountStatus) -> i64 {
+        self.accounts
+            .iter()
+            .filter(|c| c.status == status)
+            .map(|c| c.count)
+            .sum()
+    }
+
+    /// Completed volumes of `kind`, one per currency, sorted by currency.
+    pub fn volumes(&self, kind: InstructionKind) -> Vec<&CompletedVolume> {
+        let mut v: Vec<_> = self
+            .completed_volumes
+            .iter()
+            .filter(|v| v.kind == kind)
+            .collect();
+        v.sort_by(|a, b| a.currency.cmp(&b.currency));
+        v
+    }
+}
+
 /// What went wrong calling the Broker.
 #[derive(Debug)]
 pub enum BrokerError {
@@ -86,6 +147,10 @@ impl BrokerClient {
 
     pub async fn status(&self) -> Result<BrokerStatus, BrokerError> {
         self.send(self.http.get(self.url("/status"))).await
+    }
+
+    pub async fn summary(&self) -> Result<Summary, BrokerError> {
+        self.send(self.http.get(self.url("/summary"))).await
     }
 
     /// Newest first. `None` filters mean "any".
