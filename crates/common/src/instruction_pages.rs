@@ -1,5 +1,6 @@
 //! A ready-made set of pages for one kind of payment instruction: a list with status
-//! tabs, a form to create one, and Complete / Fail / Cancel for pending ones.
+//! tabs, a form to create one, Cancel for pending ones and Complete / Fail for submitted
+//! ones.
 //!
 //! The Payments and Transfers apps are each this module plus an [`InstructionPages`]
 //! describing their kind and wording. For `slug = "transfers"` the routes are:
@@ -8,11 +9,19 @@
 //! |--------|---------------------------|----------------------------------------------------|
 //! | GET    | `/`                       | List (`?status=` tabs) + new-instruction form      |
 //! | POST   | `/transfers`              | Create one, then back to the list                  |
-//! | POST   | `/transfers/{id}/status`  | Complete / fail / cancel a pending one             |
+//! | POST   | `/transfers/{id}/status`  | Cancel a pending one; complete / fail a submitted one |
+//!
+//! Instructions are created `pending`; the Settlement app moves them to `submitted` when
+//! it writes their transaction file. Complete / Fail then stand in for the bank's reply.
+//!
+//! Accounts are picked from a list and sent by reference (`ACC-00001001`); the page only
+//! ever shows their masked numbers.
 //!
 //! Every write ends in a redirect (Post/Redirect/Get), so refreshing the page never
 //! submits a form twice. A rejected form is re-shown with the user's input and the reason.
 //! An app only ever sees and changes instructions of its own kind.
+
+use std::collections::HashMap;
 
 use askama::Template;
 use axum::{
@@ -34,8 +43,8 @@ use crate::{
 
 /// How many instructions the list shows (newest first).
 const LIST_LIMIT: i64 = 50;
-/// How many active accounts the From/To fields suggest.
-const SUGGESTION_LIMIT: i64 = 200;
+/// How many accounts are loaded to label the list and fill the From/To pickers.
+const ACCOUNT_LIMIT: i64 = 200;
 
 /// Which kind of instruction the pages manage, and how to talk about it.
 pub struct InstructionPages {
@@ -46,11 +55,9 @@ pub struct InstructionPages {
     pub noun: &'static str,
     /// "Transfers": page title.
     pub plural: &'static str,
-    /// Labels and examples for the form's two account fields.
+    /// Labels for the form's two account pickers.
     pub from_label: &'static str,
-    pub from_placeholder: &'static str,
     pub to_label: &'static str,
-    pub to_placeholder: &'static str,
     pub reference_placeholder: &'static str,
 }
 
@@ -83,34 +90,68 @@ struct ListPage {
     /// Values for the new-instruction form (refilled after a rejected submit).
     form: NewForm,
     form_error: Option<String>,
-    /// Active accounts, suggested as you type in the From/To fields.
-    accounts: Vec<Account>,
+    /// Active accounts, for the From/To pickers.
+    choices: Vec<Choice>,
+}
+
+/// One option in an account picker.
+struct Choice {
+    account_ref: String,
+    label: String,
+}
+
+/// One side of an instruction, as shown: the reference plus what it is.
+struct Party {
+    account_ref: String,
+    /// e.g. "Jane Doe · US bank XXXXX6789"; empty if the account isn't loaded.
+    detail: String,
 }
 
 /// One instruction, formatted for display.
 struct Row {
     id: i64,
     created: String,
-    from: String,
-    to: String,
+    from: Party,
+    to: Party,
     reference: String,
     amount: String,
     currency: String,
+    rail: &'static str,
     status: InstructionStatus,
-    pending: bool,
+    can_cancel: bool,
+    can_settle: bool,
 }
 
-impl From<Instruction> for Row {
-    fn from(i: Instruction) -> Self {
+impl Row {
+    fn new(i: Instruction, accounts: &HashMap<&str, &Account>) -> Self {
+        let party = |account_ref: String| {
+            let detail = accounts
+                .get(account_ref.as_str())
+                .map(|a| {
+                    format!(
+                        "{} · {} {}",
+                        a.name,
+                        a.kind.label(),
+                        a.details.number_masked
+                    )
+                })
+                .unwrap_or_default();
+            Party {
+                account_ref,
+                detail,
+            }
+        };
         Self {
             id: i.id,
             created: i.created_at.format("%Y-%m-%d %H:%M").to_string(),
             amount: money::format_amount(i.amount_minor, &i.currency),
             currency: i.currency,
-            from: i.debtor_account,
-            to: i.creditor_account,
+            from: party(i.debtor_account),
+            to: party(i.creditor_account),
             reference: i.reference,
-            pending: !i.status.is_final(),
+            rail: i.rail.label(),
+            can_cancel: i.status.can_become(InstructionStatus::Cancelled),
+            can_settle: i.status.can_become(InstructionStatus::Completed),
             status: i.status,
         }
     }
@@ -125,6 +166,7 @@ fn tabs(active: Option<InstructionStatus>) -> Vec<Tab> {
     let by_status = InstructionStatus::ALL.into_iter().map(|s| Tab {
         label: match s {
             InstructionStatus::Pending => "Pending",
+            InstructionStatus::Submitted => "Submitted",
             InstructionStatus::Completed => "Completed",
             InstructionStatus::Failed => "Failed",
             InstructionStatus::Cancelled => "Cancelled",
@@ -151,19 +193,30 @@ async fn list_page(
     form: NewForm,
     form_error: Option<String>,
 ) -> Result<Response, PageError> {
-    let instructions = ctx
-        .broker
-        .list_instructions(Some(pages.kind), filter, LIST_LIMIT)
-        .await?;
-    // Only a convenience: if it fails, the page still works with plain text fields.
-    let accounts = ctx
-        .broker
-        .list_accounts(Some(AccountStatus::Active), SUGGESTION_LIMIT)
-        .await
-        .unwrap_or_else(|e| {
-            tracing::warn!("couldn't load account suggestions: {e}");
-            Vec::new()
-        });
+    let (instructions, accounts) = tokio::join!(
+        ctx.broker
+            .list_instructions(Some(pages.kind), filter, LIST_LIMIT),
+        ctx.broker.list_accounts(None, ACCOUNT_LIMIT),
+    );
+    let instructions = instructions?;
+    // Only labels and pickers: if it fails, the list still shows (with references only).
+    let accounts = accounts.unwrap_or_else(|e| {
+        tracing::warn!("couldn't load accounts: {e}");
+        Vec::new()
+    });
+    let by_ref: HashMap<&str, &Account> = accounts
+        .iter()
+        .map(|a| (a.account_ref.as_str(), a))
+        .collect();
+    let choices = accounts
+        .iter()
+        .filter(|a| a.status == AccountStatus::Active)
+        .map(|a| Choice {
+            account_ref: a.account_ref.clone(),
+            label: a.short_label(),
+        })
+        .collect();
+
     let status = if form_error.is_some() || notice.as_ref().is_some_and(|n| n.is_error) {
         StatusCode::BAD_REQUEST
     } else {
@@ -174,12 +227,15 @@ async fn list_page(
         pages,
         tabs: tabs(filter),
         filter,
-        rows: instructions.into_iter().map(Row::from).collect(),
+        rows: instructions
+            .into_iter()
+            .map(|i| Row::new(i, &by_ref))
+            .collect(),
         limit: LIST_LIMIT,
         notice,
         form,
         form_error,
-        accounts,
+        choices,
     })?;
     Ok((status, page).into_response())
 }
@@ -212,7 +268,10 @@ async fn list(
     let filter = parse_filter(q.status.as_deref())?;
     // Only fixed wording plus parsed numbers/statuses, so nothing in the URL is echoed raw.
     let notice = match (q.created, q.changed, q.to.as_deref().map(str::parse)) {
-        (Some(id), _, _) => Some(Notice::info(format!("{} #{id} created.", pages.noun))),
+        (Some(id), _, _) => Some(Notice::info(format!(
+            "{} #{id} created. It's sent to the bank in the next transaction file.",
+            pages.noun
+        ))),
         (_, Some(id), Some(Ok(status))) => {
             let status: InstructionStatus = status;
             Some(Notice::info(format!(
@@ -322,7 +381,8 @@ async fn change_status(
             let sep = if back.contains('?') { '&' } else { '?' };
             Ok(Redirect::to(&format!("{back}{sep}changed={id}&to={next}")).into_response())
         }
-        // E.g. someone else already completed it: re-show the list with the reason.
+        // E.g. it was cancelled elsewhere, or its file was written meanwhile: re-show the
+        // list with the reason.
         Err(BrokerError::Rejected(msg)) => {
             let latest = ctx.broker.get_instruction(id).await?;
             let notice = if latest.status.is_final() {

@@ -1,0 +1,164 @@
+//! What the Broker and the Settlement app exchange to send instructions to the banks.
+//!
+//! The Settlement app claims a batch of pending instructions on one rail; the Broker
+//! moves them to `submitted` and hands back each party's details with its number still
+//! **sealed**. Only the Settlement app holds the key to open it, and does so only to
+//! write the transaction file. It then reports the file as written, or releases the
+//! batch (the instructions go back to `pending`) if it couldn't write it.
+//!
+//! | Method | Path (Broker, needs the settlement token) | What                       |
+//! |--------|-------------------------------------------|----------------------------|
+//! | GET    | `/settlement`                             | [`Overview`]               |
+//! | POST   | `/settlement/batches`                     | [`ClaimRequest`] → [`Claim`] |
+//! | POST   | `/settlement/batches/{id}/written`        | [`BatchWritten`] → [`Batch`] |
+//! | POST   | `/settlement/batches/{id}/release`        | [`BatchReleased`] → [`Batch`] |
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    accounts::{AccountDetails, AccountKind},
+    instructions::{Instruction, Rail},
+};
+
+/// The header the Settlement app sends its token in: `Authorization: Bearer <token>`.
+pub const AUTH_SCHEME: &str = "Bearer";
+
+/// Largest batch the Broker hands out at once.
+pub const MAX_BATCH: i64 = 500;
+
+/// Body of `POST /settlement/batches`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClaimRequest {
+    pub rail: Rail,
+    /// At most this many instructions (default and maximum [`MAX_BATCH`]).
+    #[serde(default)]
+    pub limit: Option<i64>,
+}
+
+/// One side of an instruction, with what's needed to write it into a file.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SettlementParty {
+    pub account_ref: String,
+    pub name: String,
+    pub kind: AccountKind,
+    pub details: AccountDetails,
+    /// The account number, IBAN or card number, sealed (base64). Bound to
+    /// `account_ref`: it only opens for this account.
+    pub number_sealed: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SettlementItem {
+    pub instruction: Instruction,
+    pub debtor: SettlementParty,
+    pub creditor: SettlementParty,
+}
+
+/// A pending instruction left out of the batch, and why (e.g. an account was frozen
+/// since it was created). It stays pending.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Skipped {
+    pub instruction_id: i64,
+    pub reason: String,
+}
+
+/// Response of `POST /settlement/batches`. `batch` is `None` when there was nothing to
+/// send.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Claim {
+    pub batch: Option<Batch>,
+    pub items: Vec<SettlementItem>,
+    pub skipped: Vec<Skipped>,
+}
+
+/// ```text
+/// claimed ──▶ written    (the file is in the outbox)
+///    └──────▶ released   (couldn't write it; its instructions went back to pending)
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BatchStatus {
+    Claimed,
+    Written,
+    Released,
+}
+
+impl BatchStatus {
+    pub const ALL: [Self; 3] = [Self::Claimed, Self::Written, Self::Released];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Claimed => "claimed",
+            Self::Written => "written",
+            Self::Released => "released",
+        }
+    }
+}
+
+string_enum!(BatchStatus, "batch status");
+
+/// A settlement batch: one transaction file.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Batch {
+    pub id: i64,
+    pub rail: Rail,
+    pub status: BatchStatus,
+    pub instruction_count: i64,
+    /// Total amount per currency.
+    pub totals: Vec<CurrencyTotal>,
+    /// Set once written: the file's name in the outbox and its SHA-256 (hex).
+    pub file_name: Option<String>,
+    pub file_sha256: Option<String>,
+    /// Set when released: why the file couldn't be written.
+    pub error: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CurrencyTotal {
+    pub currency: String,
+    pub amount_minor: i64,
+}
+
+/// Body of `POST /settlement/batches/{id}/written`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BatchWritten {
+    pub file_name: String,
+    pub file_sha256: String,
+}
+
+/// Body of `POST /settlement/batches/{id}/release`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BatchReleased {
+    pub error: String,
+}
+
+/// Response of `GET /settlement`: what's waiting, and the latest batches.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Overview {
+    /// Which key pair the Broker seals with (16 hex digits), so the Settlement app can
+    /// tell if its private key doesn't match.
+    pub seal_key_id: String,
+    /// Pending instructions per rail (rails with none are left out).
+    pub pending: Vec<RailCount>,
+    /// Newest first.
+    pub batches: Vec<Batch>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RailCount {
+    pub rail: Rail,
+    pub count: i64,
+}
+
+impl Overview {
+    pub fn pending_on(&self, rail: Rail) -> i64 {
+        self.pending
+            .iter()
+            .filter(|c| c.rail == rail)
+            .map(|c| c.count)
+            .sum()
+    }
+}

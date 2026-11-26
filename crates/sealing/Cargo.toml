@@ -1,0 +1,15 @@
+[package]
+name = "sealing"
+description = "Seals account numbers to a public key (Broker) and opens them with the private key (Settlement app only)."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+common.workspace = true
+base64 = "0.23"
+getrandom = "0.4"
+hmac = "0.13"
+hpke = { version = "0.15", default-features = false, features = ["alloc", "getrandom", "x25519", "chacha"] }
+sha2 = "0.11"
+zeroize.workspace = true

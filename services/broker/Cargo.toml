@@ -7,6 +7,8 @@ publish.workspace = true
 
 [dependencies]
 common.workspace = true
+sealing.workspace = true
+zeroize.workspace = true
 anyhow.workspace = true
 axum.workspace = true
 sqlx.workspace = true

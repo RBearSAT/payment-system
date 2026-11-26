@@ -1,12 +1,16 @@
 //! Shared code for the Payment System services.
 //!
 //! - [`server`]: logging, ports, security headers and graceful shutdown for every service.
-//! - [`accounts`]: accounts and their status rules.
+//! - [`accounts`]: accounts (US, UK and EU bank accounts and cards) and their rules.
+//! - [`account_rules`]: checks for routing numbers, sort codes, IBANs, BICs and cards.
 //! - [`broker`]: the types the Broker returns and a typed client the web apps use to call it.
 //! - [`instructions`]: payment instructions (payments, transfers, disbursements) and their rules.
 //! - [`instruction_pages`]: ready-made list / create / status pages for one instruction kind.
 //! - [`money`]: parsing and formatting amounts with each currency's decimals.
-//! - [`webapp`]: the web app shell the Payment, Transfer and Account apps run on.
+//! - [`sensitive`]: [`sensitive::Sensitive`] for plain-text numbers, and masking.
+//! - [`settlement`]: what the Broker and the Settlement app exchange to write
+//!   transaction files.
+//! - [`webapp`]: the web app shell every web app (Payments, Transfers, Accounts, Settlement, Money) runs on.
 
 // Lets shared templates call `common::…` functions even when they're compiled inside
 // this crate (e.g. base.html's `common::webapp::hub_url()`).
@@ -42,10 +46,13 @@ macro_rules! string_enum {
     };
 }
 
+pub mod account_rules;
 pub mod accounts;
 pub mod broker;
 pub mod instruction_pages;
 pub mod instructions;
 pub mod money;
+pub mod sensitive;
 pub mod server;
+pub mod settlement;
 pub mod webapp;

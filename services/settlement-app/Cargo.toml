@@ -1,0 +1,21 @@
+[package]
+name = "settlement-app"
+description = "Settlement web app: writes the transaction files (NACHA, Bacs, SEPA, card batch) sent to the banks. The only holder of the private key."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+common.workspace = true
+sealing.workspace = true
+anyhow.workspace = true
+askama.workspace = true
+axum.workspace = true
+chrono.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+zeroize.workspace = true
+deunicode = "1"
+sha2 = "0.11"

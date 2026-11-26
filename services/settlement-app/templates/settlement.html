@@ -1,0 +1,64 @@
+{% extends "base.html" %}
+
+{% block title %}Settlement{% endblock %}
+
+{% block content %}
+<h1>Settlement</h1>
+<p class="muted">{{ app.description }}</p>
+
+{% if let Some(msg) = key_mismatch %}
+  <p class="notice error" role="alert">{{ msg }}</p>
+{% endif %}
+{% if let Some(n) = notice %}
+  <p class="notice{% if n.is_error %} error{% endif %}" role="status">{{ n.text }}</p>
+{% endif %}
+
+<div class="rail-grid">
+  {% for r in rails %}
+    <section class="card rail-card">
+      <h2>{{ r.label }}</h2>
+      <p class="muted">{{ r.format }}</p>
+      <p class="rail-count"><strong>{{ r.pending }}</strong> <span class="muted">pending</span></p>
+      <form method="post" action="/files">
+        <input type="hidden" name="rail" value="{{ r.rail }}">
+        <button type="submit"{% if r.pending == 0 || key_mismatch.is_some() %} disabled{% endif %}>Write {{ r.label }} file</button>
+      </form>
+    </section>
+  {% endfor %}
+</div>
+<p class="muted form-note">Writing a file re-checks each instruction's accounts, decrypts their numbers in memory only, and puts the file in the outbox (<code>{{ outbox }}</code>). The instructions become <em>submitted</em>; record the bank's answer with Complete / Fail in the Payments or Transfers app. File contents are never shown here.</p>
+
+<h2 class="hub-section">Batches</h2>
+<section class="card flush">
+  {% if batches.is_empty() %}
+    <p class="empty muted">No files written yet.</p>
+  {% else %}
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>#</th><th>Created (UTC)</th><th>Rail</th><th class="num">Instructions</th><th>Total</th><th>File</th><th>Status</th></tr>
+        </thead>
+        <tbody>
+          {% for b in batches %}
+            <tr>
+              <td class="muted">{{ b.id }}</td>
+              <td class="nowrap">{{ b.created }}</td>
+              <td>{{ b.rail }}</td>
+              <td class="num">{{ b.count }}</td>
+              <td class="nowrap">{{ b.totals }}</td>
+              <td>
+                {% if !b.file_name.is_empty() %}
+                  <code>{{ b.file_name }}</code><br><span class="muted" title="SHA-256 {{ b.sha }}">SHA-256 {{ b.sha_short }}…</span>
+                {% else if !b.error.is_empty() %}
+                  <span class="error">{{ b.error }}</span>
+                {% endif %}
+              </td>
+              <td><span class="status batch-{{ b.status }}">{{ b.status }}</span></td>
+            </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  {% endif %}
+</section>
+{% endblock %}

@@ -1,0 +1,110 @@
+//! Calls to the Broker's settlement endpoints, with the settlement token.
+
+use std::time::Duration;
+
+use common::{
+    broker::BrokerError,
+    instructions::Rail,
+    settlement::{AUTH_SCHEME, Batch, BatchReleased, BatchWritten, Claim, ClaimRequest, Overview},
+};
+use reqwest::{RequestBuilder, StatusCode, header::AUTHORIZATION};
+use serde::{Deserialize, de::DeserializeOwned};
+use zeroize::Zeroizing;
+
+#[derive(Clone)]
+pub struct SettlementClient {
+    http: reqwest::Client,
+    base_url: String,
+    token: std::sync::Arc<Zeroizing<String>>,
+}
+
+#[derive(Deserialize)]
+struct ErrorBody {
+    error: String,
+}
+
+impl SettlementClient {
+    pub fn new(base_url: &str, token: Zeroizing<String>) -> anyhow::Result<Self> {
+        Ok(Self {
+            // Claims can carry up to 500 instructions: allow more time than page calls.
+            http: reqwest::Client::builder()
+                .timeout(Duration::from_secs(15))
+                .build()?,
+            base_url: base_url.trim_end_matches('/').to_string(),
+            token: std::sync::Arc::new(token),
+        })
+    }
+
+    pub async fn overview(&self) -> Result<Overview, BrokerError> {
+        self.send(self.http.get(self.url("/settlement"))).await
+    }
+
+    pub async fn claim(&self, rail: Rail) -> Result<Claim, BrokerError> {
+        let body = ClaimRequest { rail, limit: None };
+        self.send(self.http.post(self.url("/settlement/batches")).json(&body))
+            .await
+    }
+
+    pub async fn written(
+        &self,
+        id: i64,
+        file_name: &str,
+        sha256: &str,
+    ) -> Result<Batch, BrokerError> {
+        let body = BatchWritten {
+            file_name: file_name.into(),
+            file_sha256: sha256.into(),
+        };
+        self.send(
+            self.http
+                .post(self.url(&format!("/settlement/batches/{id}/written")))
+                .json(&body),
+        )
+        .await
+    }
+
+    pub async fn release(&self, id: i64, error: &str) -> Result<Batch, BrokerError> {
+        let body = BatchReleased {
+            error: error.into(),
+        };
+        self.send(
+            self.http
+                .post(self.url(&format!("/settlement/batches/{id}/release")))
+                .json(&body),
+        )
+        .await
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("{}{}", self.base_url, path)
+    }
+
+    async fn send<T: DeserializeOwned>(&self, request: RequestBuilder) -> Result<T, BrokerError> {
+        let request = request.header(
+            AUTHORIZATION,
+            format!("{AUTH_SCHEME} {}", self.token.as_str()),
+        );
+        let unavailable = |e: reqwest::Error| {
+            BrokerError::Unavailable(format!("settlement call to the Broker failed: {e}"))
+        };
+        let resp = request.send().await.map_err(unavailable)?;
+        let status = resp.status();
+        if status.is_success() {
+            return resp.json().await.map_err(unavailable);
+        }
+        let message = resp
+            .json::<ErrorBody>()
+            .await
+            .map(|b| b.error)
+            .unwrap_or_else(|_| status.to_string());
+        Err(match status {
+            StatusCode::BAD_REQUEST | StatusCode::CONFLICT => BrokerError::Rejected(message),
+            StatusCode::NOT_FOUND => BrokerError::NotFound,
+            StatusCode::UNAUTHORIZED => BrokerError::Unavailable(
+                "the Broker refused the settlement token: SETTLEMENT_TOKEN must match on both"
+                    .into(),
+            ),
+            _ => BrokerError::Unavailable(format!("the Broker returned {status}: {message}")),
+        })
+    }
+}

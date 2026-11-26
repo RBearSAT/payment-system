@@ -1,0 +1,296 @@
+//! The Settlement pages:
+//!
+//! | Method | Path      | What                                                        |
+//! |--------|-----------|-------------------------------------------------------------|
+//! | GET    | `/`       | Pending instructions per rail, and the latest batches       |
+//! | POST   | `/files`  | Write the transaction file for one rail, then back to `/`   |
+//!
+//! Writing a file:
+//!
+//! 1. **claim** pending instructions on the rail from the Broker (it re-checks their
+//!    accounts and moves them to `submitted`);
+//! 2. **open** each party's sealed number with our private key, in memory;
+//! 3. **build** the file and **write** it to the outbox;
+//! 4. tell the Broker it's **written** (or **release** the batch if anything failed, so
+//!    its instructions go back to `pending`).
+//!
+//! The page shows file names, counts, totals and hashes, never a file's contents.
+
+use std::sync::Arc;
+
+use askama::Template;
+use axum::{
+    Form, Router,
+    extract::{Query, State},
+    response::{Html, IntoResponse, Redirect, Response},
+    routing::{get, post},
+};
+use chrono::Utc;
+use common::{
+    instructions::Rail,
+    money,
+    settlement::{Batch, BatchStatus, Claim, SettlementItem},
+    webapp::{AppContext, AppInfo, Notice, PageError, render},
+};
+use sealing::OpeningKey;
+use serde::Deserialize;
+
+use crate::{
+    client::SettlementClient,
+    files::{self, OpenedItem, OpenedParty, Originator},
+    outbox::Outbox,
+};
+
+/// Everything the Settlement pages need besides the shared app context.
+pub struct Settlement {
+    pub client: SettlementClient,
+    pub opening_key: OpeningKey,
+    pub outbox: Outbox,
+    pub originator: Originator,
+}
+
+pub fn routes(settlement: Arc<Settlement>) -> Router<AppContext> {
+    let s1 = settlement.clone();
+    Router::new()
+        .route(
+            "/",
+            get(move |State(ctx), Query(q)| overview(s1.clone(), ctx, q)),
+        )
+        .route(
+            "/files",
+            post(move |Form(form)| write_file(settlement.clone(), form)),
+        )
+}
+
+// ---- GET / ----
+
+#[derive(Template)]
+#[template(path = "settlement.html")]
+struct OverviewPage {
+    app: &'static AppInfo,
+    notice: Option<Notice>,
+    /// Set when the Broker seals with a different key than ours opens.
+    key_mismatch: Option<String>,
+    rails: Vec<RailCard>,
+    batches: Vec<BatchRow>,
+    outbox: String,
+}
+
+struct RailCard {
+    rail: Rail,
+    label: &'static str,
+    format: &'static str,
+    pending: i64,
+}
+
+struct BatchRow {
+    id: i64,
+    rail: &'static str,
+    status: BatchStatus,
+    count: i64,
+    totals: String,
+    file_name: String,
+    /// The first 12 hex digits; the full hash is in the title.
+    sha_short: String,
+    sha: String,
+    error: String,
+    created: String,
+}
+
+impl From<Batch> for BatchRow {
+    fn from(b: Batch) -> Self {
+        let sha = b.file_sha256.unwrap_or_default();
+        Self {
+            id: b.id,
+            rail: b.rail.label(),
+            status: b.status,
+            count: b.instruction_count,
+            totals: b
+                .totals
+                .iter()
+                .map(|t| {
+                    format!(
+                        "{} {}",
+                        money::format_amount(t.amount_minor, &t.currency),
+                        t.currency
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" · "),
+            file_name: b.file_name.unwrap_or_default(),
+            sha_short: sha.chars().take(12).collect(),
+            sha,
+            error: b.error.unwrap_or_default(),
+            created: b.created_at.format("%Y-%m-%d %H:%M").to_string(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct OverviewQuery {
+    /// Batch written.
+    written: Option<i64>,
+    /// Batch released after a failure.
+    failed: Option<i64>,
+    /// Nothing to send on this rail.
+    empty: Option<String>,
+    /// How many pending instructions the claim left out.
+    #[serde(default)]
+    skipped: i64,
+}
+
+async fn overview(
+    s: Arc<Settlement>,
+    ctx: AppContext,
+    q: OverviewQuery,
+) -> Result<Html<String>, PageError> {
+    let overview = s.client.overview().await?;
+    let ours = s.opening_key.sealing_key().key_id_hex();
+    let key_mismatch = (overview.seal_key_id != ours).then(|| {
+        format!(
+            "The Broker seals account numbers with key {} but this app's SEAL_PRIVATE_KEY is \
+             for key {ours}. Files can't be written until they match.",
+            overview.seal_key_id
+        )
+    });
+
+    let skipped = match q.skipped {
+        0 => String::new(),
+        1 => " 1 instruction was left out (an account changed since it was created) and is still pending.".into(),
+        n => format!(" {n} instructions were left out (accounts changed since they were created) and are still pending."),
+    };
+    let find = |id: i64| overview.batches.iter().find(|b| b.id == id);
+    let notice = match (
+        q.written,
+        q.failed,
+        q.empty.as_deref().map(str::parse::<Rail>),
+    ) {
+        (Some(id), _, _) => find(id).map(|b| {
+            Notice::info(format!(
+                "Batch #{id}: {} written with {} instruction{}.{skipped}",
+                b.file_name.as_deref().unwrap_or("file"),
+                b.instruction_count,
+                if b.instruction_count == 1 { "" } else { "s" }
+            ))
+        }),
+        (_, Some(id), _) => find(id).map(|b| {
+            Notice::error(format!(
+                "Batch #{id} couldn't be written: {}. Its instructions are pending again.",
+                b.error.as_deref().unwrap_or("unknown error")
+            ))
+        }),
+        (_, _, Some(Ok(rail))) => Some(Notice::info(format!(
+            "Nothing to send on {}.{skipped}",
+            rail.label()
+        ))),
+        _ => None,
+    };
+
+    let rails = Rail::ALL
+        .into_iter()
+        .map(|rail| RailCard {
+            rail,
+            label: rail.label(),
+            format: rail.file_format(),
+            pending: overview.pending_on(rail),
+        })
+        .collect();
+    render(OverviewPage {
+        app: ctx.app,
+        notice,
+        key_mismatch,
+        rails,
+        batches: overview.batches.into_iter().map(BatchRow::from).collect(),
+        outbox: s.outbox.root().display().to_string(),
+    })
+}
+
+// ---- POST /files ----
+
+#[derive(Deserialize)]
+struct FileForm {
+    rail: String,
+}
+
+async fn write_file(s: Arc<Settlement>, form: FileForm) -> Result<Response, PageError> {
+    let rail: Rail = form.rail.parse().map_err(PageError::BadRequest)?;
+    let claim: Claim = s.client.claim(rail).await?;
+    let skipped = claim.skipped.len();
+    for sk in &claim.skipped {
+        tracing::info!(instruction_id = sk.instruction_id, reason = %sk.reason, "left out of the batch");
+    }
+    let Some(batch) = claim.batch else {
+        return Ok(Redirect::to(&format!("/?empty={rail}&skipped={skipped}")).into_response());
+    };
+
+    match produce(&s, rail, batch.id, claim.items) {
+        Ok((name, sha)) => {
+            // The file is in the outbox, so the batch can't be released any more. Retry
+            // a few times; if the Broker still can't be told, the batch stays "claimed"
+            // on this page and the error is logged with the file name.
+            let mut attempt = 0;
+            loop {
+                attempt += 1;
+                match s.client.written(batch.id, &name, &sha).await {
+                    Ok(_) => break,
+                    Err(e) if attempt < 3 => {
+                        tracing::warn!(
+                            batch_id = batch.id,
+                            attempt,
+                            "couldn't mark the batch written: {e}"
+                        );
+                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    }
+                    Err(e) => {
+                        tracing::error!(batch_id = batch.id, file = %name, "file written but the Broker wasn't told: {e}");
+                        return Err(e.into());
+                    }
+                }
+            }
+            tracing::info!(batch_id = batch.id, %rail, file = %name, "transaction file written");
+            Ok(Redirect::to(&format!("/?written={}&skipped={skipped}", batch.id)).into_response())
+        }
+        Err(reason) => {
+            tracing::error!(batch_id = batch.id, %rail, %reason, "couldn't write the transaction file");
+            s.client.release(batch.id, &reason).await?;
+            Ok(Redirect::to(&format!("/?failed={}&skipped={skipped}", batch.id)).into_response())
+        }
+    }
+}
+
+/// Open the numbers, build the file and put it in the outbox. Returns the file's name
+/// and SHA-256. Errors are safe to store and show: they never include a number.
+fn produce(
+    s: &Settlement,
+    rail: Rail,
+    batch_id: i64,
+    items: Vec<SettlementItem>,
+) -> Result<(String, String), String> {
+    let open = |p: common::settlement::SettlementParty| -> Result<OpenedParty, String> {
+        let number = s
+            .opening_key
+            .open_base64(&p.account_ref, &p.number_sealed)
+            .map_err(|e| format!("account {}: {e}", p.account_ref))?;
+        Ok(OpenedParty { party: p, number })
+    };
+    let opened = items
+        .into_iter()
+        .map(|item| {
+            Ok(OpenedItem {
+                debtor: open(item.debtor)?,
+                creditor: open(item.creditor)?,
+                instruction: item.instruction,
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+
+    let file = files::build(rail, batch_id, &opened, &s.originator, Utc::now())?;
+    // `opened` (and with it every plain-text number) is wiped when it goes out of scope;
+    // so is `file` once it's written.
+    drop(opened);
+    let sha = s
+        .outbox
+        .write(rail, &file)
+        .map_err(|e| format!("writing {} failed: {e}", file.name))?;
+    Ok((file.name.clone(), sha))
+}

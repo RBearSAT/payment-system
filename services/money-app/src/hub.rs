@@ -10,6 +10,7 @@
 //! | Payments  | `http://payments.localhost`  | `http://payment-app:3000`       |
 //! | Transfers | `http://transfers.localhost` | `http://transfer-app:3000`      |
 //! | Accounts  | `http://accounts.localhost`  | `http://account-app:3000`       |
+//! | Settlement | `http://settlement.localhost` | `http://settlement-app:3000`   |
 //!
 //! Everything is fetched in parallel, and each part degrades on its own: if the Broker is
 //! down the cards still show and link, just without numbers.
@@ -45,6 +46,7 @@ struct Component {
 enum Shows {
     Instructions(InstructionKind),
     Accounts,
+    Settlement,
 }
 
 struct Hub {
@@ -95,6 +97,15 @@ pub fn routes() -> anyhow::Result<Router<AppContext>> {
                 "http://account-app:3000",
                 Shows::Accounts,
             ),
+            component(
+                "Settlement",
+                "settlement",
+                "Send instructions to the banks in transaction files.",
+                "SETTLEMENT",
+                "http://settlement.localhost",
+                "http://settlement-app:3000",
+                Shows::Settlement,
+            ),
         ],
         http: reqwest::Client::builder()
             .timeout(Duration::from_secs(2))
@@ -138,14 +149,15 @@ struct Card {
 }
 
 async fn page(hub: Arc<Hub>, ctx: AppContext) -> Result<Html<String>, PageError> {
-    // Ask everything at once: three health checks, the Broker's numbers and its status.
-    let [payments, transfers, accounts] = &hub.components[..] else {
-        unreachable!("the hub has exactly three components")
+    // Ask everything at once: four health checks, the Broker's numbers and its status.
+    let [payments, transfers, accounts, settlement] = &hub.components[..] else {
+        unreachable!("the hub has exactly four components")
     };
-    let (h1, h2, h3, summary, status) = tokio::join!(
+    let (h1, h2, h3, h4, summary, status) = tokio::join!(
         health(&hub.http, &payments.health_url),
         health(&hub.http, &transfers.health_url),
         health(&hub.http, &accounts.health_url),
+        health(&hub.http, &settlement.health_url),
         ctx.broker.summary(),
         ctx.broker.status(),
     );
@@ -164,7 +176,7 @@ async fn page(hub: Arc<Hub>, ctx: AppContext) -> Result<Html<String>, PageError>
     let cards = hub
         .components
         .iter()
-        .zip([h1, h2, h3])
+        .zip([h1, h2, h3, h4])
         .map(|(c, h)| card(c, h, summary.as_ref()))
         .collect();
 
@@ -183,6 +195,10 @@ fn card(c: &Component, health: Option<Duration>, summary: Option<&Summary>) -> C
                 (
                     "Pending",
                     s.count(*kind, InstructionStatus::Pending).to_string(),
+                ),
+                (
+                    "Submitted",
+                    s.count(*kind, InstructionStatus::Submitted).to_string(),
                 ),
                 (
                     "Completed",
@@ -211,6 +227,20 @@ fn card(c: &Component, health: Option<Duration>, summary: Option<&Summary>) -> C
                 ("Active", s.account_count(AccountStatus::Active).to_string()),
                 ("Frozen", s.account_count(AccountStatus::Frozen).to_string()),
                 ("Closed", s.account_count(AccountStatus::Closed).to_string()),
+            ],
+            Vec::new(),
+        ),
+        (Some(s), Shows::Settlement) => (
+            vec![
+                (
+                    "Awaiting file",
+                    s.status_count(InstructionStatus::Pending).to_string(),
+                ),
+                (
+                    "At the bank",
+                    s.status_count(InstructionStatus::Submitted).to_string(),
+                ),
+                ("Files written", s.files_written.to_string()),
             ],
             Vec::new(),
         ),

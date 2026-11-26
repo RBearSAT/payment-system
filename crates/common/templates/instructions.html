@@ -21,21 +21,23 @@
     <label>Currency
       <input name="currency" value="{{ form.currency }}" maxlength="3" pattern="[A-Za-z]{3}" title="3-letter code, e.g. USD" required class="upper">
     </label>
-    <label>{{ pages.from_label }} <span class="hint">debtor</span>
-      <input name="debtor_account" value="{{ form.debtor_account }}" maxlength="64" placeholder="{{ pages.from_placeholder }}" required list="active-accounts" autocomplete="off">
+    <label class="wide">{{ pages.from_label }} <span class="hint">debtor</span>
+      <select name="debtor_account" required>
+        <option value="">Choose an account…</option>
+        {% for c in choices %}<option value="{{ c.account_ref }}"{% if c.account_ref == form.debtor_account %} selected{% endif %}>{{ c.label }}</option>{% endfor %}
+      </select>
     </label>
-    <label>{{ pages.to_label }} <span class="hint">creditor</span>
-      <input name="creditor_account" value="{{ form.creditor_account }}" maxlength="64" placeholder="{{ pages.to_placeholder }}" required list="active-accounts" autocomplete="off">
+    <label class="wide">{{ pages.to_label }} <span class="hint">creditor</span>
+      <select name="creditor_account" required>
+        <option value="">Choose an account…</option>
+        {% for c in choices %}<option value="{{ c.account_ref }}"{% if c.account_ref == form.creditor_account %} selected{% endif %}>{{ c.label }}</option>{% endfor %}
+      </select>
     </label>
     <label class="wide">Reference <span class="hint">optional</span>
       <input name="reference" value="{{ form.reference }}" maxlength="140" placeholder="{{ pages.reference_placeholder }}">
     </label>
     <div class="wide"><button type="submit">Create {{ pages.noun|lower }}</button></div>
-    {# Suggestions for the From/To fields: active accounts, shown as you type. #}
-    <datalist id="active-accounts">
-      {% for a in accounts %}<option value="{{ a.number }}">{{ a.name }} · {{ a.currency }}</option>{% endfor %}
-    </datalist>
-    <p class="wide muted form-note">Both accounts must be active and in the same currency as the {{ pages.noun|lower }}. Manage them in the Accounts app.</p>
+    <p class="wide muted form-note">Both accounts must be active and hold the {{ pages.noun|lower }}'s currency (cards take any currency). US, UK and EU bank accounts can only pay accounts in the same country, or cards. {% if choices.is_empty() %}There are no active accounts yet: open some in the Accounts app.{% else %}Manage accounts in the Accounts app.{% endif %}</p>
   </form>
 </details>
 
@@ -55,7 +57,7 @@
       <table>
         <thead>
           <tr>
-            <th>#</th><th>Created (UTC)</th><th>From → To</th><th>Reference</th>
+            <th>#</th><th>Created (UTC)</th><th>From → To</th><th>Reference</th><th>Rail</th>
             <th class="num">Amount</th><th>Status</th><th><span class="sr-only">Actions</span></th>
           </tr>
         </thead>
@@ -64,17 +66,24 @@
             <tr>
               <td class="muted">{{ p.id }}</td>
               <td class="nowrap">{{ p.created }}</td>
-              <td><code>{{ p.from }}</code> → <code>{{ p.to }}</code></td>
+              <td>
+                <div><code>{{ p.from.account_ref }}</code>{% if !p.from.detail.is_empty() %} <span class="muted">{{ p.from.detail }}</span>{% endif %}</div>
+                <div>→ <code>{{ p.to.account_ref }}</code>{% if !p.to.detail.is_empty() %} <span class="muted">{{ p.to.detail }}</span>{% endif %}</div>
+              </td>
               <td>{{ p.reference }}</td>
+              <td class="nowrap">{{ p.rail }}</td>
               <td class="num nowrap"><strong>{{ p.amount }}</strong> {{ p.currency }}</td>
               <td><span class="status status-{{ p.status }}">{{ p.status }}</span></td>
               <td class="row-actions">
-                {% if p.pending %}
+                {% if p.can_cancel || p.can_settle %}
                   <form method="post" action="/{{ pages.slug }}/{{ p.id }}/status">
                     <input type="hidden" name="filter" value="{% if let Some(s) = filter %}{{ s }}{% endif %}">
-                    <button name="status" value="completed" class="small">Complete</button>
-                    <button name="status" value="failed" class="small secondary">Fail</button>
-                    <button name="status" value="cancelled" class="small secondary">Cancel</button>
+                    {# Submitted: its file has gone to the bank. These stand in for the bank's reply. #}
+                    {% if p.can_settle %}
+                      <button name="status" value="completed" class="small" title="The bank confirmed it">Complete</button>
+                      <button name="status" value="failed" class="small secondary" title="The bank rejected it">Fail</button>
+                    {% endif %}
+                    {% if p.can_cancel %}<button name="status" value="cancelled" class="small secondary">Cancel</button>{% endif %}
                   </form>
                 {% endif %}
               </td>

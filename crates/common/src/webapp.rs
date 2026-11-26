@@ -1,4 +1,4 @@
-//! The shell the Payment, Transfer and Account web apps run on.
+//! The shell every web app (Payments, Transfers, Accounts, Settlement, Money) runs on.
 //!
 //! Every app gets, for free: the shared layout (`templates/base.html`) with a header
 //! and nav, the connectivity page at `/connectivity` (app → Broker → database), the

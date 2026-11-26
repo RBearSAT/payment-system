@@ -57,10 +57,17 @@ async fn summary(State(s): State<AppState>) -> Result<Json<Summary>, AppError> {
             })
             .collect::<Result<_, AppError>>()?;
 
+    let files_written = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM settlement_batches WHERE status = 'written'",
+    )
+    .fetch_one(&s.db)
+    .await?;
+
     Ok(Json(Summary {
         instructions,
         completed_volumes,
         accounts,
+        files_written,
     }))
 }
 

@@ -5,12 +5,14 @@
 //! | POST   | `/instructions`      | Create one (starts `pending`)                    |
 //! | GET    | `/instructions`      | List, newest first; `?kind=&status=&limit=`      |
 //! | GET    | `/instructions/{id}` | Fetch one                                        |
-//! | PATCH  | `/instructions/{id}` | Change status: `{"status": "completed"}` etc.    |
+//! | PATCH  | `/instructions/{id}` | Cancel a pending one; complete / fail a submitted one |
 //!
 //! There's deliberately no DELETE: financial records are cancelled, never removed.
 //!
-//! Both accounts must exist, be active and hold the instruction's currency, both when
-//! it's created and when it's completed (see `account_checks.rs`).
+//! The accounts are checked when an instruction is created, which also decides its rail
+//! (see `account_checks.rs`), and again when the Settlement app writes its file
+//! (`settlement.rs`). Only the Settlement app makes an instruction `submitted`; after
+//! that, Complete / Fail record the bank's result.
 
 use axum::{
     Json, Router,
@@ -26,11 +28,13 @@ use common::instructions::{
     Instruction, InstructionKind, InstructionStatus, NewInstruction, StatusChange,
 };
 use serde::Deserialize;
+use sqlx::PgConnection;
 
 use crate::{
     AppState,
     account_checks::{self, Parties},
     error::AppError,
+    settlement,
 };
 
 const DEFAULT_LIMIT: i64 = 50;
@@ -42,9 +46,10 @@ pub fn routes() -> Router<AppState> {
         .route("/instructions/{id}", get(fetch).patch(change_status))
 }
 
-/// A row as stored: kind and status are TEXT, parsed into enums by `into_instruction`.
+/// A row as stored: kind, status and rail are TEXT, parsed into enums by
+/// `into_instruction`.
 #[derive(sqlx::FromRow)]
-struct Row {
+pub struct Row {
     id: i64,
     kind: String,
     status: String,
@@ -53,12 +58,14 @@ struct Row {
     debtor_account: String,
     creditor_account: String,
     reference: String,
+    rail: String,
+    batch_id: Option<i64>,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
 }
 
 impl Row {
-    fn into_instruction(self) -> Result<Instruction, AppError> {
+    pub fn into_instruction(self) -> Result<Instruction, AppError> {
         Ok(Instruction {
             id: self.id,
             kind: self.kind.parse().map_err(AppError::Internal)?,
@@ -68,6 +75,8 @@ impl Row {
             debtor_account: self.debtor_account,
             creditor_account: self.creditor_account,
             reference: self.reference,
+            rail: self.rail.parse().map_err(AppError::Internal)?,
+            batch_id: self.batch_id,
             created_at: self.created_at,
             updated_at: self.updated_at,
         })
@@ -93,16 +102,17 @@ async fn create(
     let parties = Parties {
         kind: new.kind,
         currency: &new.currency,
+        amount_minor: new.amount_minor,
         debtor: &new.debtor_account,
         creditor: &new.creditor_account,
     };
-    if let Some(reason) = account_checks::check(&mut tx, &parties).await? {
-        return Err(AppError::BadRequest(reason));
-    }
+    let rail = account_checks::check(&mut tx, &parties, Utc::now().date_naive())
+        .await?
+        .map_err(AppError::BadRequest)?;
     let row = sqlx::query_as::<_, Row>(
         "INSERT INTO payment_instructions
-             (kind, amount_minor, currency, debtor_account, creditor_account, reference)
-         VALUES ($1, $2, $3, $4, $5, $6)
+             (kind, amount_minor, currency, debtor_account, creditor_account, reference, rail)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)
          RETURNING *",
     )
     .bind(new.kind.as_str())
@@ -111,6 +121,7 @@ async fn create(
     .bind(&new.debtor_account)
     .bind(&new.creditor_account)
     .bind(&new.reference)
+    .bind(rail.as_str())
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -118,6 +129,7 @@ async fn create(
     tracing::info!(
         id = instruction.id,
         kind = %instruction.kind,
+        rail = %instruction.rail,
         "instruction created"
     );
     Ok((StatusCode::CREATED, Json(instruction)))
@@ -172,48 +184,35 @@ async fn fetch(
     Ok(Json(row.into_instruction()?))
 }
 
-/// Move a pending instruction to a final status. Completing re-checks the accounts
-/// (one may have been frozen or closed since); failing or cancelling never needs to.
-///
-/// It all runs in one transaction: `FOR UPDATE` locks the instruction, so two concurrent
-/// requests can't both change it, and the account check locks the accounts too.
+/// Cancel a pending instruction, or record the bank's result (completed / failed) for a
+/// submitted one. `FOR UPDATE` locks the instruction, so two concurrent requests can't
+/// both change it. Accounts aren't re-checked: the money has already moved (or not) by
+/// the time the bank replies.
 async fn change_status(
     State(s): State<AppState>,
     Path(id): Path<i64>,
     payload: Result<Json<StatusChange>, JsonRejection>,
 ) -> Result<Json<Instruction>, AppError> {
     let next = body(payload)?.status;
-    if !next.is_final() {
-        return Err(AppError::BadRequest(format!(
-            "status can only be changed to a final state: {}",
-            final_states()
-        )));
+    if next == InstructionStatus::Submitted || next == InstructionStatus::Pending {
+        return Err(AppError::BadRequest(
+            "status can only be changed to cancelled, completed or failed; instructions become submitted when the Settlement app sends their file"
+                .into(),
+        ));
     }
 
     let mut tx = s.db.begin().await?;
-    let current =
-        sqlx::query_as::<_, Row>("SELECT * FROM payment_instructions WHERE id = $1 FOR UPDATE")
-            .bind(id)
-            .fetch_one(&mut *tx)
-            .await?
-            .into_instruction()?;
-
+    let current = lock(&mut tx, id).await?;
     if !current.status.can_become(next) {
-        return Err(AppError::Conflict(format!(
-            "instruction {id} is already {} and can't change",
-            current.status
-        )));
+        return Err(AppError::Conflict(refusal(id, current.status, next)));
     }
-    if next == InstructionStatus::Completed {
-        let parties = Parties {
-            kind: current.kind,
-            currency: &current.currency,
-            debtor: &current.debtor_account,
-            creditor: &current.creditor_account,
-        };
-        if let Some(reason) = account_checks::check(&mut tx, &parties).await? {
-            return Err(AppError::Conflict(format!("can't complete: {reason}")));
-        }
+    // A bank result only makes sense once the file has actually reached the outbox.
+    if let Some(batch_id) = current.batch_id
+        && !settlement::batch_written(&mut tx, batch_id).await?
+    {
+        return Err(AppError::Conflict(format!(
+            "instruction {id}'s transaction file hasn't been written yet"
+        )));
     }
 
     let row = sqlx::query_as::<_, Row>(
@@ -232,11 +231,25 @@ async fn change_status(
     Ok(Json(instruction))
 }
 
-fn final_states() -> String {
-    InstructionStatus::ALL
-        .iter()
-        .filter(|s| s.is_final())
-        .map(|s| s.as_str())
-        .collect::<Vec<_>>()
-        .join(", ")
+async fn lock(conn: &mut PgConnection, id: i64) -> Result<Instruction, AppError> {
+    sqlx::query_as::<_, Row>("SELECT * FROM payment_instructions WHERE id = $1 FOR UPDATE")
+        .bind(id)
+        .fetch_one(conn)
+        .await?
+        .into_instruction()
+}
+
+/// Why `current` can't become `next`, in words.
+fn refusal(id: i64, current: InstructionStatus, next: InstructionStatus) -> String {
+    use InstructionStatus::*;
+    match (current, next) {
+        (c, _) if c.is_final() => format!("instruction {id} is already {c} and can't change"),
+        (Pending, Completed | Failed) => format!(
+            "instruction {id} is still pending: it can be {next} once its file has been sent to the bank"
+        ),
+        (Submitted, Cancelled) => {
+            format!("instruction {id} has been sent to the bank and can't be cancelled")
+        }
+        _ => format!("instruction {id} is {current} and can't become {next}"),
+    }
 }
