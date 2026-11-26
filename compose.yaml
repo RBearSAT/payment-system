@@ -1,0 +1,63 @@
+# Builds the images Kubernetes runs (`docker compose build`), and can also run the whole
+# system locally without Kubernetes (`docker compose up -d`).
+#
+#   browser -> payment-app / transfer-app / account-app -> broker -> db
+#
+# Only the three web apps publish ports. The Broker and Postgres are reachable only on
+# the private Compose network, by service name.
+
+x-app: &web-app
+  restart: unless-stopped
+  environment:
+    BROKER_URL: http://broker:8080
+    RUST_LOG: ${RUST_LOG:-info}
+  depends_on:
+    - broker
+
+services:
+  payment-app:
+    <<: *web-app
+    build: { context: ., args: { SERVICE: payment-app } }
+    image: paysys-payment-app:latest
+    ports: ["${PAYMENTS_PORT:-8001}:3000"]
+
+  transfer-app:
+    <<: *web-app
+    build: { context: ., args: { SERVICE: transfer-app } }
+    image: paysys-transfer-app:latest
+    ports: ["${TRANSFERS_PORT:-8002}:3000"]
+
+  account-app:
+    <<: *web-app
+    build: { context: ., args: { SERVICE: account-app } }
+    image: paysys-account-app:latest
+    ports: ["${ACCOUNTS_PORT:-8003}:3000"]
+
+  broker:
+    build: { context: ., args: { SERVICE: broker } }
+    image: paysys-broker:latest
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}
+      RUST_LOG: ${RUST_LOG:-info}
+    depends_on:
+      db:
+        condition: service_healthy
+
+  db:
+    image: postgres:17
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  pgdata:

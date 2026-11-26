@@ -1,0 +1,8 @@
+target/
+.git/
+.idea/
+.vscode/
+.github/
+k8s/
+.env
+*.md

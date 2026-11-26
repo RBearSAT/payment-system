@@ -1,0 +1,14 @@
+[package]
+name = "broker"
+description = "Payment Broker: the API that owns the database and manages payment instructions."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+common.workspace = true
+anyhow.workspace = true
+axum.workspace = true
+sqlx.workspace = true
+tokio.workspace = true
+tracing.workspace = true

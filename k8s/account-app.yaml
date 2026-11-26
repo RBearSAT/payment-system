@@ -1,0 +1,46 @@
+# Accounts web app. Public through the Ingress; talks only to the Broker.
+apiVersion: v1
+kind: Service
+metadata:
+  name: account-app
+spec:
+  selector:
+    app.kubernetes.io/name: account-app
+  ports:
+    - name: http
+      port: 3000
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: account-app
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: account-app
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: account-app
+    spec:
+      containers:
+        - name: account-app
+          image: paysys-account-app:latest
+          imagePullPolicy: Never
+          env:
+            - name: BROKER_URL
+              value: http://broker:8080
+            - name: RUST_LOG
+              value: info
+          ports:
+            - name: http
+              containerPort: 3000
+          readinessProbe:
+            httpGet: { path: /health, port: http }
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: { path: /health, port: http }
+            periodSeconds: 20
+          resources:
+            requests: { cpu: 50m, memory: 32Mi }

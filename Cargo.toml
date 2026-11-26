@@ -1,0 +1,30 @@
+# One Cargo workspace for the whole system: every service shares one Cargo.lock,
+# one target/ folder and the `common` crate.
+[workspace]
+resolver = "3"
+members = [
+    "crates/common",
+    "services/broker",
+    "services/payment-app",
+    "services/transfer-app",
+    "services/account-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+common = { path = "crates/common" }
+anyhow = "1"
+askama = "0.14"
+axum = "0.8"
+chrono = "0.4"
+reqwest = { version = "0.12", default-features = false, features = ["json"] }
+serde = { version = "1", features = ["derive"] }
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres"] }
+tokio = { version = "1", features = ["full"] }
+tower-http = { version = "0.6", features = ["trace", "set-header"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

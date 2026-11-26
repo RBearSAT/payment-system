@@ -1,0 +1,28 @@
+# Each web app gets its own host name on Rancher Desktop's Traefik (port 80).
+# *.localhost always points at your own machine, so no hosts-file edits are needed.
+# The Broker and database are deliberately not exposed.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: web-apps
+spec:
+  ingressClassName: traefik
+  rules:
+    - host: payments.localhost
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend: { service: { name: payment-app, port: { name: http } } }
+    - host: transfers.localhost
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend: { service: { name: transfer-app, port: { name: http } } }
+    - host: accounts.localhost
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend: { service: { name: account-app, port: { name: http } } }

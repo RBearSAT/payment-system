@@ -1,0 +1,4 @@
+target/
+.env
+k8s/secrets.env
+.idea/

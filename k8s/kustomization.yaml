@@ -1,0 +1,26 @@
+# Deploys the Payment System to Kubernetes (Rancher Desktop's built-in cluster).
+#   kubectl apply -k k8s/        # create / update everything
+#   kubectl delete -k k8s/       # remove it (the database volume goes too)
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: payment-system
+
+labels:
+  - pairs:
+      app.kubernetes.io/part-of: payment-system
+
+resources:
+  - namespace.yaml
+  - db.yaml
+  - broker.yaml
+  - payment-app.yaml
+  - transfer-app.yaml
+  - account-app.yaml
+  - ingress.yaml
+
+# Database credentials come from k8s/secrets.env (git-ignored; copy secrets.env.example).
+secretGenerator:
+  - name: db-credentials
+    envs:
+      - secrets.env
