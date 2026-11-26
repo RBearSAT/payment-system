@@ -47,6 +47,14 @@ spec:
               value: postgres://$(POSTGRES_USER):$(POSTGRES_PASSWORD)@db:5432/$(POSTGRES_DB)
             - name: RUST_LOG
               value: info
+            # Seals account numbers (public key only), spots duplicates, and guards the
+            # settlement endpoints.
+            - name: SEAL_PUBLIC_KEY
+              valueFrom: { secretKeyRef: { name: broker-keys, key: SEAL_PUBLIC_KEY } }
+            - name: FINGERPRINT_KEY
+              valueFrom: { secretKeyRef: { name: broker-keys, key: FINGERPRINT_KEY } }
+            - name: SETTLEMENT_TOKEN
+              valueFrom: { secretKeyRef: { name: broker-keys, key: SETTLEMENT_TOKEN } }
           ports:
             - name: http
               containerPort: 8080

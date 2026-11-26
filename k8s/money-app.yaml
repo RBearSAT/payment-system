@@ -39,6 +39,8 @@ spec:
               value: http://transfers.localhost
             - name: ACCOUNTS_URL
               value: http://accounts.localhost
+            - name: SETTLEMENT_URL
+              value: http://settlement.localhost
             # ...and where the hub checks each app is up (inside the cluster).
             - name: PAYMENTS_INTERNAL_URL
               value: http://payment-app:3000
@@ -46,6 +48,8 @@ spec:
               value: http://transfer-app:3000
             - name: ACCOUNTS_INTERNAL_URL
               value: http://account-app:3000
+            - name: SETTLEMENT_INTERNAL_URL
+              value: http://settlement-app:3000
             - name: RUST_LOG
               value: info
           ports:

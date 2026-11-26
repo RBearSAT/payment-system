@@ -1,0 +1,19 @@
+# Only the Broker may connect to Postgres. (The Broker's settlement endpoints are
+# protected by SETTLEMENT_TOKEN rather than here: a NetworkPolicy works on ports, not
+# URL paths, and every app needs to reach the Broker.)
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: db-only-from-broker
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: db
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: broker
+      ports:
+        - port: 5432
