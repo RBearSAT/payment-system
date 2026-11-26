@@ -9,6 +9,9 @@
 //!
 //! There's deliberately no DELETE: accounts are closed, never removed.
 //!
+//! A US routing number must be in the routing directory once that's loaded
+//! (`routing_directory.rs`); the account then carries its bank's name.
+//!
 //! Opening an account is the only time a full number reaches the Broker. It's
 //! validated, sealed to the Settlement app's public key (the Broker can't open it
 //! again), masked, and fingerprinted to spot duplicates. Responses, logs and error
@@ -27,7 +30,7 @@ use chrono::{DateTime, Utc};
 use common::accounts::{Account, AccountDetails, AccountStatus, AccountStatusChange, NewAccount};
 use serde::Deserialize;
 
-use crate::{AppState, error::AppError};
+use crate::{AppState, error::AppError, routing_directory::check_us_routing};
 
 const DEFAULT_LIMIT: i64 = 50;
 const MAX_LIMIT: i64 = 200;
@@ -35,8 +38,8 @@ const MAX_LIMIT: i64 = 200;
 /// The columns of `accounts` that may leave the Broker: everything except the sealed
 /// number and the fingerprint.
 pub const PUBLIC_COLUMNS: &str = "id, account_ref, name, currency, status, kind, \
-    routing_number, account_type, sort_code, bic, country, card_brand, card_exp_month, \
-    card_exp_year, number_masked, created_at, updated_at";
+    routing_number, bank_name, account_type, sort_code, bic, country, card_brand, \
+    card_exp_month, card_exp_year, number_masked, created_at, updated_at";
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -54,6 +57,7 @@ pub struct Row {
     pub status: String,
     pub kind: String,
     pub routing_number: Option<String>,
+    pub bank_name: Option<String>,
     pub account_type: Option<String>,
     pub sort_code: Option<String>,
     pub bic: Option<String>,
@@ -91,6 +95,7 @@ impl Row {
             kind: self.kind.parse().map_err(AppError::Internal)?,
             details: AccountDetails {
                 routing_number: self.routing_number,
+                bank_name: self.bank_name,
                 account_type: parse_opt(self.account_type)?,
                 sort_code: self.sort_code,
                 bic: self.bic,
@@ -124,6 +129,13 @@ async fn create(
     let fingerprint = s.keys.fingerprints.fingerprint(&valid.identity);
 
     let mut tx = s.db.begin().await?;
+    // A US routing number must also be in the routing directory, once it's loaded.
+    let mut bank_name = None;
+    if let Some(routing) = &valid.details.routing_number {
+        bank_name = check_us_routing(&mut tx, routing)
+            .await?
+            .map_err(AppError::BadRequest)?;
+    }
     // The reference comes first: the sealed number is bound to it.
     let n: i64 = sqlx::query_scalar("SELECT nextval('account_ref_seq')")
         .fetch_one(&mut *tx)
@@ -139,8 +151,8 @@ async fn create(
     let row = sqlx::query_as::<_, Row>(&format!(
         "INSERT INTO accounts (account_ref, name, currency, kind, routing_number, account_type,
              sort_code, bic, country, card_brand, card_exp_month, card_exp_year,
-             number_sealed, number_masked, fingerprint)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+             number_sealed, number_masked, fingerprint, bank_name)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
          RETURNING {PUBLIC_COLUMNS}"
     ))
     .bind(&account_ref)
@@ -158,6 +170,7 @@ async fn create(
     .bind(&sealed)
     .bind(&d.number_masked)
     .bind(&fingerprint)
+    .bind(&bank_name)
     .fetch_one(&mut *tx)
     .await;
 

@@ -109,7 +109,7 @@ it. References are unique but can have gaps (a refused open still uses one up).
 
 | Kind | Encrypted, shown masked | Plain, shown in full | Checks | Currency |
 |---|---|---|---|---|
-| `us_bank` | account number (4–17 digits) | routing number, checking/savings | ABA checksum | USD |
+| `us_bank` | account number (4–17 digits) | routing number and its bank, checking/savings | ABA checksum; in the [routing directory](#routing-directory) once it's loaded | USD |
 | `uk_bank` | account number (8 digits) | sort code | format | GBP |
 | `eu_bank` | IBAN | BIC (optional), country | length per SEPA country, mod-97 | EUR |
 | `card` | card number | brand, expiry | Luhn, **published test cards only**, not expired | any |
@@ -143,6 +143,34 @@ curl -X POST localhost:8080/accounts -H 'content-type: application/json' -d '{"n
 curl 'localhost:8080/accounts?status=active'
 curl -X PATCH localhost:8080/accounts/1 -H 'content-type: application/json' -d '{"status": "frozen"}'
 ```
+
+### Routing directory
+
+US routing numbers are checked against the Federal Reserve's **FedACH Participant
+directory**, kept in the `routing_directory` table. It isn't in this repository (the
+Federal Reserve Banks publish it under their own terms of use) and starts empty. To load
+it, download the fixed-width text file (`FedACHdir.txt`) from the E-Payments Routing
+Directory at frbservices.org, then upload it on the Accounts app's **Routing directory**
+page (http://accounts.localhost/routing), or:
+
+```bash
+curl -X PUT localhost:8080/routing-directory --data-binary @FedACHdir.txt
+curl localhost:8080/routing-directory              # {"entries", "loaded_at", "latest_change"}
+curl localhost:8080/routing-directory/021000021    # one routing number's bank, or 404
+```
+
+- **Empty:** routing numbers are only checked for their check digit, and accounts have no
+  bank name (`details.bank_name` is `null`).
+- **Loaded:** a new US account's routing number must be listed (400 otherwise), and one
+  the Federal Reserve has replaced is refused with its successor named. The account stores
+  the bank's name (`details.bank_name`), shown on the Accounts page.
+- **Each load replaces the whole directory**, in one transaction: a file with any bad line
+  (wrong length, bad check digit, duplicate, JSON instead of text) is refused with its
+  line number and nothing changes. It then refreshes the bank name of every US account
+  whose routing number is listed; accounts whose number dropped out keep theirs and stay
+  open. Reload it now and then; the Federal Reserve updates it every business day.
+- Parsing and the file layout: `crates/common/src/routing_directory.rs`; Broker side:
+  `services/broker/src/routing_directory.rs`.
 
 ## Settlement (transaction files)
 
@@ -257,7 +285,7 @@ PORT=3001 cargo run -p payment-app
 
 ```bash
 cargo test --workspace         # unit tests (CI runs these, plus fmt and clippy)
-python tests/regression.py     # end-to-end regression: about 220 checks, a few minutes (CI runs it too)
+python tests/regression.py     # end-to-end regression: about 260 checks, a few minutes (CI runs it too)
 ```
 
 The regression test needs Docker, cargo and Python 3.9+ (no packages). It builds the
@@ -266,6 +294,9 @@ and freshly generated keys. It never touches Compose or the cluster, and removes
 when it's done. It covers:
 
 - opening every account kind, and every validation rule and duplicate case;
+- the routing directory: opening US accounts before and after it's loaded, refused files,
+  lookups, replaced and unlisted routing numbers, bank names, and the upload page (made-up
+  test banks, not real directory data);
 - every rail, the rails' limits, and every instruction and account status change;
 - the Settlement API (token, batch rules, concurrent claims) and each file format's
   structure and totals;
@@ -294,6 +325,7 @@ outbox files for a look afterwards; `--no-build` skips the build. Postgres uses 
 | Change a transaction file format | `services/settlement-app/src/files/` (`nacha.rs`, `bacs.rs`, `sepa.rs`, `card.rs`) |
 | Change how batches are claimed | `services/broker/src/settlement.rs` (types: `crates/common/src/settlement.rs`) |
 | Change the Accounts page | `services/account-app/src/pages.rs`, `services/account-app/templates/accounts.html` |
+| Change the routing directory (file parsing, the check on opening, its page) | `crates/common/src/routing_directory.rs`, `services/broker/src/routing_directory.rs`, `services/account-app/src/routing.rs` + `templates/routing.html` |
 | Change the hub | `services/money-app/src/hub.rs`, `services/money-app/templates/hub.html`; its numbers come from `services/broker/src/summary.rs` |
 | Change a type the Broker returns | `crates/common/src/broker.rs` (shared by the Broker and the apps) |
 | Call a new Broker endpoint from the apps | `crates/common/src/broker.rs` (`BrokerClient`) |
@@ -322,6 +354,9 @@ outbox files for a look afterwards; `--no-build` skips the build. Postgres uses 
 | GET | `/accounts` | List, newest first. Optional `?status=`, `?limit=` (1–200, default 50) |
 | GET | `/accounts/{id}` | Fetch one |
 | PATCH | `/accounts/{id}` | `{"status": "active" \| "frozen" \| "closed"}`; follows the lifecycle above |
+| GET | `/routing-directory` | How many routing numbers are loaded, when, and the file's latest change date |
+| PUT | `/routing-directory` | Replace the directory with a FedACH directory file (the raw file as the body, up to 32 MB) |
+| GET | `/routing-directory/{routing_number}` | One routing number's bank; 404 if it isn't listed |
 | GET | `/summary` | Counts of instructions (by kind and status) and accounts (by status), completed volume per kind and currency, and files written; used by the hub |
 | GET | `/settlement` | Pending per rail and the latest batches. **All `/settlement` endpoints need `Authorization: Bearer $SETTLEMENT_TOKEN`** (401 otherwise) |
 | POST | `/settlement/batches` | `{"rail": "ach"}`: claim pending instructions; returns them with sealed numbers |
@@ -355,6 +390,8 @@ other apps' `HUB_URL` sets where their header link points.
 | GET | `/` | Account list (`?status=frozen` etc.) and the open-account form (`?new=us_bank` / `uk_bank` / `eu_bank` / `card`) |
 | POST | `/accounts` | Open an account, then redirect to the list |
 | POST | `/accounts/{id}/status` | Freeze / unfreeze / close, then redirect |
+| GET | `/routing` | Routing directory: what's loaded, and a lookup (`?number=021000021`) |
+| POST | `/routing/directory` | Upload a FedACH directory file (multipart, field `file`), then redirect |
 
 **Settlement app** (http://settlement.localhost)
 

@@ -1,0 +1,64 @@
+{% extends "base.html" %}
+
+{% block title %}Routing directory{% endblock %}
+
+{% block content %}
+<h1>Routing directory</h1>
+<p class="muted">The Federal Reserve's list of US routing numbers and their banks. Once it's loaded, a US bank account can only be opened with a routing number in it, and shows its bank.</p>
+
+{% if let Some(n) = notice %}
+  <p class="notice{% if n.is_error %} error{% endif %}" role="status">{{ n.text }}</p>
+{% endif %}
+
+<section class="card">
+  {% if status.entries > 0 %}
+    <dl>
+      <dt>Routing numbers</dt><dd>{{ status.entries }}</dd>
+      <dt>Loaded</dt><dd>{{ status.loaded_at }}</dd>
+      {% if !status.latest_change.is_empty() %}<dt>Latest change in the file</dt><dd>{{ status.latest_change }}</dd>{% endif %}
+    </dl>
+  {% else %}
+    <p class="directory-empty"><strong>Not loaded yet.</strong> Until it is, routing numbers are only checked for their check digit, and accounts don't show a bank. Upload the directory below.</p>
+  {% endif %}
+</section>
+
+<section class="card">
+  <h2>Look up a routing number</h2>
+  <form method="get" action="/routing" class="form-grid lookup-form">
+    <label>Routing number
+      <input name="number" value="{{ number }}" inputmode="numeric" maxlength="11" placeholder="e.g. 021000021" required>
+    </label>
+    <div><button type="submit">Look up</button></div>
+  </form>
+  {% match lookup %}
+    {% when Some(Lookup::Found(e)) %}
+      <h3 class="bank-name">{{ e.bank_name }}</h3>
+      {% if e.replaced %}<p class="form-error">Replaced: payments go to <a href="/routing?number={{ e.new_routing_number }}"><code>{{ e.new_routing_number }}</code></a>. New accounts can't use this routing number.</p>{% endif %}
+      <dl>
+        <dt>Routing number</dt><dd><code>{{ e.routing_number }}</code></dd>
+        <dt>Address</dt><dd>{{ e.address }}{% if !e.address.is_empty() %}, {% endif %}{{ e.location }} {{ e.zip }}</dd>
+        {% if !e.phone.is_empty() %}<dt>Telephone</dt><dd>{{ e.phone }}</dd>{% endif %}
+        <dt>Office</dt><dd>{{ e.office }}</dd>
+        <dt>Record type</dt><dd>{{ e.record_type }}</dd>
+        <dt>Servicing Fed</dt><dd><code>{{ e.servicing_frb }}</code></dd>
+        {% if !e.change_date.is_empty() %}<dt>Last changed</dt><dd>{{ e.change_date }}</dd>{% endif %}
+      </dl>
+    {% when Some(Lookup::Missing(n)) %}
+      <p class="form-error"><code>{{ n }}</code> isn't in the routing directory.{% if status.entries == 0 %} (The directory isn't loaded.){% endif %}</p>
+    {% when Some(Lookup::Invalid(msg)) %}
+      <p class="form-error">{{ msg }}.</p>
+    {% when None %}
+  {% endmatch %}
+</section>
+
+<section class="card">
+  <h2>Load the directory</h2>
+  <p class="muted">Download the <strong>FedACH Participant directory</strong> as fixed-width text (<code>FedACHdir.txt</code>) from the Federal Reserve Banks' E-Payments Routing Directory at frbservices.org, under their terms of use, and upload it here. It replaces the whole directory; a file with any bad line is refused and nothing changes. US accounts' bank names are refreshed from it.</p>
+  <form method="post" action="/routing/directory" enctype="multipart/form-data" class="form-grid upload-form">
+    <label class="wide">FedACH directory file
+      <input type="file" name="file" accept=".txt,text/plain" required>
+    </label>
+    <div class="wide"><button type="submit">Load directory</button></div>
+  </form>
+</section>
+{% endblock %}

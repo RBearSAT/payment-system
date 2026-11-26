@@ -56,6 +56,9 @@ struct AccountsPage {
     form_error: Option<String>,
     /// Open the form section (after a rejected submit, or when a kind was picked).
     form_open: bool,
+    /// Whether the routing directory is loaded (so US routing numbers are checked
+    /// against it). `None` if the Broker couldn't say.
+    directory_loaded: Option<bool>,
 }
 
 /// One account, formatted for display, with the actions its status allows.
@@ -67,6 +70,8 @@ struct Row {
     /// Routing number, sort code or BIC, in full ("" for cards).
     bank_code: String,
     bank_code_label: &'static str,
+    /// US: the bank, from the routing directory ("" if unknown).
+    bank_name: String,
     /// Always masked, e.g. "XXXXX6789".
     number: String,
     currency: String,
@@ -90,6 +95,7 @@ impl From<Account> for Row {
                 AccountKind::EuBank => "BIC",
                 AccountKind::Card => "",
             },
+            bank_name: a.details.bank_name.clone().unwrap_or_default(),
             number: a.number_display(),
             opened: a.created_at.format("%Y-%m-%d").to_string(),
             account_ref: a.account_ref,
@@ -164,18 +170,33 @@ async fn list_page(
     let accounts = ctx.broker.list_accounts(filter, LIST_LIMIT).await?;
 
     // Name the account by its reference, looked up from the list (not echoed from the URL).
+    let find = |id: i64| accounts.iter().find(|a| a.id == id);
     let label = |id: i64| {
-        accounts
-            .iter()
-            .find(|a| a.id == id)
+        find(id)
             .map(|a| format!("Account {}", a.account_ref))
             .unwrap_or_else(|| format!("Account #{id}"))
     };
     let notice = error.or(match done {
-        Some(Done::Opened(id)) => Some(Notice::info(format!("{} opened.", label(id)))),
+        Some(Done::Opened(id)) => Some(Notice::info(
+            match find(id).and_then(|a| a.details.bank_name.as_deref()) {
+                Some(bank) => format!("{} opened at {bank}.", label(id)),
+                None => format!("{} opened.", label(id)),
+            },
+        )),
         Some(Done::Changed(id, s)) => Some(Notice::info(format!("{} is now {s}.", label(id)))),
         None => None,
     });
+
+    // Only the US form needs it; a Broker hiccup here shouldn't break the page.
+    let directory_loaded = if form.kind == AccountKind::UsBank {
+        ctx.broker
+            .routing_directory()
+            .await
+            .ok()
+            .map(|d| d.is_loaded())
+    } else {
+        None
+    };
 
     let status = if form_error.is_some() || notice.as_ref().is_some_and(|n| n.is_error) {
         StatusCode::BAD_REQUEST
@@ -193,6 +214,7 @@ async fn list_page(
         form_open: form_open || form_error.is_some(),
         form,
         form_error,
+        directory_loaded,
     })?;
     Ok((status, page).into_response())
 }
