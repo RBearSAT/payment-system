@@ -26,6 +26,10 @@ impl From<sqlx::Error> for AppError {
             sqlx::Error::Database(ref db) if db.is_check_violation() => {
                 AppError::BadRequest("the request breaks a data rule".into())
             }
+            // The database's foreign keys caught a reference to an account that doesn't exist.
+            sqlx::Error::Database(ref db) if db.is_foreign_key_violation() => {
+                AppError::BadRequest("an account in the request doesn't exist".into())
+            }
             other => AppError::Database(other),
         }
     }

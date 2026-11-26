@@ -22,15 +22,20 @@
       <input name="currency" value="{{ form.currency }}" maxlength="3" pattern="[A-Za-z]{3}" title="3-letter code, e.g. USD" required class="upper">
     </label>
     <label>{{ pages.from_label }} <span class="hint">debtor</span>
-      <input name="debtor_account" value="{{ form.debtor_account }}" maxlength="64" placeholder="{{ pages.from_placeholder }}" required>
+      <input name="debtor_account" value="{{ form.debtor_account }}" maxlength="64" placeholder="{{ pages.from_placeholder }}" required list="active-accounts" autocomplete="off">
     </label>
     <label>{{ pages.to_label }} <span class="hint">creditor</span>
-      <input name="creditor_account" value="{{ form.creditor_account }}" maxlength="64" placeholder="{{ pages.to_placeholder }}" required>
+      <input name="creditor_account" value="{{ form.creditor_account }}" maxlength="64" placeholder="{{ pages.to_placeholder }}" required list="active-accounts" autocomplete="off">
     </label>
     <label class="wide">Reference <span class="hint">optional</span>
       <input name="reference" value="{{ form.reference }}" maxlength="140" placeholder="{{ pages.reference_placeholder }}">
     </label>
     <div class="wide"><button type="submit">Create {{ pages.noun|lower }}</button></div>
+    {# Suggestions for the From/To fields: active accounts, shown as you type. #}
+    <datalist id="active-accounts">
+      {% for a in accounts %}<option value="{{ a.number }}">{{ a.name }} · {{ a.currency }}</option>{% endfor %}
+    </datalist>
+    <p class="wide muted form-note">Both accounts must be active and in the same currency as the {{ pages.noun|lower }}. Manage them in the Accounts app.</p>
   </form>
 </details>
 

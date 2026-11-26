@@ -3,6 +3,7 @@
 //! `instructions.rs`) and accounts (`accounts.rs`), and it reports its own health and its
 //! database connection.
 
+mod account_checks;
 mod accounts;
 mod error;
 mod instructions;

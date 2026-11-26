@@ -8,6 +8,9 @@
 //! | PATCH  | `/instructions/{id}` | Change status: `{"status": "completed"}` etc.    |
 //!
 //! There's deliberately no DELETE: financial records are cancelled, never removed.
+//!
+//! Both accounts must exist, be active and hold the instruction's currency, both when
+//! it's created and when it's completed (see `account_checks.rs`).
 
 use axum::{
     Json, Router,
@@ -24,7 +27,11 @@ use common::instructions::{
 };
 use serde::Deserialize;
 
-use crate::{AppState, error::AppError};
+use crate::{
+    AppState,
+    account_checks::{self, Parties},
+    error::AppError,
+};
 
 const DEFAULT_LIMIT: i64 = 50;
 const MAX_LIMIT: i64 = 200;
@@ -80,6 +87,18 @@ async fn create(
     payload: Result<Json<NewInstruction>, JsonRejection>,
 ) -> Result<(StatusCode, Json<Instruction>), AppError> {
     let new = body(payload)?.normalized().map_err(AppError::BadRequest)?;
+
+    // Check the accounts and insert in one transaction, so the accounts can't change in between.
+    let mut tx = s.db.begin().await?;
+    let parties = Parties {
+        kind: new.kind,
+        currency: &new.currency,
+        debtor: &new.debtor_account,
+        creditor: &new.creditor_account,
+    };
+    if let Some(reason) = account_checks::check(&mut tx, &parties).await? {
+        return Err(AppError::BadRequest(reason));
+    }
     let row = sqlx::query_as::<_, Row>(
         "INSERT INTO payment_instructions
              (kind, amount_minor, currency, debtor_account, creditor_account, reference)
@@ -92,8 +111,9 @@ async fn create(
     .bind(&new.debtor_account)
     .bind(&new.creditor_account)
     .bind(&new.reference)
-    .fetch_one(&s.db)
+    .fetch_one(&mut *tx)
     .await?;
+    tx.commit().await?;
     let instruction = row.into_instruction()?;
     tracing::info!(
         id = instruction.id,
@@ -152,8 +172,11 @@ async fn fetch(
     Ok(Json(row.into_instruction()?))
 }
 
-/// Move a pending instruction to a final status. The `status = 'pending'` condition makes
-/// the check and the change one atomic step, so two concurrent requests can't both win.
+/// Move a pending instruction to a final status. Completing re-checks the accounts
+/// (one may have been frozen or closed since); failing or cancelling never needs to.
+///
+/// It all runs in one transaction: `FOR UPDATE` locks the instruction, so two concurrent
+/// requests can't both change it, and the account check locks the accounts too.
 async fn change_status(
     State(s): State<AppState>,
     Path(id): Path<i64>,
@@ -167,35 +190,46 @@ async fn change_status(
         )));
     }
 
-    let updated = sqlx::query_as::<_, Row>(
+    let mut tx = s.db.begin().await?;
+    let current =
+        sqlx::query_as::<_, Row>("SELECT * FROM payment_instructions WHERE id = $1 FOR UPDATE")
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?
+            .into_instruction()?;
+
+    if !current.status.can_become(next) {
+        return Err(AppError::Conflict(format!(
+            "instruction {id} is already {} and can't change",
+            current.status
+        )));
+    }
+    if next == InstructionStatus::Completed {
+        let parties = Parties {
+            kind: current.kind,
+            currency: &current.currency,
+            debtor: &current.debtor_account,
+            creditor: &current.creditor_account,
+        };
+        if let Some(reason) = account_checks::check(&mut tx, &parties).await? {
+            return Err(AppError::Conflict(format!("can't complete: {reason}")));
+        }
+    }
+
+    let row = sqlx::query_as::<_, Row>(
         "UPDATE payment_instructions SET status = $1, updated_at = now()
-         WHERE id = $2 AND status = 'pending'
+         WHERE id = $2
          RETURNING *",
     )
     .bind(next.as_str())
     .bind(id)
-    .fetch_optional(&s.db)
+    .fetch_one(&mut *tx)
     .await?;
+    tx.commit().await?;
 
-    match updated {
-        Some(row) => {
-            let instruction = row.into_instruction()?;
-            tracing::info!(id, status = %next, "instruction status changed");
-            Ok(Json(instruction))
-        }
-        // Nothing updated: either it doesn't exist (404) or it's already final (409).
-        None => {
-            let current = sqlx::query_scalar::<_, String>(
-                "SELECT status FROM payment_instructions WHERE id = $1",
-            )
-            .bind(id)
-            .fetch_one(&s.db)
-            .await?;
-            Err(AppError::Conflict(format!(
-                "instruction {id} is already {current} and can't change"
-            )))
-        }
-    }
+    let instruction = row.into_instruction()?;
+    tracing::info!(id, status = %next, "instruction status changed");
+    Ok(Json(instruction))
 }
 
 fn final_states() -> String {

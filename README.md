@@ -49,6 +49,12 @@ Every instruction moves money from a **debtor** account (money comes from) to a
 - **Status:** every instruction starts `pending` and moves once to `completed`, `failed`
   or `cancelled`. Final instructions can't change (409 Conflict).
 - **No delete.** Financial records are cancelled, never removed.
+- **Accounts are checked.** Both accounts must exist, be `active`, and hold the
+  instruction's currency, both when it's created (400 otherwise) and when it's completed
+  (409: an account may have been frozen or closed in between). Failing or cancelling is
+  always allowed. The check runs in the same transaction as the change, with the accounts
+  locked, so they can't change halfway through. Foreign keys in the database back this up
+  for new instructions. Rules: `services/broker/src/account_checks.rs`.
 - Rules live in `crates/common/src/instructions.rs` (shared with the web apps); the
   database has matching CHECK constraints as a backstop.
 - The table is created by `services/broker/migrations/`, applied automatically when the
@@ -78,8 +84,7 @@ debtor/creditor account), a holder **name** and a **currency**.
   moves are refused with 409. No delete: accounts are closed, never removed.
 - Rules live in `crates/common/src/accounts.rs`; the table is created by a migration in
   `services/broker/migrations/`.
-- Not yet enforced: payments and transfers don't check that their accounts exist, are
-  active, or match the currency.
+- Instructions are checked against accounts (see below).
 
 ```bash
 curl -X POST localhost:8080/accounts -H 'content-type: application/json'   -d '{"number": "ACC-1001", "name": "Jane Doe", "currency": "USD"}'
@@ -147,6 +152,7 @@ PORT=3001 cargo run -p payment-app
 | Change the database schema | add a new file in `services/broker/migrations/` (never edit an applied one) |
 | Change instruction rules | `crates/common/src/instructions.rs` |
 | Change account rules | `crates/common/src/accounts.rs` (Broker side: `services/broker/src/accounts.rs`) |
+| Change which accounts an instruction may use | `services/broker/src/account_checks.rs` |
 | Change the Accounts page | `services/account-app/src/pages.rs`, `services/account-app/templates/accounts.html` |
 | Change a type the Broker returns | `crates/common/src/broker.rs` (shared by the Broker and the apps) |
 | Call a new Broker endpoint from the apps | `crates/common/src/broker.rs` (`BrokerClient`) |

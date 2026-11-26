@@ -25,6 +25,7 @@ use axum::{
 use serde::Deserialize;
 
 use crate::{
+    accounts::{Account, AccountStatus},
     broker::BrokerError,
     instructions::{Instruction, InstructionKind, InstructionStatus, NewInstruction},
     money,
@@ -33,6 +34,8 @@ use crate::{
 
 /// How many instructions the list shows (newest first).
 const LIST_LIMIT: i64 = 50;
+/// How many active accounts the From/To fields suggest.
+const SUGGESTION_LIMIT: i64 = 200;
 
 /// Which kind of instruction the pages manage, and how to talk about it.
 pub struct InstructionPages {
@@ -80,6 +83,8 @@ struct ListPage {
     /// Values for the new-instruction form (refilled after a rejected submit).
     form: NewForm,
     form_error: Option<String>,
+    /// Active accounts, suggested as you type in the From/To fields.
+    accounts: Vec<Account>,
 }
 
 /// One instruction, formatted for display.
@@ -150,6 +155,15 @@ async fn list_page(
         .broker
         .list_instructions(Some(pages.kind), filter, LIST_LIMIT)
         .await?;
+    // Only a convenience: if it fails, the page still works with plain text fields.
+    let accounts = ctx
+        .broker
+        .list_accounts(Some(AccountStatus::Active), SUGGESTION_LIMIT)
+        .await
+        .unwrap_or_else(|e| {
+            tracing::warn!("couldn't load account suggestions: {e}");
+            Vec::new()
+        });
     let status = if form_error.is_some() || notice.as_ref().is_some_and(|n| n.is_error) {
         StatusCode::BAD_REQUEST
     } else {
@@ -165,6 +179,7 @@ async fn list_page(
         notice,
         form,
         form_error,
+        accounts,
     })?;
     Ok((status, page).into_response())
 }
