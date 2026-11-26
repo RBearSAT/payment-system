@@ -158,6 +158,11 @@ string_enum!(UsAccountType, "account type");
 pub struct AccountDetails {
     /// US: 9-digit ABA routing number.
     pub routing_number: Option<String>,
+    /// US: the bank the routing number belongs to, from the routing directory (see
+    /// [`crate::routing_directory`]). `None` if the directory wasn't loaded when the
+    /// account was opened; filled in when it is.
+    #[serde(default)]
+    pub bank_name: Option<String>,
     /// US: checking or savings.
     pub account_type: Option<UsAccountType>,
     /// UK: 6-digit sort code, without dashes.

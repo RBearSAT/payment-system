@@ -10,6 +10,6 @@ common.workspace = true
 anyhow.workspace = true
 tokio.workspace = true
 askama.workspace = true
-axum.workspace = true
+axum = { workspace = true, features = ["multipart"] }
 serde.workspace = true
 chrono.workspace = true

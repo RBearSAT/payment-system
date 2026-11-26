@@ -1,6 +1,7 @@
 //! Payment Broker: the only service that talks to the database. The web apps call its
 //! JSON API to manage payment instructions (payments, transfers, disbursements; see
-//! `instructions.rs`) and accounts (`accounts.rs`); the Settlement app claims batches of
+//! `instructions.rs`), accounts (`accounts.rs`) and the US routing directory
+//! (`routing_directory.rs`); the Settlement app claims batches of
 //! instructions to send to the banks (`settlement.rs`). It also reports its own health
 //! and its database connection.
 //!
@@ -12,6 +13,7 @@ mod account_checks;
 mod accounts;
 mod error;
 mod instructions;
+mod routing_directory;
 mod settlement;
 mod summary;
 
@@ -110,6 +112,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/status", get(status))
         .merge(instructions::routes())
         .merge(accounts::routes())
+        .merge(routing_directory::routes())
         .merge(summary::routes())
         .merge(settlement::routes(state.clone()))
         .with_state(state);
