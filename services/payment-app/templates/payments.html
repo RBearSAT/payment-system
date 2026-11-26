@@ -1,0 +1,86 @@
+{% extends "base.html" %}
+
+{% block title %}Payments{% endblock %}
+
+{% block content %}
+<h1>Payments</h1>
+<p class="muted">{{ app.description }}</p>
+
+{% if let Some(n) = notice %}
+  <p class="notice{% if n.is_error %} error{% endif %}" role="status">{{ n.text }}</p>
+{% endif %}
+
+<!-- Collapsed until needed; opens by itself when a submit was rejected. -->
+<details class="card new-form"{% if form_error.is_some() %} open{% endif %}>
+  <summary>+ New payment</summary>
+  {% if let Some(msg) = form_error %}<p class="form-error">{{ msg }}</p>{% endif %}
+  <form method="post" action="/payments" class="form-grid">
+    <label>Amount
+      <input name="amount" value="{{ form.amount }}" inputmode="decimal" placeholder="125.50" required autocomplete="off">
+    </label>
+    <label>Currency
+      <input name="currency" value="{{ form.currency }}" maxlength="3" pattern="[A-Za-z]{3}" title="3-letter code, e.g. USD" required class="upper">
+    </label>
+    <label>From account <span class="hint">debtor</span>
+      <input name="debtor_account" value="{{ form.debtor_account }}" maxlength="64" placeholder="e.g. CUST-1001" required>
+    </label>
+    <label>To account <span class="hint">creditor</span>
+      <input name="creditor_account" value="{{ form.creditor_account }}" maxlength="64" placeholder="e.g. MERCHANT-9" required>
+    </label>
+    <label class="wide">Reference <span class="hint">optional</span>
+      <input name="reference" value="{{ form.reference }}" maxlength="140" placeholder="e.g. Invoice 42">
+    </label>
+    <div class="wide"><button type="submit">Create payment</button></div>
+  </form>
+</details>
+
+<nav class="tabs" aria-label="Filter by status">
+  {% for tab in tabs %}
+    <a href="{{ tab.href }}"{% if tab.active %} class="active" aria-current="page"{% endif %}>{{ tab.label }}</a>
+  {% endfor %}
+</nav>
+
+<section class="card flush">
+  {% if payments.is_empty() %}
+    <p class="empty muted">
+      {% if let Some(s) = filter %}No {{ s }} payments.{% else %}No payments yet. Use "+ New payment" above to create one.{% endif %}
+    </p>
+  {% else %}
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>#</th><th>Created (UTC)</th><th>From → To</th><th>Reference</th>
+            <th class="num">Amount</th><th>Status</th><th><span class="sr-only">Actions</span></th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for p in payments %}
+            <tr>
+              <td class="muted">{{ p.id }}</td>
+              <td class="nowrap">{{ p.created }}</td>
+              <td><code>{{ p.from }}</code> → <code>{{ p.to }}</code></td>
+              <td>{{ p.reference }}</td>
+              <td class="num nowrap"><strong>{{ p.amount }}</strong> {{ p.currency }}</td>
+              <td><span class="status status-{{ p.status }}">{{ p.status }}</span></td>
+              <td class="row-actions">
+                {% if p.pending %}
+                  <form method="post" action="/payments/{{ p.id }}/status">
+                    <input type="hidden" name="filter" value="{% if let Some(s) = filter %}{{ s }}{% endif %}">
+                    <button name="status" value="completed" class="small">Complete</button>
+                    <button name="status" value="failed" class="small secondary">Fail</button>
+                    <button name="status" value="cancelled" class="small secondary">Cancel</button>
+                  </form>
+                {% endif %}
+              </td>
+            </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% if payments.len() as i64 >= limit %}
+      <p class="muted table-note">Showing the latest {{ limit }}.</p>
+    {% endif %}
+  {% endif %}
+</section>
+{% endblock %}

@@ -1071,7 +1071,10 @@ name = "payment-app"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "askama",
+ "axum",
  "common",
+ "serde",
  "tokio",
 ]
 

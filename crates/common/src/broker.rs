@@ -3,10 +3,14 @@
 //! The Broker serializes these types and the web apps deserialize the same ones,
 //! so the two sides can't drift apart.
 
-use std::time::Duration;
+use std::{error::Error as _, fmt, time::Duration};
 
-use anyhow::Context;
-use serde::{Deserialize, Serialize};
+use reqwest::StatusCode;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+
+use crate::instructions::{
+    Instruction, InstructionKind, InstructionStatus, NewInstruction, StatusChange,
+};
 
 /// Response of the Broker's `GET /status`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -27,6 +31,34 @@ pub struct DatabaseStatus {
     pub latency_ms: Option<f64>,
     pub server_version: Option<String>,
     pub error: Option<String>,
+}
+
+/// What went wrong calling the Broker.
+#[derive(Debug)]
+pub enum BrokerError {
+    /// The Broker refused the request (400 invalid, 409 conflict). The message is the
+    /// Broker's own explanation and is safe to show to users.
+    Rejected(String),
+    NotFound,
+    /// Couldn't reach the Broker, or it (or its database) failed.
+    Unavailable(String),
+}
+
+impl fmt::Display for BrokerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Rejected(msg) | Self::Unavailable(msg) => f.write_str(msg),
+            Self::NotFound => f.write_str("not found"),
+        }
+    }
+}
+
+impl std::error::Error for BrokerError {}
+
+/// Shape of the Broker's error responses: {"error": "..."}
+#[derive(Deserialize)]
+struct ErrorBody {
+    error: String,
 }
 
 /// Talks to the Broker over HTTP. Cheap to clone (the connection pool is shared).
@@ -51,15 +83,98 @@ impl BrokerClient {
         &self.base_url
     }
 
-    pub async fn status(&self) -> anyhow::Result<BrokerStatus> {
-        let url = format!("{}/status", self.base_url);
-        let resp = self
-            .http
-            .get(&url)
-            .send()
-            .await
-            .with_context(|| format!("could not reach the Broker at {url}"))?
-            .error_for_status()?;
-        Ok(resp.json().await?)
+    pub async fn status(&self) -> Result<BrokerStatus, BrokerError> {
+        self.send(self.http.get(self.url("/status"))).await
     }
+
+    /// Newest first. `None` filters mean "any".
+    pub async fn list_instructions(
+        &self,
+        kind: Option<InstructionKind>,
+        status: Option<InstructionStatus>,
+        limit: i64,
+    ) -> Result<Vec<Instruction>, BrokerError> {
+        // The values are fixed lowercase names and a number, so no escaping is needed.
+        let mut path = format!("/instructions?limit={limit}");
+        if let Some(k) = kind {
+            path.push_str(&format!("&kind={k}"));
+        }
+        if let Some(s) = status {
+            path.push_str(&format!("&status={s}"));
+        }
+        self.send(self.http.get(self.url(&path))).await
+    }
+
+    pub async fn get_instruction(&self, id: i64) -> Result<Instruction, BrokerError> {
+        self.send(self.http.get(self.url(&format!("/instructions/{id}"))))
+            .await
+    }
+
+    pub async fn create_instruction(
+        &self,
+        new: &NewInstruction,
+    ) -> Result<Instruction, BrokerError> {
+        self.send(self.http.post(self.url("/instructions")).json(new))
+            .await
+    }
+
+    pub async fn change_status(
+        &self,
+        id: i64,
+        status: InstructionStatus,
+    ) -> Result<Instruction, BrokerError> {
+        let body = StatusChange { status };
+        self.send(
+            self.http
+                .patch(self.url(&format!("/instructions/{id}")))
+                .json(&body),
+        )
+        .await
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("{}{}", self.base_url, path)
+    }
+
+    /// Send a request and decode the JSON reply, turning failures into BrokerError.
+    async fn send<T: DeserializeOwned>(
+        &self,
+        request: reqwest::RequestBuilder,
+    ) -> Result<T, BrokerError> {
+        let unavailable = |e: reqwest::Error| {
+            BrokerError::Unavailable(format!(
+                "could not reach the Broker at {}: {}",
+                self.base_url,
+                describe(&e)
+            ))
+        };
+        let resp = request.send().await.map_err(unavailable)?;
+        let status = resp.status();
+        if status.is_success() {
+            return resp.json().await.map_err(unavailable);
+        }
+        let message = resp
+            .json::<ErrorBody>()
+            .await
+            .map(|b| b.error)
+            .unwrap_or_else(|_| status.to_string());
+        Err(match status {
+            StatusCode::BAD_REQUEST | StatusCode::CONFLICT => BrokerError::Rejected(message),
+            StatusCode::NOT_FOUND => BrokerError::NotFound,
+            _ => BrokerError::Unavailable(format!("the Broker returned {status}: {message}")),
+        })
+    }
+}
+
+/// reqwest's own message is vague ("error sending request"); add the underlying causes
+/// (e.g. "Connection refused").
+fn describe(e: &reqwest::Error) -> String {
+    let mut text = e.to_string();
+    let mut source = e.source();
+    while let Some(cause) = source {
+        text.push_str(": ");
+        text.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    text
 }

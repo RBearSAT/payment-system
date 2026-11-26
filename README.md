@@ -22,9 +22,14 @@ A Payment Broker in front of a Postgres database, used by three web apps:
 
 All of it is Rust (axum, sqlx, askama) in one Cargo workspace.
 
-**Current stage:** the Broker stores and manages payment instructions (see below). Each web
-app's home page still shows the connectivity check: the full path (app → Broker → database),
-live, hop by hop, with pod names, versions and timings (also as JSON at `/status`).
+**Current stage:** the Broker stores and manages payment instructions (see below), and the
+**Payments app** has its first real page: a payment list with status tabs, a form to create
+payments, and Complete / Fail / Cancel buttons for pending ones. Transfers and Accounts don't
+have pages yet, so their `/` goes to the connectivity page.
+
+Every app has a **Connectivity** page (`/connectivity`, linked in the header): the full path
+(app → Broker → database), checked live, hop by hop, with pod names, versions and timings
+(also as JSON at `/status`).
 
 ## Payment instructions
 
@@ -123,8 +128,9 @@ PORT=3001 cargo run -p payment-app
 | Change instruction rules | `crates/common/src/instructions.rs` |
 | Change a type the Broker returns | `crates/common/src/broker.rs` (shared by the Broker and the apps) |
 | Call a new Broker endpoint from the apps | `crates/common/src/broker.rs` (`BrokerClient`) |
-| Change the shared page or styles | `crates/common/templates/`, `crates/common/static/style.css` |
-| Add pages to one app | its `services/<app>/src/main.rs` (give it its own router and templates) |
+| Change the shared layout, connectivity or error pages, or styles | `crates/common/templates/`, `crates/common/static/style.css` |
+| Change how amounts are typed or shown | `crates/common/src/money.rs` |
+| Add pages to one app | its `src/pages.rs` + `templates/` (see payment-app). To extend the shared `base.html`, add an `askama.toml` like payment-app's and pass the routes to `webapp::run` |
 | Change Kubernetes settings | `k8s/` |
 
 ## Endpoints
@@ -141,11 +147,19 @@ PORT=3001 cargo run -p payment-app
 | GET | `/instructions/{id}` | Fetch one |
 | PATCH | `/instructions/{id}` | `{"status": "completed" \| "failed" \| "cancelled"}`; only from `pending` |
 
-**Each web app** (port 3000 in the container)
+**Payments app** (http://payments.localhost)
 
 | Method | Path | What |
 |---|---|---|
-| GET | `/` | Connectivity page |
+| GET | `/` | Payment list (`?status=pending` etc.) and the new-payment form |
+| POST | `/payments` | Create a payment, then redirect to the list |
+| POST | `/payments/{id}/status` | Complete / fail / cancel a pending payment, then redirect |
+
+**Every web app** (port 3000 in the container)
+
+| Method | Path | What |
+|---|---|---|
+| GET | `/connectivity` | Connectivity page (Transfers and Accounts also redirect `/` here) |
 | GET | `/status` | The same check as JSON |
 | GET | `/health` | Process is up |
 | GET | `/static/style.css` | Stylesheet (compiled into the binary) |

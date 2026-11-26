@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}{{ app.name }}{% endblock %} · Payment System</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body class="theme-{{ app.slug }}">
+  <header>
+    <a class="brand" href="/">Payment System</a>
+    <span class="app-badge">{{ app.name }}</span>
+    <nav>
+      {% for link in app.nav %}<a href="{{ link.href }}">{{ link.label }}</a>{% endfor %}
+      <a href="/connectivity">Connectivity</a>
+    </nav>
+  </header>
+  <main>
+    {% block content %}{% endblock %}
+  </main>
+</body>
+</html>
