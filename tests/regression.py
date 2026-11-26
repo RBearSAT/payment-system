@@ -6,10 +6,9 @@
 
 It starts a throwaway stack: its own Postgres (a Docker container), the Broker, the
 Payment, Transfer, Account, Settlement and Money apps, and fresh keys. Nothing touches
-Compose or the Kubernetes cluster. It then exercises the routing directory (with made-up
-banks), every account kind, every rail, the instruction and account lifecycles, the
-Settlement API and files, the web pages, and checks that full account numbers never appear
-outside the transaction files.
+Compose or the Kubernetes cluster. It then exercises every account kind, every rail, the
+instruction and account lifecycles, the Settlement API and files, the web pages, and checks
+that full account numbers never appear outside the transaction files.
 
 Needs Python 3.9+ (standard library only), Docker and cargo. Exits 0 when every check
 passes. Ports: Postgres on $REGRESSION_DB_PORT (55433), the services on 18181 and 13100-13105.
@@ -242,173 +241,6 @@ def mask(n):
     return "X" * len(n) if len(n) <= 4 else "X" * (len(n) - 4) + n[-4:]
 
 
-# ---------------------------------------------------------------- routing directory
-
-def with_check(eight):
-    """A routing number: 8 digits plus the ABA check digit."""
-    total = sum(int(d) * w for d, w in zip(eight, [3, 7, 1, 3, 7, 1, 3, 7]))
-    return eight + str(-total % 10)
-
-
-def fedach_line(rt, name, rtype="1", new="000000000", city="NEW YORK", state="NY"):
-    """One record in the FedACH directory's fixed-width layout (155 characters)."""
-    return (f"{rt:9}O011000015{rtype}112524{new:9}{name:36.36}{'1 MAIN STREET':36}"
-            f"{city:20.20}{state:2}100010000212555019911     ")
-
-
-# Made-up banks: test data, not the real directory. The routing numbers are the ones the
-# rest of the suite opens accounts with.
-REPLACED_RT = with_check("07100001")
-UNLISTED_RT = with_check("07100002")
-DIRECTORY = [("021000021", "REGRESSION FIRST BANK", "1", "000000000"),
-             ("011000015", "REGRESSION RESERVE BANK", "0", "000000000"),
-             ("026009593", "REGRESSION SECOND BANK", "1", "000000000"),
-             ("111000025", "REGRESSION THIRD BANK", "1", "000000000"),
-             (REPLACED_RT, "REGRESSION MERGED BANK", "2", "021000021")]
-
-
-def directory_file(rows=DIRECTORY):
-    return ("\r\n".join(fedach_line(rt, n, t, new) for rt, n, t, new in rows) + "\r\n").encode()
-
-
-def put_directory(data):
-    return broker("PUT", "/routing-directory", raw=data)
-
-
-def multipart(field, filename, data):
-    boundary = "----regression" + str(os.getpid())
-    head = (f"--{boundary}\r\nContent-Disposition: form-data; name=\"{field}\"; "
-            f"filename=\"{filename}\"\r\nContent-Type: text/plain\r\n\r\n")
-    body = head.encode() + data + f"\r\n--{boundary}--\r\n".encode()
-    return body, {"content-type": f"multipart/form-data; boundary={boundary}"}
-
-
-def routing_tests():
-    start("Routing directory: before it's loaded")
-    s, js, _, _ = broker("GET", "/routing-directory")
-    check("starts empty", s == 200 and js["entries"] == 0 and js["loaded_at"] is None, str(js))
-    s, js, _, _ = broker("GET", "/routing-directory/021000021")
-    check("lookup while empty (404)", s == 404)
-    early = ok_open("US account while the directory is empty (checksum only)", "Early Bird",
-                    {"kind": "us_bank", "routing_number": "026009593", "account_number": "246813579",
-                     "account_type": "checking"})
-    PLAIN.add("246813579")
-    check("no bank name without a directory", early and early["details"]["bank_name"] is None)
-    unlisted = ok_open("US account with an unlisted routing number while empty", "Unlisted Una",
-                       {"kind": "us_bank", "routing_number": UNLISTED_RT, "account_number": "135792468",
-                        "account_type": "savings"})
-    PLAIN.add("135792468")
-    s, _, page, _ = req(P["accounts"], "GET", "/?new=us_bank")
-    # (Literal template text: askama only escapes values, so the apostrophe is as typed.)
-    check("US form says the directory isn't loaded", s == 200 and "isn't loaded" in page)
-
-    start("Routing directory: loading")
-    s, _, text, _ = put_directory(b"routing,name\n021000021,Some Bank\n")
-    check("refuse a CSV file (400, line 1)", s == 400 and "line 1" in text, text[:160])
-    s, _, text, _ = put_directory(b'{"fedACHParticipants": []}')
-    check("refuse the JSON format (400)", s == 400 and "JSON" in text, text[:160])
-    bad = directory_file(DIRECTORY[:2] + [("021000022", "BAD CHECK DIGIT", "1", "000000000")])
-    s, _, text, _ = put_directory(bad)
-    check("refuse a file with a bad check digit (400, names line 3)", s == 400 and "line 3" in text, text[:160])
-    s, _, text, _ = put_directory(directory_file(DIRECTORY[:2] + DIRECTORY[:1]))
-    check("refuse a file with a routing number twice (400)", s == 400 and "already on line 1" in text,
-          text[:160])
-    s, _, text, _ = put_directory(b"")
-    check("refuse an empty file (400)", s == 400, text[:160])
-    s, js, _, _ = broker("GET", "/routing-directory")
-    check("a refused file changes nothing", js["entries"] == 0)
-
-    s, js, text, _ = put_directory(directory_file())
-    check("load the directory", s == 200 and js["entries"] == len(DIRECTORY), text[:160])
-    check("loading fills in the bank of the account opened earlier", js and js["accounts_updated"] == 1,
-          text[:160])
-    s, js, _, _ = broker("GET", "/routing-directory")
-    check("status counts the entries", js["entries"] == len(DIRECTORY) and js["loaded_at"]
-          and js["latest_change"] == "2024-11-25", str(js))
-    s, js, _, _ = broker("GET", f"/accounts/{early['id']}")
-    check("the earlier account now shows its bank", js["details"]["bank_name"] == "REGRESSION SECOND BANK")
-    s, js, _, _ = broker("GET", f"/accounts/{unlisted['id']}")
-    check("an account whose routing number isn't listed keeps no bank (and stays open)",
-          js["details"]["bank_name"] is None and js["status"] == "active")
-
-    start("Routing directory: lookups and checks")
-    s, js, _, _ = broker("GET", "/routing-directory/021000021")
-    check("look up a routing number", s == 200 and js["bank_name"] == "REGRESSION FIRST BANK"
-          and js["record_type"] == "active" and js["city"] == "NEW YORK" and js["state"] == "NY"
-          and js["phone"] == "212-555-0199" and js["main_office"] is True, str(js))
-    s, js, _, _ = broker("GET", f"/routing-directory/{REPLACED_RT}")
-    check("a replaced one names its successor", s == 200 and js["record_type"] == "replaced"
-          and js["new_routing_number"] == "021000021", str(js))
-    s, _, _, _ = broker("GET", f"/routing-directory/{UNLISTED_RT}")
-    check("unlisted routing number (404)", s == 404)
-    s, _, _, _ = broker("GET", "/routing-directory/021000022")
-    check("lookup with a bad check digit (400)", s == 400)
-    s, _, _, _ = broker("GET", "/routing-directory/12345")
-    check("lookup of 5 digits (400)", s == 400)
-    refused("unlisted routing number once the directory is loaded", "X",
-            {"kind": "us_bank", "routing_number": UNLISTED_RT, "account_number": "975318642",
-             "account_type": "checking"}, contains="routing directory", secret="975318642")
-    refused("replaced routing number, naming its successor", "X",
-            {"kind": "us_bank", "routing_number": REPLACED_RT, "account_number": "975318642",
-             "account_type": "checking"}, contains="replaced by 021000021", secret="975318642")
-    fed = ok_open("US account at a Federal Reserve Bank entry (record type 0)", "Fed Customer",
-                  {"kind": "us_bank", "routing_number": "011000015", "account_number": "864297531",
-                   "account_type": "checking"})
-    PLAIN.add("864297531")
-    check("it shows that bank", fed and fed["details"]["bank_name"] == "REGRESSION RESERVE BANK")
-
-    renamed = [(rt, "REGRESSION SECOND BANK NA" if rt == "026009593" else n, t, new)
-               for rt, n, t, new in DIRECTORY]
-    s, js, text, _ = put_directory(directory_file(renamed))
-    check("reloading renames the bank on its accounts", s == 200 and js["accounts_updated"] == 1, text[:160])
-    check("the account shows the new name",
-          broker("GET", f"/accounts/{early['id']}")[1]["details"]["bank_name"] == "REGRESSION SECOND BANK NA")
-
-    start("Routing directory: Accounts app")
-    body, h = multipart("file", "FedACHdir.txt", b"not a directory\n")
-    s, _, page, _ = req(P["accounts"], "POST", "/routing/directory", raw=body, headers=h)
-    check("upload of a bad file is refused on the page", s == 400 and "the directory is unchanged" in page,
-          f"{s} {page[:200]}")
-    check("... and nothing changed",
-          broker("GET", f"/accounts/{early['id']}")[1]["details"]["bank_name"] == "REGRESSION SECOND BANK NA")
-    body, h = multipart("file", "FedACHdir.txt", directory_file())
-    s, _, _, loc = req(P["accounts"], "POST", "/routing/directory", raw=body, headers=h)
-    check("upload the directory through the page", s == 303 and f"loaded={len(DIRECTORY)}" in loc
-          and "updated=1" in loc, f"{s} {loc}")
-    s, _, page, _ = req(P["accounts"], "GET", loc or "/routing")
-    check("routing page shows the load notice and the count",
-          s == 200 and f"Loaded {len(DIRECTORY)} routing numbers" in page
-          and f"<dd>{len(DIRECTORY)}</dd>" in page, page[:300])
-    s, _, page, _ = req(P["accounts"], "GET", "/routing?number=021000021")
-    check("look up on the page", s == 200 and "REGRESSION FIRST BANK" in page)
-    s, _, page, _ = req(P["accounts"], "GET", f"/routing?number={REPLACED_RT}")
-    check("page shows a replaced number's successor", s == 200 and "Replaced: payments go to" in page
-          and "021000021" in page)
-    s, _, page, _ = req(P["accounts"], "GET", f"/routing?number={UNLISTED_RT}")
-    check("page says when a number isn't listed", s == 200 and "in the routing directory." in page, page[:200])
-    s, _, page, _ = req(P["accounts"], "GET", "/routing?number=12ab")
-    check("page explains a malformed number", s == 200 and "9 digits" in page)
-    s, _, page, _ = req(P["accounts"], "GET", "/?new=us_bank")
-    check("US form says the routing number must be listed", s == 200 and "must be in the Federal Reserve" in page)
-    s, _, page, _ = req(P["accounts"], "GET", "/")
-    check("account list shows the bank name (restored by the upload)",
-          s == 200 and "REGRESSION SECOND BANK</span>" in page)
-    s, _, _, loc = req(P["accounts"], "POST", "/accounts",
-                       form={"kind": "us_bank", "name": "Web Routing", "currency": "USD",
-                             "routing_number": "111000025", "account_number": "753186420",
-                             "account_type": "savings"})
-    PLAIN.add("753186420")
-    _, _, page, _ = req(P["accounts"], "GET", loc or "/")
-    check("opening via the form names the bank", s == 303 and "opened at REGRESSION THIRD BANK" in page,
-          f"{s} {loc}")
-    s, _, page, _ = req(P["accounts"], "POST", "/accounts",
-                        form={"kind": "us_bank", "name": "Web Routing", "currency": "USD",
-                              "routing_number": UNLISTED_RT, "account_number": "753186421",
-                              "account_type": "savings"})
-    check("form refuses an unlisted routing number, without echoing the account number",
-          s == 400 and "routing directory" in page and "753186421" not in page, page[:200])
-
-
 def accounts_tests():
     start("Accounts: opening every kind")
     A = {}
@@ -425,7 +257,6 @@ def accounts_tests():
     check("US: routing number shown in full, account type kept",
           a["details"]["routing_number"] == "021000021" and a["details"]["account_type"] == "checking")
     check("US: currency fixed to USD", a["currency"] == "USD")
-    check("US: bank name from the routing directory", a["details"]["bank_name"] == "REGRESSION FIRST BANK")
     for name, sc, num in [("Oliver Smith", "12-34-56", "31415926"), ("Thames Lettings", "200000", "55779911"),
                           ("Close Me UK", "40 47 84", "70123456")]:
         A[name] = ok_open(f"UK ({sc!r})", name, {"kind": "uk_bank", "sort_code": sc, "account_number": num},
@@ -1060,7 +891,6 @@ def main():
     start_db()
     try:
         outbox, _ = boot()
-        routing_tests()
         A = accounts_tests()
         R, I = instruction_tests(A)
         settlement_file_tests(R, I, outbox)

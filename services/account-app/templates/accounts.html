@@ -73,13 +73,6 @@
       </label>
     {% endif %}
 
-    {% if form.kind == AccountKind::UsBank %}
-      {% match directory_loaded %}
-        {% when Some(true) %}<p class="wide muted form-note">The routing number must be in the Federal Reserve's <a href="/routing">routing directory</a>; the account will show its bank.</p>
-        {% when Some(false) %}<p class="wide muted form-note">The <a href="/routing">routing directory</a> isn't loaded, so the routing number is only checked for its check digit and no bank is shown.</p>
-        {% when None %}
-      {% endmatch %}
-    {% endif %}
     <p class="wide muted sensitive-note">The {{ form.number_label()|lower }} is encrypted as soon as it reaches the Broker and from then on only shown as Xs and its last 4 characters. It's only decrypted to write the transaction files sent to the banks.{% if form_error.is_some() %} For your safety it isn't filled in again: please re-type it.{% endif %}</p>
     <div class="wide"><button type="submit">Open account</button></div>
   </form>
@@ -101,7 +94,7 @@
       <table>
         <thead>
           <tr>
-            <th>Reference</th><th>Holder</th><th>Kind</th><th>Bank</th><th>Number</th>
+            <th>Reference</th><th>Holder</th><th>Kind</th><th>Bank code</th><th>Number</th>
             <th>Currency</th><th>Opened</th><th>Status</th><th><span class="sr-only">Actions</span></th>
           </tr>
         </thead>
@@ -111,7 +104,7 @@
               <td><code>{{ a.account_ref }}</code></td>
               <td>{{ a.name }}</td>
               <td>{{ a.kind }}</td>
-              <td>{% if !a.bank_code.is_empty() %}<span class="nowrap"><span class="muted">{{ a.bank_code_label }}</span> <code>{{ a.bank_code }}</code></span>{% endif %}{% if !a.bank_name.is_empty() %}<br><span class="bank-name small-text">{{ a.bank_name }}</span>{% endif %}</td>
+              <td class="nowrap">{% if !a.bank_code.is_empty() %}<span class="muted">{{ a.bank_code_label }}</span> <code>{{ a.bank_code }}</code>{% endif %}</td>
               <td><span class="masked">{{ a.number }}</span></td>
               <td>{{ a.currency }}</td>
               <td class="nowrap">{{ a.opened }}</td>

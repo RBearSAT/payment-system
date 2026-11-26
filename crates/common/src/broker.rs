@@ -11,12 +11,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use crate::{
     accounts::{Account, AccountStatus, AccountStatusChange, NewAccount},
     instructions::{Instruction, InstructionKind, InstructionStatus, NewInstruction, StatusChange},
-    routing_directory::{DirectoryLoaded, DirectoryStatus, RoutingEntry},
 };
-
-/// Loading the routing directory sends a few megabytes and inserts tens of thousands of
-/// rows, so it gets longer than the usual timeout.
-const DIRECTORY_LOAD_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Response of the Broker's `GET /status`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -249,48 +244,6 @@ impl BrokerClient {
             self.http
                 .patch(self.url(&format!("/accounts/{id}")))
                 .json(&body),
-        )
-        .await
-    }
-
-    /// How many routing numbers are loaded, and when.
-    pub async fn routing_directory(&self) -> Result<DirectoryStatus, BrokerError> {
-        self.send(self.http.get(self.url("/routing-directory")))
-            .await
-    }
-
-    /// Look up one routing number. `BrokerError::NotFound` if it isn't in the directory;
-    /// `Rejected` if it isn't a routing number at all.
-    pub async fn lookup_routing_number(
-        &self,
-        routing_number: &str,
-    ) -> Result<RoutingEntry, BrokerError> {
-        // Only digits get this far (the Broker checks the rest), so no escaping is needed;
-        // anything else is refused here rather than put into a URL.
-        if routing_number.is_empty() || !routing_number.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(BrokerError::Rejected(
-                "routing number must be 9 digits".into(),
-            ));
-        }
-        self.send(
-            self.http
-                .get(self.url(&format!("/routing-directory/{routing_number}"))),
-        )
-        .await
-    }
-
-    /// Replace the whole routing directory with a FedACH directory file. A file that
-    /// isn't valid comes back as `BrokerError::Rejected`, and the old directory stays.
-    pub async fn load_routing_directory(
-        &self,
-        file: Vec<u8>,
-    ) -> Result<DirectoryLoaded, BrokerError> {
-        self.send(
-            self.http
-                .put(self.url("/routing-directory"))
-                .header(reqwest::header::CONTENT_TYPE, "text/plain")
-                .timeout(DIRECTORY_LOAD_TIMEOUT)
-                .body(file),
         )
         .await
     }

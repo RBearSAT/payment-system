@@ -262,11 +262,3 @@ button:disabled { opacity: 0.45; cursor: not-allowed; filter: none; }
 .batch-released { color: var(--down); }
 @media (max-width: 860px) { .rail-grid { grid-template-columns: 1fr 1fr; } }
 @media (max-width: 480px) { .rail-grid { grid-template-columns: 1fr; } }
-
-/* ---- Routing directory (Accounts) ---- */
-.small-text { font-size: 0.8rem; }
-.bank-name { color: var(--muted); }
-h3.bank-name { color: var(--text); margin: 16px 0 8px; }
-.card > h2 { margin-bottom: 12px; }
-.lookup-form { grid-template-columns: minmax(0, 16rem) auto; justify-content: start; }
-.directory-empty { margin: 0; }
