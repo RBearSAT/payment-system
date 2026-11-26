@@ -257,7 +257,7 @@ PORT=3001 cargo run -p payment-app
 
 ```bash
 cargo test --workspace         # unit tests (CI runs these, plus fmt and clippy)
-python tests/regression.py     # end-to-end regression: about 220 checks, a few minutes
+python tests/regression.py     # end-to-end regression: about 220 checks, a few minutes (CI runs it too)
 ```
 
 The regression test needs Docker, cargo and Python 3.9+ (no packages). It builds the
