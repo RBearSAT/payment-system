@@ -1,16 +1,19 @@
 # Payment System
 
-A Payment Broker in front of a Postgres database, used by three web apps, with a hub page
+A Payment Broker in front of a Postgres database, used by four web apps, with a hub page
 (**Money**, http://money.localhost) that links them all:
 
 ```
-                 ┌──────────────┐
-  browser ──────▶│ Payment app  │──┐
-                 ├──────────────┤  │     ┌────────────────┐     ┌──────────┐
-  browser ──────▶│ Transfer app │──┼────▶│ Payment Broker │────▶│ Postgres │
-                 ├──────────────┤  │     └────────────────┘     └──────────┘
-  browser ──────▶│ Account app  │──┘       internal API          internal
-                 └──────────────┘
+                 ┌────────────────┐
+  browser ──────▶│ Payment app    │──┐
+                 ├────────────────┤  │
+  browser ──────▶│ Transfer app   │──┤     ┌────────────────┐     ┌──────────┐
+                 ├────────────────┤  ├────▶│ Payment Broker │────▶│ Postgres │
+  browser ──────▶│ Account app    │──┤     └────────────────┘     └──────────┘
+                 ├────────────────┤  │       internal API          internal
+  browser ──────▶│ Settlement app │──┘
+                 └───────┬────────┘
+                         └──▶ outbox: NACHA / Bacs / SEPA / card files for the banks
 ```
 
 | Service | Folder | Role |
@@ -19,23 +22,26 @@ A Payment Broker in front of a Postgres database, used by three web apps, with a
 | `payment-app` | `services/payment-app/` | Web interface for payments. |
 | `transfer-app` | `services/transfer-app/` | Web interface for transfers. |
 | `account-app` | `services/account-app/` | Web interface for accounts. |
+| `settlement-app` | `services/settlement-app/` | Writes the transaction files sent to the banks. The only holder of the private key. |
 | `money-app` | `services/money-app/` | **Money**, the hub: links every component with its live status and headline numbers. |
-| `common` | `crates/common/` | Shared code: server setup, the Broker client and its API types, and the web app shell. |
+| `common` | `crates/common/` | Shared code: server setup, the Broker client and its API types, account rules, and the web app shell. |
+| `sealing` | `crates/sealing/` | Encrypts ("seals") account numbers to a public key and opens them with the private key. |
 
 All of it is Rust (axum, sqlx, askama) in one Cargo workspace.
 
-**Start at Money** (http://money.localhost). It has a card for Payments, Transfers and
-Accounts, each with an up/down indicator, headline numbers (pending/completed counts and
-completed volume per currency, or account counts by status) and a link to open it, plus the
-Broker and database status. Every app's "Payment System" header link leads back to it. If
+**Start at Money** (http://money.localhost). It has a card for Payments, Transfers,
+Accounts and Settlement, each with an up/down indicator, headline numbers (instruction
+counts and completed volume per currency, account counts by status, or files written) and
+a link to open it, plus the Broker and database status. Every app's "Payment System" header link leads back to it. If
 the Broker is down the hub still loads, just without numbers.
 
-**Current stage:** the Broker stores and manages payment instructions (see below). The
-**Payments** and **Transfers** apps each have a list with status tabs, a form to create one,
-and Complete / Fail / Cancel buttons for pending ones. Both are the same shared page
-(`crates/common/src/instruction_pages.rs`) set up for their kind, and each only sees and
-changes its own kind. The **Accounts** app lists accounts with status tabs, opens new ones, and
-freezes, unfreezes or closes them (closing asks for confirmation).
+**Current stage:** the Broker stores accounts (US, UK and EU bank accounts and test cards,
+with their numbers encrypted) and payment instructions. The **Accounts** app opens them and
+freezes, unfreezes or closes them. The **Payments** and **Transfers** apps create
+instructions between accounts picked from a list; both are the same shared page
+(`crates/common/src/instruction_pages.rs`) set up for their kind. The **Settlement** app
+writes each rail's transaction file (NACHA, Bacs, SEPA, card batch) to its outbox; then
+Complete / Fail in Payments or Transfers record the bank's answer.
 
 Every app has a **Connectivity** page (`/connectivity`, linked in the header): the full path
 (app → Broker → database), checked live, hop by hop, with pod names, versions and timings
@@ -54,15 +60,26 @@ Every instruction moves money from a **debtor** account (money comes from) to a
 
 - **Amounts** are whole numbers of the currency's minor unit (`amount_minor: 12550` with
   `currency: "USD"` is $125.50), so there's no floating-point rounding.
-- **Status:** every instruction starts `pending` and moves once to `completed`, `failed`
-  or `cancelled`. Final instructions can't change (409 Conflict).
+- **Status:**
+
+  ```
+  pending ──(Settlement writes its file)──▶ submitted ──(bank's answer)──▶ completed / failed
+     └──▶ cancelled   (only before its file is written)
+  ```
+
+  Only the Settlement app makes an instruction `submitted`. Complete / Fail are only
+  accepted once its file is in the outbox. Final instructions can't change (409 Conflict).
+- **Rail:** decided by the two accounts when the instruction is created: US↔US is
+  **ACH**, UK↔UK **Bacs**, EU↔EU **SEPA**, and anything with a card on either side
+  **Card**. There are no cross-border bank payments. Each rail has a maximum amount (ACH
+  $99,999,999.99, Bacs £20m, SEPA €999,999,999.99).
 - **No delete.** Financial records are cancelled, never removed.
-- **Accounts are checked.** Both accounts must exist, be `active`, and hold the
-  instruction's currency, both when it's created (400 otherwise) and when it's completed
-  (409: an account may have been frozen or closed in between). Failing or cancelling is
-  always allowed. The check runs in the same transaction as the change, with the accounts
-  locked, so they can't change halfway through. Foreign keys in the database back this up
-  for new instructions. Rules: `services/broker/src/account_checks.rs`.
+- **Accounts are checked.** Both accounts must exist and be `active`; bank accounts must
+  hold the instruction's currency (cards take any); cards mustn't have expired. This is
+  checked when the instruction is created (400 otherwise) and again when its file is
+  written: an instruction whose account was frozen or closed in between is left out and
+  stays pending. The check runs in the same transaction as the change, with the accounts
+  locked. Foreign keys back this up. Rules: `services/broker/src/account_checks.rs`.
 - Rules live in `crates/common/src/instructions.rs` (shared with the web apps); the
   database has matching CHECK constraints as a backstop.
 - The table is created by `services/broker/migrations/`, applied automatically when the
@@ -72,42 +89,119 @@ Every instruction moves money from a **debtor** account (money comes from) to a
 # Create
 curl -X POST localhost:8080/instructions -H 'content-type: application/json' -d '{
   "kind": "payment", "amount_minor": 12550, "currency": "USD",
-  "debtor_account": "ACC-1", "creditor_account": "MERCHANT-9", "reference": "Invoice 42"
+  "debtor_account": "ACC-00001001", "creditor_account": "ACC-00001002", "reference": "Invoice 42"
 }'
 # List (newest first; all filters optional)
 curl 'localhost:8080/instructions?kind=payment&status=pending&limit=20'
-# Complete it
+# Once Settlement has written its file: record the bank's answer
 curl -X PATCH localhost:8080/instructions/1 -H 'content-type: application/json' -d '{"status": "completed"}'
 ```
 
-Errors are always JSON: `{"error": "..."}` with 400 (invalid input), 404, 409 (already final)
-or 503 (database unavailable).
+Errors are always JSON: `{"error": "..."}` with 400 (invalid input), 401 (settlement
+endpoints without the token), 404, 409 (not allowed in its current state) or 503 (database
+unavailable).
 
 ## Accounts
 
-An account has a unique **number** (the identifier payments and transfers use as their
-debtor/creditor account), a holder **name** and a **currency**.
+Every account has an **account reference** the Broker assigns (`ACC-00001001`). Every app,
+URL, log line and instruction uses it; the account's own number is never used to refer to
+it. References are unique but can have gaps (a refused open still uses one up).
 
+| Kind | Encrypted, shown masked | Plain, shown in full | Checks | Currency |
+|---|---|---|---|---|
+| `us_bank` | account number (4–17 digits) | routing number, checking/savings | ABA checksum | USD |
+| `uk_bank` | account number (8 digits) | sort code | format | GBP |
+| `eu_bank` | IBAN | BIC (optional), country | length per SEPA country, mod-97 | EUR |
+| `card` | card number | brand, expiry | Luhn, **published test cards only**, not expired | any |
+
+- **Numbers are sealed.** When an account is opened, the Broker validates the number,
+  encrypts it to the Settlement app's public key (HPKE: X25519, HKDF-SHA256,
+  ChaCha20-Poly1305; see `crates/sealing`), and stores only that, a masked copy and a
+  keyed fingerprint. **The Broker can't decrypt it:** only the Settlement app has the
+  private key, and it decrypts only in memory, to write transaction files. A sealed number
+  is bound to its account reference, so it can't be copied onto another account.
+- **Masked everywhere:** all but the last 4 characters are X (`XXXXX6789`,
+  `XXXX XXXX XXXX 4242`). API responses, pages and logs never carry a full number. A
+  rejected Accounts form is shown again without the number.
+- **No duplicates:** the same bank account or card can't be open twice (409, naming the
+  open one), found through an HMAC fingerprint, since the encrypted values can't be compared.
+- **Test cards only:** any card number not on the published test list
+  (`crates/common/src/account_rules.rs`) is refused, even if it's valid. CVVs are never
+  taken or stored.
 - **Status:** `active` ⇄ `frozen`, and either can become `closed`, which is final. Other
   moves are refused with 409. No delete: accounts are closed, never removed.
-- Rules live in `crates/common/src/accounts.rs`; the table is created by a migration in
-  `services/broker/migrations/`.
-- Instructions are checked against accounts (see below).
+- Rules live in `crates/common/src/accounts.rs` and `account_rules.rs`; the table is created
+  by the migrations in `services/broker/migrations/`.
 
 ```bash
-curl -X POST localhost:8080/accounts -H 'content-type: application/json'   -d '{"number": "ACC-1001", "name": "Jane Doe", "currency": "USD"}'
+curl -X POST localhost:8080/accounts -H 'content-type: application/json' -d '{"name": "Jane Doe",
+  "details": {"kind": "us_bank", "routing_number": "021000021", "account_number": "123456789", "account_type": "checking"}}'
+# Other kinds' details:
+#   {"kind": "uk_bank", "sort_code": "12-34-56", "account_number": "31415926"}
+#   {"kind": "eu_bank", "iban": "DE89 3704 0044 0532 0130 00", "bic": "COBADEFFXXX"}
+#   {"kind": "card", "card_number": "4242 4242 4242 4242", "exp_month": 12, "exp_year": 2030}  (+ "currency")
 curl 'localhost:8080/accounts?status=active'
 curl -X PATCH localhost:8080/accounts/1 -H 'content-type: application/json' -d '{"status": "frozen"}'
 ```
+
+## Settlement (transaction files)
+
+The Settlement app (http://settlement.localhost) shows how many instructions are pending
+on each rail. **Write … file** then:
+
+1. claims them from the Broker, which re-checks their accounts and moves them to
+   `submitted` in a new batch (instructions that fail the check stay pending);
+2. decrypts each party's number with the private key, in memory;
+3. writes the file to the outbox (`$OUTBOX_DIR/<rail>/`, owner-only, written atomically);
+4. reports the file name and SHA-256 to the Broker, or releases the batch (its
+   instructions go back to pending) if anything failed.
+
+| Rail | File | Notes |
+|---|---|---|
+| ACH | NACHA, 94-character records in blocks of 10 | a debit entry for the debtor and a credit for the creditor; PPD; entry hash and control totals |
+| Bacs | Bacs Standard 18, 100-character records | debit (17) / credit (99) plus contra records; **header/trailer labels are simplified**, so check them against a bureau's spec before real use |
+| SEPA | ISO 20022 `pain.001.001.09` XML | one credit transfer per instruction; SEPA character set |
+| Card | CSV batch | both sides per row: card `charge` / `credit`, bank `debit` / `credit` |
+
+The page shows batches, counts, totals and file hashes, never file contents. Our own
+details at each scheme come from `ORIGINATOR_NAME`, `ACH_ODFI_ROUTING`, `ACH_ODFI_NAME`,
+`ACH_COMPANY_ID`, `BACS_SUN`, `BACS_SORT_CODE` and `BACS_ACCOUNT` (test defaults in
+`services/settlement-app/src/main.rs`).
+
+### Keys
+
+```bash
+cargo run -p settlement-app -- keygen      # or: docker run --rm paysys-settlement-app service keygen
+```
+
+prints a fresh set:
+
+| Setting | Who has it | What for |
+|---|---|---|
+| `SEAL_PUBLIC_KEY` | Broker | seal numbers (can't open them) |
+| `FINGERPRINT_KEY` | Broker | spot duplicate accounts |
+| `SEAL_PRIVATE_KEY` | **Settlement app only** | open numbers to write files |
+| `SETTLEMENT_TOKEN` | both | guards the Broker's `/settlement` endpoints |
+
+If the keys don't match, the Settlement page says so and won't write files. Losing the
+private key means the stored numbers can't be decrypted again: keep a copy safe.
 
 ## Run on Kubernetes (Rancher Desktop)
 
 ```bash
 cp k8s/secrets.env.example k8s/secrets.env   # first time only; then set a password
+# First time only: generate keys and split them between the two files (see Keys above)
+cargo run -p settlement-app -- keygen
+cp k8s/broker-keys.env.example k8s/broker-keys.env          # paste the Broker section
+cp k8s/settlement-keys.env.example k8s/settlement-keys.env  # paste the Settlement section
 docker compose build                         # the cluster uses these locally built images
 kubectl apply -k k8s/                        # create / update everything
-kubectl -n payment-system get pods           # all six should be Running
+kubectl -n payment-system get pods           # all seven should be Running
 ```
+
+> **Upgrading an existing cluster:** the migration that adds bank and card accounts
+> **deletes all existing accounts and instructions** and starts again (they had no bank
+> details). It runs when the new Broker starts.
 
 Then open:
 
@@ -115,6 +209,7 @@ Then open:
 - http://payments.localhost
 - http://transfers.localhost
 - http://accounts.localhost
+- http://settlement.localhost
 
 `*.localhost` always points at your own machine, so there's nothing to add to the hosts
 file. The Broker and database have no Ingress: they're reachable only inside the cluster.
@@ -137,17 +232,22 @@ kubectl delete -k k8s/                                     # remove it all, INCL
 ## Run with Docker Compose (no Kubernetes)
 
 ```bash
-cp .env.example .env    # then set a password
+cp .env.example .env    # then set a password, and paste the keys from `keygen`
 docker compose up -d --build
 ```
 
-The apps are then at http://localhost:8000 (Money hub), :8001 (payments), :8002 (transfers) and :8003 (accounts).
+The apps are then at http://localhost:8000 (Money hub), :8001 (payments), :8002 (transfers),
+:8003 (accounts) and :8004 (settlement). Compose gives the Broker only the public key and the
+Settlement app only the private key.
 
 ## Run a service with `cargo run`
 
 ```bash
-# Broker (needs a reachable Postgres)
+# Broker (needs a reachable Postgres, and SEAL_PUBLIC_KEY, FINGERPRINT_KEY, SETTLEMENT_TOKEN)
 DATABASE_URL=postgres://payments:PASSWORD@localhost:5432/payments cargo run -p broker
+
+# Settlement app (needs SEAL_PRIVATE_KEY and SETTLEMENT_TOKEN; writes to OUTBOX_DIR)
+OUTBOX_DIR=./outbox PORT=3004 cargo run -p settlement-app
 
 # A web app (Broker defaults to http://localhost:8080)
 PORT=3001 cargo run -p payment-app
@@ -161,7 +261,12 @@ PORT=3001 cargo run -p payment-app
 | Change the database schema | add a new file in `services/broker/migrations/` (never edit an applied one) |
 | Change instruction rules | `crates/common/src/instructions.rs` |
 | Change account rules | `crates/common/src/accounts.rs` (Broker side: `services/broker/src/accounts.rs`) |
-| Change which accounts an instruction may use | `services/broker/src/account_checks.rs` |
+| Change routing number / sort code / IBAN / BIC / card checks, or the test-card list | `crates/common/src/account_rules.rs` |
+| Change masking | `crates/common/src/sensitive.rs` |
+| Change how numbers are encrypted | `crates/sealing/src/lib.rs` |
+| Change which accounts an instruction may use, or rail limits | `services/broker/src/account_checks.rs`, `Rail` in `crates/common/src/instructions.rs` |
+| Change a transaction file format | `services/settlement-app/src/files/` (`nacha.rs`, `bacs.rs`, `sepa.rs`, `card.rs`) |
+| Change how batches are claimed | `services/broker/src/settlement.rs` (types: `crates/common/src/settlement.rs`) |
 | Change the Accounts page | `services/account-app/src/pages.rs`, `services/account-app/templates/accounts.html` |
 | Change the hub | `services/money-app/src/hub.rs`, `services/money-app/templates/hub.html`; its numbers come from `services/broker/src/summary.rs` |
 | Change a type the Broker returns | `crates/common/src/broker.rs` (shared by the Broker and the apps) |
@@ -185,12 +290,16 @@ PORT=3001 cargo run -p payment-app
 | POST | `/instructions` | Create an instruction (body above); 201 |
 | GET | `/instructions` | List, newest first. Optional `?kind=`, `?status=`, `?limit=` (1–200, default 50) |
 | GET | `/instructions/{id}` | Fetch one |
-| PATCH | `/instructions/{id}` | `{"status": "completed" \| "failed" \| "cancelled"}`; only from `pending` |
-| POST | `/accounts` | Open an account `{"number", "name", "currency"}`; 201, or 409 if the number exists |
+| PATCH | `/instructions/{id}` | `{"status": "cancelled"}` from `pending`; `"completed"` / `"failed"` from `submitted` |
+| POST | `/accounts` | Open an account `{"name", "currency", "details": {"kind", …}}`; 201, or 409 if it's already open |
 | GET | `/accounts` | List, newest first. Optional `?status=`, `?limit=` (1–200, default 50) |
 | GET | `/accounts/{id}` | Fetch one |
-| GET | `/summary` | Counts of instructions (by kind and status) and accounts (by status), plus completed volume per kind and currency; used by the hub |
 | PATCH | `/accounts/{id}` | `{"status": "active" \| "frozen" \| "closed"}`; follows the lifecycle above |
+| GET | `/summary` | Counts of instructions (by kind and status) and accounts (by status), completed volume per kind and currency, and files written; used by the hub |
+| GET | `/settlement` | Pending per rail and the latest batches. **All `/settlement` endpoints need `Authorization: Bearer $SETTLEMENT_TOKEN`** (401 otherwise) |
+| POST | `/settlement/batches` | `{"rail": "ach"}`: claim pending instructions; returns them with sealed numbers |
+| POST | `/settlement/batches/{id}/written` | `{"file_name", "file_sha256"}` |
+| POST | `/settlement/batches/{id}/release` | `{"error"}`: its instructions go back to pending |
 
 **Payments app** (http://payments.localhost) and **Transfers app** (http://transfers.localhost)
 
@@ -200,7 +309,7 @@ Same pages; `{kind}` is `payments` or `transfers`.
 |---|---|---|
 | GET | `/` | List (`?status=pending` etc.) and the new-instruction form |
 | POST | `/{kind}` | Create one, then redirect to the list |
-| POST | `/{kind}/{id}/status` | Complete / fail / cancel a pending one, then redirect |
+| POST | `/{kind}/{id}/status` | Cancel a pending one, or complete / fail a submitted one, then redirect |
 
 **Money hub** (http://money.localhost)
 
@@ -208,7 +317,7 @@ Same pages; `{kind}` is `payments` or `transfers`.
 |---|---|---|
 | GET | `/` | The hub page |
 
-Settings: `PAYMENTS_URL` / `TRANSFERS_URL` / `ACCOUNTS_URL` (links the browser follows) and
+Settings: `PAYMENTS_URL` / `TRANSFERS_URL` / `ACCOUNTS_URL` / `SETTLEMENT_URL` (links the browser follows) and
 `PAYMENTS_INTERNAL_URL` etc. (where the hub checks `/health`); defaults suit Kubernetes. The
 other apps' `HUB_URL` sets where their header link points.
 
@@ -216,9 +325,16 @@ other apps' `HUB_URL` sets where their header link points.
 
 | Method | Path | What |
 |---|---|---|
-| GET | `/` | Account list (`?status=frozen` etc.) and the open-account form |
+| GET | `/` | Account list (`?status=frozen` etc.) and the open-account form (`?new=us_bank` / `uk_bank` / `eu_bank` / `card`) |
 | POST | `/accounts` | Open an account, then redirect to the list |
 | POST | `/accounts/{id}/status` | Freeze / unfreeze / close, then redirect |
+
+**Settlement app** (http://settlement.localhost)
+
+| Method | Path | What |
+|---|---|---|
+| GET | `/` | Pending per rail, write buttons, and the latest batches |
+| POST | `/files` | `rail=ach` etc.: write that rail's file, then redirect |
 
 **Every web app** (port 3000 in the container)
 

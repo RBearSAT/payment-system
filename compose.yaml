@@ -1,9 +1,10 @@
 # Builds the images Kubernetes runs (`docker compose build`), and can also run the whole
 # system locally without Kubernetes (`docker compose up -d`).
 #
-#   browser -> money-app (hub) / payment-app / transfer-app / account-app -> broker -> db
+#   browser -> money-app (hub) / payment-app / transfer-app / account-app / settlement-app
+#           -> broker -> db
 #
-# Only the four web apps publish ports. The Broker and Postgres are reachable only on
+# Only the five web apps publish ports. The Broker and Postgres are reachable only on
 # the private Compose network, by service name.
 
 x-app: &web-app
@@ -26,9 +27,11 @@ services:
       PAYMENTS_URL: http://localhost:${PAYMENTS_PORT:-8001}
       TRANSFERS_URL: http://localhost:${TRANSFERS_PORT:-8002}
       ACCOUNTS_URL: http://localhost:${ACCOUNTS_PORT:-8003}
+      SETTLEMENT_URL: http://localhost:${SETTLEMENT_PORT:-8004}
       PAYMENTS_INTERNAL_URL: http://payment-app:3000
       TRANSFERS_INTERNAL_URL: http://transfer-app:3000
       ACCOUNTS_INTERNAL_URL: http://account-app:3000
+      SETTLEMENT_INTERNAL_URL: http://settlement-app:3000
       RUST_LOG: ${RUST_LOG:-info}
     depends_on:
       - broker
@@ -51,6 +54,24 @@ services:
     image: paysys-account-app:latest
     ports: ["${ACCOUNTS_PORT:-8003}:3000"]
 
+  # The only holder of the private key; writes transaction files to its own volume.
+  settlement-app:
+    build: { context: ., args: { SERVICE: settlement-app } }
+    image: paysys-settlement-app:latest
+    restart: unless-stopped
+    ports: ["${SETTLEMENT_PORT:-8004}:3000"]
+    environment:
+      BROKER_URL: http://broker:8080
+      HUB_URL: http://localhost:${MONEY_PORT:-8000}
+      RUST_LOG: ${RUST_LOG:-info}
+      OUTBOX_DIR: /outbox
+      SEAL_PRIVATE_KEY: ${SEAL_PRIVATE_KEY}
+      SETTLEMENT_TOKEN: ${SETTLEMENT_TOKEN}
+    volumes:
+      - outbox:/outbox
+    depends_on:
+      - broker
+
   broker:
     build: { context: ., args: { SERVICE: broker } }
     image: paysys-broker:latest
@@ -58,6 +79,10 @@ services:
     environment:
       DATABASE_URL: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}
       RUST_LOG: ${RUST_LOG:-info}
+      # Public key only: the Broker can seal account numbers but not open them.
+      SEAL_PUBLIC_KEY: ${SEAL_PUBLIC_KEY}
+      FINGERPRINT_KEY: ${FINGERPRINT_KEY}
+      SETTLEMENT_TOKEN: ${SETTLEMENT_TOKEN}
     depends_on:
       db:
         condition: service_healthy
@@ -79,3 +104,4 @@ services:
 
 volumes:
   pgdata:
+  outbox:

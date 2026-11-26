@@ -18,10 +18,21 @@ resources:
   - transfer-app.yaml
   - account-app.yaml
   - money-app.yaml
+  - settlement-app.yaml
   - ingress.yaml
+  - network-policy.yaml
 
-# Database credentials come from k8s/secrets.env (git-ignored; copy secrets.env.example).
+# Secrets come from git-ignored files next to this one (copy each *.example):
+# - secrets.env: database credentials
+# - broker-keys.env / settlement-keys.env: from `settlement-app keygen`. They're separate
+#   Secrets so the Broker never gets the private key.
 secretGenerator:
   - name: db-credentials
     envs:
       - secrets.env
+  - name: broker-keys
+    envs:
+      - broker-keys.env
+  - name: settlement-keys
+    envs:
+      - settlement-keys.env

@@ -1,4 +1,6 @@
 target/
 .env
 k8s/secrets.env
+k8s/broker-keys.env
+k8s/settlement-keys.env
 .idea/

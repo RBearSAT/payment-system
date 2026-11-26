@@ -1,6 +1,6 @@
 # One Dockerfile for every service; pick which with the SERVICE build argument:
 #   docker build --build-arg SERVICE=broker -t paysys-broker .
-# (compose.yaml does this for all four.)
+# (compose.yaml does this for all of them.)
 
 # ---- Build stage: full Rust toolchain ----
 FROM rust:1.97-bookworm AS build
@@ -18,7 +18,8 @@ RUN --mount=type=cache,id=paysys-cargo-registry,target=/usr/local/cargo/registry
 
 # ---- Runtime stage: small image with just the binary ----
 FROM debian:bookworm-slim
-RUN useradd --system --uid 10001 app
+RUN useradd --system --uid 10001 app     # The Settlement app's outbox; a fresh volume mounted here takes this ownership.
+    && mkdir /outbox && chown app /outbox && chmod 700 /outbox
 COPY --from=build /usr/local/bin/service /usr/local/bin/service
 USER app
 CMD ["service"]

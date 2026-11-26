@@ -1,0 +1,85 @@
+# Settlement web app: writes the transaction files sent to the banks. Public through
+# the Ingress (settlement.localhost); talks only to the Broker.
+#
+# It's the only service with the private key (settlement-keys), so the only place
+# account numbers are ever decrypted. Finished files go to its own outbox volume,
+# which no other service mounts.
+apiVersion: v1
+kind: Service
+metadata:
+  name: settlement-app
+spec:
+  selector:
+    app.kubernetes.io/name: settlement-app
+  ports:
+    - name: http
+      port: 3000
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: settlement-outbox
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: settlement-app
+spec:
+  replicas: 1
+  # One pod at a time: the outbox volume is ReadWriteOnce.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: settlement-app
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: settlement-app
+    spec:
+      securityContext:
+        # The image runs as user 10001; this makes the outbox volume writable for it.
+        fsGroup: 10001
+      containers:
+        - name: settlement-app
+          image: paysys-settlement-app:latest
+          imagePullPolicy: Never
+          env:
+            - name: BROKER_URL
+              value: http://broker:8080
+            - name: HUB_URL
+              value: http://money.localhost
+            - name: OUTBOX_DIR
+              value: /outbox
+            # Our details at each scheme (test values; see services/settlement-app/src/main.rs).
+            - name: ORIGINATOR_NAME
+              value: Payment System Test
+            - name: RUST_LOG
+              value: info
+            - name: SEAL_PRIVATE_KEY
+              valueFrom: { secretKeyRef: { name: settlement-keys, key: SEAL_PRIVATE_KEY } }
+            - name: SETTLEMENT_TOKEN
+              valueFrom: { secretKeyRef: { name: settlement-keys, key: SETTLEMENT_TOKEN } }
+          ports:
+            - name: http
+              containerPort: 3000
+          volumeMounts:
+            - name: outbox
+              mountPath: /outbox
+          readinessProbe:
+            httpGet: { path: /health, port: http }
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: { path: /health, port: http }
+            periodSeconds: 20
+          resources:
+            requests: { cpu: 50m, memory: 32Mi }
+      volumes:
+        - name: outbox
+          persistentVolumeClaim:
+            claimName: settlement-outbox
