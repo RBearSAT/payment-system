@@ -42,6 +42,8 @@ pub struct Summary {
     /// Total amount of completed instructions, per kind and currency.
     pub completed_volumes: Vec<CompletedVolume>,
     pub accounts: Vec<AccountCount>,
+    /// Transaction files the Settlement app has written.
+    pub files_written: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -70,6 +72,15 @@ impl Summary {
         self.instructions
             .iter()
             .filter(|c| c.kind == kind && c.status == status)
+            .map(|c| c.count)
+            .sum()
+    }
+
+    /// Instructions of any kind with `status`.
+    pub fn status_count(&self, status: InstructionStatus) -> i64 {
+        self.instructions
+            .iter()
+            .filter(|c| c.status == status)
             .map(|c| c.count)
             .sum()
     }
@@ -216,7 +227,8 @@ impl BrokerClient {
             .await
     }
 
-    /// Opens an account. A duplicate number comes back as `BrokerError::Rejected`.
+    /// Opens an account. Invalid details, or a bank account or card that's already open,
+    /// come back as `BrokerError::Rejected`.
     pub async fn create_account(&self, new: &NewAccount) -> Result<Account, BrokerError> {
         self.send(self.http.post(self.url("/accounts")).json(new))
             .await

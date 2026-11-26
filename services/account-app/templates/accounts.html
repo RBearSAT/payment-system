@@ -10,20 +10,70 @@
   <p class="notice{% if n.is_error %} error{% endif %}" role="status">{{ n.text }}</p>
 {% endif %}
 
-<!-- Collapsed until needed; opens by itself when a submit was rejected. -->
-<details class="card new-form"{% if form_error.is_some() %} open{% endif %}>
+<!-- Collapsed until needed; opens by itself when a kind was picked or a submit was rejected. -->
+<details class="card new-form" id="open"{% if form_open %} open{% endif %}>
   <summary>+ Open account</summary>
+  <nav class="tabs kind-tabs" aria-label="Kind of account">
+    {% for tab in kind_tabs %}
+      <a href="{{ tab.href }}"{% if tab.active %} class="active" aria-current="page"{% endif %}>{{ tab.label }}</a>
+    {% endfor %}
+  </nav>
   {% if let Some(msg) = form_error %}<p class="form-error">{{ msg }}</p>{% endif %}
-  <form method="post" action="/accounts" class="form-grid accounts-form">
-    <label>Account number <span class="hint">used in payments and transfers</span>
-      <input name="number" value="{{ form.number }}" maxlength="64" pattern="\S+" title="No spaces" placeholder="e.g. ACC-1001" required autocomplete="off">
-    </label>
+  <form method="post" action="/accounts" class="form-grid accounts-form" autocomplete="off">
+    <input type="hidden" name="kind" value="{{ form.kind }}">
     <label>Holder name
       <input name="name" value="{{ form.name }}" maxlength="100" placeholder="e.g. Jane Doe" required>
     </label>
-    <label>Currency
-      <input name="currency" value="{{ form.currency }}" maxlength="3" pattern="[A-Za-z]{3}" title="3-letter code, e.g. USD" required class="upper">
-    </label>
+
+    {% match form.kind %}
+      {% when AccountKind::UsBank %}
+        <label>Routing number <span class="hint">9 digits</span>
+          <input name="routing_number" value="{{ form.routing_number }}" inputmode="numeric" maxlength="11" pattern="\s*[0-9]{9}\s*" title="9 digits" placeholder="e.g. 021000021" required>
+        </label>
+        <label>{{ form.number_label() }} <span class="hint">4–17 digits</span>
+          <input name="account_number" inputmode="numeric" maxlength="25" placeholder="e.g. 123456789" required autocomplete="off">
+        </label>
+        <label>Account type
+          <select name="account_type">
+            <option value="checking"{% if form.account_type == "checking" %} selected{% endif %}>Checking</option>
+            <option value="savings"{% if form.account_type == "savings" %} selected{% endif %}>Savings</option>
+          </select>
+        </label>
+      {% when AccountKind::UkBank %}
+        <label>Sort code <span class="hint">6 digits</span>
+          <input name="sort_code" value="{{ form.sort_code }}" inputmode="numeric" maxlength="8" placeholder="e.g. 12-34-56" required>
+        </label>
+        <label>{{ form.number_label() }} <span class="hint">8 digits</span>
+          <input name="account_number" inputmode="numeric" maxlength="12" placeholder="e.g. 31415926" required autocomplete="off">
+        </label>
+      {% when AccountKind::EuBank %}
+        <label>{{ form.number_label() }} <span class="hint">SEPA country</span>
+          <input name="iban" maxlength="42" placeholder="e.g. DE89 3704 0044 0532 0130 00" required autocomplete="off" class="upper">
+        </label>
+        <label>BIC <span class="hint">optional</span>
+          <input name="bic" value="{{ form.bic }}" maxlength="11" placeholder="e.g. COBADEFFXXX" class="upper">
+        </label>
+      {% when AccountKind::Card %}
+        <label>{{ form.number_label() }} <span class="hint">test cards only</span>
+          <input name="card_number" inputmode="numeric" maxlength="23" placeholder="e.g. 4242 4242 4242 4242" required autocomplete="off">
+        </label>
+        <label>Expiry month
+          <input name="exp_month" value="{{ form.exp_month }}" inputmode="numeric" maxlength="2" pattern="[0-9]{1,2}" title="1–12" placeholder="MM" required>
+        </label>
+        <label>Expiry year
+          <input name="exp_year" value="{{ form.exp_year }}" inputmode="numeric" maxlength="4" pattern="[0-9]{4}" title="4 digits" placeholder="YYYY" required>
+        </label>
+    {% endmatch %}
+
+    {% if let Some(c) = form.fixed_currency() %}
+      <label>Currency <span class="fixed-value">{{ c }}</span><input type="hidden" name="currency" value="{{ c }}"></label>
+    {% else %}
+      <label>Default currency <span class="hint">a card can pay or be paid in any</span>
+        <input name="currency" value="{{ form.currency }}" maxlength="3" pattern="[A-Za-z]{3}" title="3-letter code, e.g. USD" required class="upper">
+      </label>
+    {% endif %}
+
+    <p class="wide muted sensitive-note">The {{ form.number_label()|lower }} is encrypted as soon as it reaches the Broker and from then on only shown as Xs and its last 4 characters. It's only decrypted to write the transaction files sent to the banks.{% if form_error.is_some() %} For your safety it isn't filled in again: please re-type it.{% endif %}</p>
     <div class="wide"><button type="submit">Open account</button></div>
   </form>
 </details>
@@ -44,15 +94,18 @@
       <table>
         <thead>
           <tr>
-            <th>Account number</th><th>Holder</th><th>Currency</th><th>Opened</th>
-            <th>Status</th><th><span class="sr-only">Actions</span></th>
+            <th>Reference</th><th>Holder</th><th>Kind</th><th>Bank code</th><th>Number</th>
+            <th>Currency</th><th>Opened</th><th>Status</th><th><span class="sr-only">Actions</span></th>
           </tr>
         </thead>
         <tbody>
           {% for a in rows %}
             <tr>
-              <td><code>{{ a.number }}</code></td>
+              <td><code>{{ a.account_ref }}</code></td>
               <td>{{ a.name }}</td>
+              <td>{{ a.kind }}</td>
+              <td class="nowrap">{% if !a.bank_code.is_empty() %}<span class="muted">{{ a.bank_code_label }}</span> <code>{{ a.bank_code }}</code>{% endif %}</td>
+              <td><span class="masked">{{ a.number }}</span></td>
               <td>{{ a.currency }}</td>
               <td class="nowrap">{{ a.opened }}</td>
               <td><span class="status status-{{ a.status }}">{{ a.status }}</span></td>
@@ -67,7 +120,7 @@
                       <details class="confirm">
                         <summary class="small danger">Close…</summary>
                         <div class="confirm-box">
-                          <span>Close <code>{{ a.number }}</code> for good?</span>
+                          <span>Close <code>{{ a.account_ref }}</code> for good?</span>
                           <button name="status" value="closed" class="small danger-solid">Yes, close</button>
                         </div>
                       </details>

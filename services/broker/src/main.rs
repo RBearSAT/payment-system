@@ -1,12 +1,18 @@
 //! Payment Broker: the only service that talks to the database. The web apps call its
 //! JSON API to manage payment instructions (payments, transfers, disbursements; see
-//! `instructions.rs`) and accounts (`accounts.rs`), and it reports its own health and its
-//! database connection.
+//! `instructions.rs`) and accounts (`accounts.rs`); the Settlement app claims batches of
+//! instructions to send to the banks (`settlement.rs`). It also reports its own health
+//! and its database connection.
+//!
+//! Keys (see `settlement-app keygen`): `SEAL_PUBLIC_KEY` seals account numbers (the
+//! Broker can't open them), `FINGERPRINT_KEY` spots duplicate accounts, and
+//! `SETTLEMENT_TOKEN` guards the settlement endpoints.
 
 mod account_checks;
 mod accounts;
 mod error;
 mod instructions;
+mod settlement;
 mod summary;
 
 use std::{
@@ -21,14 +27,44 @@ use common::{
     broker::{BrokerStatus, DatabaseStatus},
     server::{self, VERSION},
 };
+use sealing::{Fingerprinter, SealingKey};
 use sqlx::{
     PgPool,
     postgres::{PgConnectOptions, PgPoolOptions},
 };
+use zeroize::Zeroizing;
+
+/// The Broker's keys. It has the public sealing key only: it can seal account numbers
+/// but never open them.
+pub struct Keys {
+    pub sealing: SealingKey,
+    pub fingerprints: Fingerprinter,
+    pub settlement_token: Zeroizing<String>,
+}
+
+impl Keys {
+    fn from_env() -> anyhow::Result<Self> {
+        let var = |name: &str| {
+            env::var(name).map(Zeroizing::new).map_err(|_| {
+                anyhow::anyhow!("{name} must be set (generate keys with `settlement-app keygen`)")
+            })
+        };
+        let token = var("SETTLEMENT_TOKEN")?;
+        if token.trim().len() < 32 {
+            anyhow::bail!("SETTLEMENT_TOKEN must be at least 32 characters");
+        }
+        Ok(Self {
+            sealing: SealingKey::from_base64(&var("SEAL_PUBLIC_KEY")?)?,
+            fingerprints: Fingerprinter::from_base64(&var("FINGERPRINT_KEY")?)?,
+            settlement_token: Zeroizing::new(token.trim().to_string()),
+        })
+    }
+}
 
 #[derive(Clone)]
 pub struct AppState {
     pub db: PgPool,
+    pub keys: Arc<Keys>,
     hostname: Arc<str>,
     /// Where we connect, without credentials, e.g. "db:5432/payments".
     db_target: Arc<str>,
@@ -39,6 +75,7 @@ async fn main() -> anyhow::Result<()> {
     server::init_tracing();
 
     let database_url = env::var("DATABASE_URL").expect("DATABASE_URL must be set");
+    let keys = Arc::new(Keys::from_env()?);
     let options = PgConnectOptions::from_str(&database_url)?;
     let db_target = format!(
         "{}:{}/{}",
@@ -62,6 +99,7 @@ async fn main() -> anyhow::Result<()> {
 
     let state = AppState {
         db,
+        keys,
         hostname: server::hostname().into(),
         db_target: db_target.into(),
     };
@@ -73,6 +111,7 @@ async fn main() -> anyhow::Result<()> {
         .merge(instructions::routes())
         .merge(accounts::routes())
         .merge(summary::routes())
+        .merge(settlement::routes(state.clone()))
         .with_state(state);
 
     server::serve(router, server::port_from_env(8080)).await

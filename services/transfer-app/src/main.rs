@@ -24,9 +24,7 @@ static PAGES: InstructionPages = InstructionPages {
     noun: "Transfer",
     plural: "Transfers",
     from_label: "From account",
-    from_placeholder: "e.g. ACC-CHECKING-1",
     to_label: "To account",
-    to_placeholder: "e.g. ACC-SAVINGS-1",
     reference_placeholder: "e.g. Monthly savings",
 };
 

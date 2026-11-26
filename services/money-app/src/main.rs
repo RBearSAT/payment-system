@@ -1,4 +1,4 @@
-//! Money: the hub. One page linking the Payments, Transfers and Accounts apps, with each
+//! Money: the hub. One page linking the Payments, Transfers, Accounts and Settlement apps, with each
 //! one's live status and headline numbers, plus the Broker and database status.
 //! Like every web app it talks only to the Broker (and checks the apps' /health).
 

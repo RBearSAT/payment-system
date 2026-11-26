@@ -12,3 +12,4 @@ tokio.workspace = true
 askama.workspace = true
 axum.workspace = true
 serde.workspace = true
+chrono.workspace = true

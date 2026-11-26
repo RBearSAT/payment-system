@@ -24,9 +24,7 @@ static PAGES: InstructionPages = InstructionPages {
     noun: "Payment",
     plural: "Payments",
     from_label: "From account",
-    from_placeholder: "e.g. CUST-1001",
     to_label: "To account",
-    to_placeholder: "e.g. MERCHANT-9",
     reference_placeholder: "e.g. Invoice 42",
 };
 

@@ -8,9 +8,14 @@
 //!
 //! Amounts are whole numbers of the currency's minor unit (cents for USD), never
 //! floating point, so there's no rounding.
+//!
+//! Each instruction travels on one payment [`Rail`], decided by its two accounts, and
+//! is sent to the banks in that rail's transaction file by the Settlement app.
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+
+use crate::accounts::AccountKind;
 
 /// Largest accepted amount in minor units (just under 10 billion units of a
 /// two-decimal currency). Guards against typos and overflow.
@@ -41,20 +46,28 @@ impl InstructionKind {
     }
 }
 
-/// Lifecycle: every instruction starts `Pending` and moves exactly once to one of
-/// the final states. Final instructions never change.
+/// Lifecycle:
+///
+/// ```text
+/// pending ──(file written by Settlement)──▶ submitted ──(bank result)──▶ completed / failed
+///    └──▶ cancelled   (only before a file is written)
+/// ```
+///
+/// Completed, failed and cancelled are final: those instructions never change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum InstructionStatus {
     Pending,
+    Submitted,
     Completed,
     Failed,
     Cancelled,
 }
 
 impl InstructionStatus {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::Pending,
+        Self::Submitted,
         Self::Completed,
         Self::Failed,
         Self::Cancelled,
@@ -63,6 +76,7 @@ impl InstructionStatus {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Pending => "pending",
+            Self::Submitted => "submitted",
             Self::Completed => "completed",
             Self::Failed => "failed",
             Self::Cancelled => "cancelled",
@@ -70,17 +84,108 @@ impl InstructionStatus {
     }
 
     pub fn is_final(self) -> bool {
-        self != Self::Pending
+        matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
     }
 
     /// Whether an instruction in this state may move to `next`.
     pub fn can_become(self, next: Self) -> bool {
-        !self.is_final() && next.is_final()
+        use InstructionStatus::*;
+        matches!(
+            (self, next),
+            (Pending, Submitted)
+                | (Pending, Cancelled)
+                | (Submitted, Completed)
+                | (Submitted, Failed)
+        )
+    }
+
+    /// The states an instruction must be in to move to `next`.
+    pub fn allowed_from(next: Self) -> Vec<Self> {
+        Self::ALL
+            .into_iter()
+            .filter(|from| from.can_become(next))
+            .collect()
+    }
+}
+
+/// How an instruction reaches the banks, and so which transaction file it goes in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Rail {
+    /// US bank to US bank: a NACHA file.
+    Ach,
+    /// UK bank to UK bank: a Bacs Standard 18 file.
+    Bacs,
+    /// EU bank to EU bank: an ISO 20022 pain.001 file.
+    Sepa,
+    /// Anything with a card on either side: a card batch (CSV).
+    Card,
+}
+
+impl Rail {
+    pub const ALL: [Self; 4] = [Self::Ach, Self::Bacs, Self::Sepa, Self::Card];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ach => "ach",
+            Self::Bacs => "bacs",
+            Self::Sepa => "sepa",
+            Self::Card => "card",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ach => "ACH",
+            Self::Bacs => "Bacs",
+            Self::Sepa => "SEPA",
+            Self::Card => "Card",
+        }
+    }
+
+    /// The transaction file it's sent in.
+    pub fn file_format(self) -> &'static str {
+        match self {
+            Self::Ach => "NACHA",
+            Self::Bacs => "Bacs Standard 18",
+            Self::Sepa => "ISO 20022 pain.001",
+            Self::Card => "Card batch (CSV)",
+        }
+    }
+
+    /// The rail between a debtor and a creditor account, or `None` if there isn't one
+    /// (two bank accounts in different countries: cross-border isn't supported). In
+    /// practice the currency rule already rules that out, since each bank kind holds a
+    /// different currency.
+    pub fn between(debtor: AccountKind, creditor: AccountKind) -> Option<Self> {
+        use AccountKind::*;
+        match (debtor, creditor) {
+            (Card, _) | (_, Card) => Some(Self::Card),
+            (UsBank, UsBank) => Some(Self::Ach),
+            (UkBank, UkBank) => Some(Self::Bacs),
+            (EuBank, EuBank) => Some(Self::Sepa),
+            _ => None,
+        }
+    }
+
+    /// The largest amount, in minor units, one instruction on this rail may carry: the
+    /// size of the file's amount field, or the scheme's limit.
+    pub fn max_amount_minor(self) -> i64 {
+        match self {
+            // NACHA amounts are 10 digits of cents: $99,999,999.99.
+            Self::Ach => 9_999_999_999,
+            // Bacs allows at most £20 million per payment.
+            Self::Bacs => 2_000_000_000,
+            // SEPA credit transfers go up to €999,999,999.99.
+            Self::Sepa => 99_999_999_999,
+            Self::Card => MAX_AMOUNT_MINOR,
+        }
     }
 }
 
 string_enum!(InstructionKind, "kind");
 string_enum!(InstructionStatus, "status");
+string_enum!(Rail, "rail");
 
 /// A stored instruction, as the Broker returns it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -93,6 +198,10 @@ pub struct Instruction {
     pub debtor_account: String,
     pub creditor_account: String,
     pub reference: String,
+    /// Decided by the two accounts when the instruction is created.
+    pub rail: Rail,
+    /// The settlement batch (transaction file) it was sent in, once submitted.
+    pub batch_id: Option<i64>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -104,9 +213,9 @@ pub struct NewInstruction {
     pub amount_minor: i64,
     /// ISO 4217 code, e.g. "USD". Lowercase is accepted and normalized.
     pub currency: String,
-    /// Account the money comes from.
+    /// Reference of the account the money comes from, e.g. "ACC-00001001".
     pub debtor_account: String,
-    /// Account the money goes to.
+    /// Reference of the account the money goes to.
     pub creditor_account: String,
     #[serde(default)]
     pub reference: String,
@@ -144,7 +253,7 @@ impl NewInstruction {
     }
 }
 
-/// Shared with accounts: an account number must be 1–64 characters.
+/// An account reference must be 1–64 characters.
 pub(crate) fn check_account(field: &str, value: &str) -> Result<(), String> {
     if value.is_empty() {
         return Err(format!("{field} must not be empty"));
@@ -213,16 +322,38 @@ mod tests {
     }
 
     #[test]
-    fn only_pending_moves_and_only_to_a_final_state() {
+    fn lifecycle() {
         use InstructionStatus::*;
-        assert!(Pending.can_become(Completed));
-        assert!(Pending.can_become(Failed));
+        assert!(Pending.can_become(Submitted));
         assert!(Pending.can_become(Cancelled));
-        assert!(!Pending.can_become(Pending));
+        assert!(!Pending.can_become(Completed), "a file must be sent first");
+        assert!(!Pending.can_become(Failed));
+        assert!(Submitted.can_become(Completed));
+        assert!(Submitted.can_become(Failed));
+        assert!(!Submitted.can_become(Cancelled), "already sent to the bank");
         for done in [Completed, Failed, Cancelled] {
+            assert!(done.is_final());
             for next in InstructionStatus::ALL {
                 assert!(!done.can_become(next), "{done} -> {next} should be refused");
             }
+        }
+        assert!(!Pending.is_final() && !Submitted.is_final());
+        assert_eq!(InstructionStatus::allowed_from(Completed), vec![Submitted]);
+    }
+
+    #[test]
+    fn rails() {
+        use AccountKind::*;
+        assert_eq!(Rail::between(UsBank, UsBank), Some(Rail::Ach));
+        assert_eq!(Rail::between(UkBank, UkBank), Some(Rail::Bacs));
+        assert_eq!(Rail::between(EuBank, EuBank), Some(Rail::Sepa));
+        assert_eq!(Rail::between(Card, UsBank), Some(Rail::Card));
+        assert_eq!(Rail::between(EuBank, Card), Some(Rail::Card));
+        assert_eq!(Rail::between(Card, Card), Some(Rail::Card));
+        assert_eq!(Rail::between(UsBank, EuBank), None);
+        for r in Rail::ALL {
+            assert_eq!(r.as_str().parse::<Rail>().unwrap(), r);
+            assert!(r.max_amount_minor() <= MAX_AMOUNT_MINOR);
         }
     }
 
