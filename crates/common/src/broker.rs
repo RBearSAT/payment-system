@@ -8,8 +8,9 @@ use std::{error::Error as _, fmt, time::Duration};
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use crate::instructions::{
-    Instruction, InstructionKind, InstructionStatus, NewInstruction, StatusChange,
+use crate::{
+    accounts::{Account, AccountStatus, AccountStatusChange, NewAccount},
+    instructions::{Instruction, InstructionKind, InstructionStatus, NewInstruction, StatusChange},
 };
 
 /// Response of the Broker's `GET /status`.
@@ -127,6 +128,44 @@ impl BrokerClient {
         self.send(
             self.http
                 .patch(self.url(&format!("/instructions/{id}")))
+                .json(&body),
+        )
+        .await
+    }
+
+    /// Newest first. `None` means any status.
+    pub async fn list_accounts(
+        &self,
+        status: Option<AccountStatus>,
+        limit: i64,
+    ) -> Result<Vec<Account>, BrokerError> {
+        let mut path = format!("/accounts?limit={limit}");
+        if let Some(s) = status {
+            path.push_str(&format!("&status={s}"));
+        }
+        self.send(self.http.get(self.url(&path))).await
+    }
+
+    pub async fn get_account(&self, id: i64) -> Result<Account, BrokerError> {
+        self.send(self.http.get(self.url(&format!("/accounts/{id}"))))
+            .await
+    }
+
+    /// Opens an account. A duplicate number comes back as `BrokerError::Rejected`.
+    pub async fn create_account(&self, new: &NewAccount) -> Result<Account, BrokerError> {
+        self.send(self.http.post(self.url("/accounts")).json(new))
+            .await
+    }
+
+    pub async fn change_account_status(
+        &self,
+        id: i64,
+        status: AccountStatus,
+    ) -> Result<Account, BrokerError> {
+        let body = AccountStatusChange { status };
+        self.send(
+            self.http
+                .patch(self.url(&format!("/accounts/{id}")))
                 .json(&body),
         )
         .await

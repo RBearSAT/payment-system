@@ -1,7 +1,9 @@
 //! Payment Broker: the only service that talks to the database. The web apps call its
 //! JSON API to manage payment instructions (payments, transfers, disbursements; see
-//! `instructions.rs`), and it reports its own health and its database connection.
+//! `instructions.rs`) and accounts (`accounts.rs`), and it reports its own health and its
+//! database connection.
 
+mod accounts;
 mod error;
 mod instructions;
 
@@ -67,6 +69,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/health/db", get(health_db))
         .route("/status", get(status))
         .merge(instructions::routes())
+        .merge(accounts::routes())
         .with_state(state);
 
     server::serve(router, server::port_from_env(8080)).await

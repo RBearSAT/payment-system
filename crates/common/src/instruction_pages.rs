@@ -28,7 +28,7 @@ use crate::{
     broker::BrokerError,
     instructions::{Instruction, InstructionKind, InstructionStatus, NewInstruction},
     money,
-    webapp::{AppContext, AppInfo, Notice, PageError, render},
+    webapp::{AppContext, AppInfo, Notice, PageError, Tab, capitalize, render},
 };
 
 /// How many instructions the list shows (newest first).
@@ -80,12 +80,6 @@ struct ListPage {
     /// Values for the new-instruction form (refilled after a rejected submit).
     form: NewForm,
     form_error: Option<String>,
-}
-
-struct Tab {
-    label: &'static str,
-    href: String,
-    active: bool,
 }
 
 /// One instruction, formatted for display.
@@ -327,14 +321,5 @@ async fn change_status(
             list_page(pages, &ctx, filter, Some(notice), NewForm::default(), None).await
         }
         Err(e) => Err(e.into()),
-    }
-}
-
-/// The Broker's messages are lowercase ("amount must be…"); start sentences with a capital.
-fn capitalize(msg: &str) -> String {
-    let mut chars = msg.chars();
-    match chars.next() {
-        Some(first) => first.to_uppercase().chain(chars).collect(),
-        None => String::new(),
     }
 }

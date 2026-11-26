@@ -168,3 +168,26 @@ tbody tr:last-child td { border-bottom: 0; }
   header nav { margin-left: 0; width: 100%; }
   header { flex-wrap: wrap; }
 }
+
+/* ---- Accounts ---- */
+.accounts-form { grid-template-columns: 2fr 2fr 1fr; }
+.status-active { color: var(--ok); }
+.status-frozen { color: var(--accent); }
+.status-closed { color: var(--muted); }
+
+/* "Close…" opens an inline confirmation next to it; the real button is inside.
+   (Inline rather than a popup, so the scrolling table can't clip it.) */
+.confirm { display: inline-flex; align-items: center; gap: 6px; }
+.confirm summary {
+  list-style: none; cursor: pointer; display: inline-block;
+  padding: 3px 10px; font-size: 0.8rem; border-radius: 6px;
+  color: var(--down); border: 1px solid var(--down);
+}
+.confirm summary::-webkit-details-marker { display: none; }
+.confirm[open] summary { background: var(--bg); }
+.confirm-box { display: inline-flex; gap: 6px; align-items: center; white-space: nowrap; font-size: 0.85rem; }
+button.danger-solid { background: var(--down); border-color: var(--down); }
+
+@media (max-width: 720px) {
+  .accounts-form { grid-template-columns: 1fr; }
+}

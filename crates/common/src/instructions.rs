@@ -9,8 +9,6 @@
 //! Amounts are whole numbers of the currency's minor unit (cents for USD), never
 //! floating point, so there's no rounding.
 
-use std::{fmt, str::FromStr};
-
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -81,34 +79,6 @@ impl InstructionStatus {
     }
 }
 
-/// Generates Display and FromStr from `ALL` and `as_str`, so the names live in one place.
-macro_rules! string_enum {
-    ($t:ty, $what:literal) => {
-        impl fmt::Display for $t {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str(self.as_str())
-            }
-        }
-
-        impl FromStr for $t {
-            type Err = String;
-
-            fn from_str(s: &str) -> Result<Self, Self::Err> {
-                Self::ALL
-                    .into_iter()
-                    .find(|v| v.as_str() == s)
-                    .ok_or_else(|| {
-                        let names: Vec<_> = Self::ALL.iter().map(|v| v.as_str()).collect();
-                        format!(
-                            "unknown {} {s:?} (expected one of: {})",
-                            $what,
-                            names.join(", ")
-                        )
-                    })
-            }
-        }
-    };
-}
 string_enum!(InstructionKind, "kind");
 string_enum!(InstructionStatus, "status");
 
@@ -159,9 +129,7 @@ impl NewInstruction {
                 "amount must be at most {MAX_AMOUNT_MINOR} (in minor units)"
             ));
         }
-        if self.currency.len() != 3 || !self.currency.bytes().all(|b| b.is_ascii_uppercase()) {
-            return Err("currency must be a 3-letter ISO 4217 code, e.g. USD".into());
-        }
+        check_currency(&self.currency)?;
         check_account("debtor_account", &self.debtor_account)?;
         check_account("creditor_account", &self.creditor_account)?;
         if self.debtor_account == self.creditor_account {
@@ -176,7 +144,8 @@ impl NewInstruction {
     }
 }
 
-fn check_account(field: &str, value: &str) -> Result<(), String> {
+/// Shared with accounts: an account number must be 1–64 characters.
+pub(crate) fn check_account(field: &str, value: &str) -> Result<(), String> {
     if value.is_empty() {
         return Err(format!("{field} must not be empty"));
     }
@@ -184,6 +153,14 @@ fn check_account(field: &str, value: &str) -> Result<(), String> {
         return Err(format!(
             "{field} must be at most {MAX_ACCOUNT_LEN} characters"
         ));
+    }
+    Ok(())
+}
+
+/// Shared with accounts: a currency must be a 3-letter uppercase ISO 4217 code.
+pub(crate) fn check_currency(currency: &str) -> Result<(), String> {
+    if currency.len() != 3 || !currency.bytes().all(|b| b.is_ascii_uppercase()) {
+        return Err("currency must be a 3-letter ISO 4217 code, e.g. USD".into());
     }
     Ok(())
 }

@@ -14,7 +14,7 @@ A Payment Broker in front of a Postgres database, used by three web apps:
 
 | Service | Folder | Role |
 |---|---|---|
-| `broker` | `services/broker/` | JSON API. The only service that talks to the database. Manages payment instructions (payments, transfers, disbursements). |
+| `broker` | `services/broker/` | JSON API. The only service that talks to the database. Manages payment instructions (payments, transfers, disbursements) and accounts. |
 | `payment-app` | `services/payment-app/` | Web interface for payments. |
 | `transfer-app` | `services/transfer-app/` | Web interface for transfers. |
 | `account-app` | `services/account-app/` | Web interface for accounts. |
@@ -26,7 +26,8 @@ All of it is Rust (axum, sqlx, askama) in one Cargo workspace.
 **Payments** and **Transfers** apps each have a list with status tabs, a form to create one,
 and Complete / Fail / Cancel buttons for pending ones. Both are the same shared page
 (`crates/common/src/instruction_pages.rs`) set up for their kind, and each only sees and
-changes its own kind. Accounts doesn't have pages yet, so its `/` goes to the connectivity page.
+changes its own kind. The **Accounts** app lists accounts with status tabs, opens new ones, and
+freezes, unfreezes or closes them (closing asks for confirmation).
 
 Every app has a **Connectivity** page (`/connectivity`, linked in the header): the full path
 (app → Broker → database), checked live, hop by hop, with pod names, versions and timings
@@ -67,6 +68,24 @@ curl -X PATCH localhost:8080/instructions/1 -H 'content-type: application/json' 
 
 Errors are always JSON: `{"error": "..."}` with 400 (invalid input), 404, 409 (already final)
 or 503 (database unavailable).
+
+## Accounts
+
+An account has a unique **number** (the identifier payments and transfers use as their
+debtor/creditor account), a holder **name** and a **currency**.
+
+- **Status:** `active` ⇄ `frozen`, and either can become `closed`, which is final. Other
+  moves are refused with 409. No delete: accounts are closed, never removed.
+- Rules live in `crates/common/src/accounts.rs`; the table is created by a migration in
+  `services/broker/migrations/`.
+- Not yet enforced: payments and transfers don't check that their accounts exist, are
+  active, or match the currency.
+
+```bash
+curl -X POST localhost:8080/accounts -H 'content-type: application/json'   -d '{"number": "ACC-1001", "name": "Jane Doe", "currency": "USD"}'
+curl 'localhost:8080/accounts?status=active'
+curl -X PATCH localhost:8080/accounts/1 -H 'content-type: application/json' -d '{"status": "frozen"}'
+```
 
 ## Run on Kubernetes (Rancher Desktop)
 
@@ -127,6 +146,8 @@ PORT=3001 cargo run -p payment-app
 | Add a Broker endpoint | `services/broker/src/` (instructions: `instructions.rs`) |
 | Change the database schema | add a new file in `services/broker/migrations/` (never edit an applied one) |
 | Change instruction rules | `crates/common/src/instructions.rs` |
+| Change account rules | `crates/common/src/accounts.rs` (Broker side: `services/broker/src/accounts.rs`) |
+| Change the Accounts page | `services/account-app/src/pages.rs`, `services/account-app/templates/accounts.html` |
 | Change a type the Broker returns | `crates/common/src/broker.rs` (shared by the Broker and the apps) |
 | Call a new Broker endpoint from the apps | `crates/common/src/broker.rs` (`BrokerClient`) |
 | Change the shared layout, connectivity or error pages, or styles | `crates/common/templates/`, `crates/common/static/style.css` |
@@ -149,6 +170,10 @@ PORT=3001 cargo run -p payment-app
 | GET | `/instructions` | List, newest first. Optional `?kind=`, `?status=`, `?limit=` (1–200, default 50) |
 | GET | `/instructions/{id}` | Fetch one |
 | PATCH | `/instructions/{id}` | `{"status": "completed" \| "failed" \| "cancelled"}`; only from `pending` |
+| POST | `/accounts` | Open an account `{"number", "name", "currency"}`; 201, or 409 if the number exists |
+| GET | `/accounts` | List, newest first. Optional `?status=`, `?limit=` (1–200, default 50) |
+| GET | `/accounts/{id}` | Fetch one |
+| PATCH | `/accounts/{id}` | `{"status": "active" \| "frozen" \| "closed"}`; follows the lifecycle above |
 
 **Payments app** (http://payments.localhost) and **Transfers app** (http://transfers.localhost)
 
@@ -160,11 +185,19 @@ Same pages; `{kind}` is `payments` or `transfers`.
 | POST | `/{kind}` | Create one, then redirect to the list |
 | POST | `/{kind}/{id}/status` | Complete / fail / cancel a pending one, then redirect |
 
+**Accounts app** (http://accounts.localhost)
+
+| Method | Path | What |
+|---|---|---|
+| GET | `/` | Account list (`?status=frozen` etc.) and the open-account form |
+| POST | `/accounts` | Open an account, then redirect to the list |
+| POST | `/accounts/{id}/status` | Freeze / unfreeze / close, then redirect |
+
 **Every web app** (port 3000 in the container)
 
 | Method | Path | What |
 |---|---|---|
-| GET | `/connectivity` | Connectivity page (Accounts also redirects `/` here) |
+| GET | `/connectivity` | Connectivity page |
 | GET | `/status` | The same check as JSON |
 | GET | `/health` | Process is up |
 | GET | `/static/style.css` | Stylesheet (compiled into the binary) |

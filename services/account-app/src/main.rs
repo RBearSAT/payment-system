@@ -1,16 +1,22 @@
 //! Accounts web app. It talks only to the Payment Broker, never to the database.
-//! It has no pages of its own yet: `/` goes to the shared connectivity page.
+//! Its pages are in `pages.rs` and `templates/`; the header, connectivity and error
+//! pages come from the shared shell in `common::webapp`.
 
-use common::webapp::{self, AppInfo};
+mod pages;
+
+use common::webapp::{self, AppInfo, NavLink};
 
 static APP: AppInfo = AppInfo {
     name: "Accounts",
     slug: "accounts",
     description: "Open and manage accounts.",
-    nav: &[],
+    nav: &[NavLink {
+        label: "Accounts",
+        href: "/",
+    }],
 };
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    webapp::run(&APP, webapp::connectivity_home()).await
+    webapp::run(&APP, pages::routes()).await
 }

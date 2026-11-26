@@ -108,6 +108,22 @@ pub fn render(page: impl Template) -> Result<Html<String>, PageError> {
     })
 }
 
+/// One link in a row of filter tabs ("All", "Pending", …).
+pub struct Tab {
+    pub label: &'static str,
+    pub href: String,
+    pub active: bool,
+}
+
+/// The Broker's messages are lowercase ("amount must be…"); start sentences with a capital.
+pub fn capitalize(msg: &str) -> String {
+    let mut chars = msg.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
 /// A one-line message shown at the top of a page ("Payment #12 created.").
 pub struct Notice {
     pub text: String,
