@@ -31,3 +31,34 @@ jobs:
 
       - name: Tests
         run: cargo test --workspace --locked
+
+  # The end-to-end regression test (tests/regression.py): a throwaway Postgres container,
+  # every service and fresh keys, about 220 checks. Runs alongside `check`.
+  regression:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        run: cargo build --workspace --locked
+
+      - name: Regression test
+        # --keep leaves the logs, keys and outbox files in $TMPDIR for the upload below.
+        # They're throwaway: test keys and published test card numbers only.
+        env:
+          TMPDIR: ${{ runner.temp }}/regression
+        run: |
+          mkdir -p "$TMPDIR"
+          python3 tests/regression.py --no-build --keep
+
+      - name: Upload logs if it failed
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: regression-logs
+          path: ${{ runner.temp }}/regression
+          retention-days: 7
