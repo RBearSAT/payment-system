@@ -82,6 +82,11 @@ impl Outbox {
         Ok(removed)
     }
 
+    /// Take a file back out (one that was never sent after all).
+    pub fn remove(&self, rail: Rail, name: &str) -> std::io::Result<()> {
+        fs::remove_file(self.root.join(rail.as_str()).join(name))
+    }
+
     /// Write `file` into the rail's folder. Returns its SHA-256 (lowercase hex).
     pub fn write(&self, rail: Rail, file: &File) -> std::io::Result<String> {
         let dir = self.root.join(rail.as_str());

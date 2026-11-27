@@ -52,10 +52,12 @@ impl SettlementClient {
         id: i64,
         file_name: &str,
         sha256: &str,
+        correspondent_file_id: Option<&str>,
     ) -> Result<Batch, BrokerError> {
         let body = BatchWritten {
             file_name: file_name.into(),
             file_sha256: sha256.into(),
+            correspondent_file_id: correspondent_file_id.map(str::to_string),
         };
         self.send(
             self.http
@@ -103,11 +105,15 @@ impl SettlementClient {
         &self,
         id: i64,
         status: InstructionStatus,
+        reason: Option<&str>,
     ) -> Result<Instruction, BrokerError> {
         self.send(
             self.http
                 .post(self.url(&format!("/v1/transactions/{id}/result")))
-                .json(&StatusChange { status }),
+                .json(&StatusChange {
+                    status,
+                    reason: reason.map(str::to_string),
+                }),
         )
         .await
     }

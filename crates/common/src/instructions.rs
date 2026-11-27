@@ -165,7 +165,7 @@ impl Rail {
         Self::Wire,
     ];
     /// The rails the Settlement app writes files for.
-    pub const FILED: [Self; 4] = [Self::Ach, Self::Bacs, Self::Sepa, Self::Card];
+    pub const FILED: [Self; 5] = [Self::Ach, Self::Bacs, Self::Sepa, Self::Card, Self::Wire];
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -199,6 +199,12 @@ impl Rail {
             Self::Card => "Card batch (CSV)",
             Self::Wire => "ISO 20022 pain.001 (cross-border)",
         }
+    }
+
+    /// Whether its files go to the correspondent bank (who answers for each payment)
+    /// rather than straight to the outbox.
+    pub fn via_correspondent(self) -> bool {
+        matches!(self, Self::Bacs | Self::Sepa | Self::Wire)
     }
 
     /// Whether the Settlement app sends it in a file (everything but book transfers).
@@ -246,6 +252,9 @@ pub struct Instruction {
     /// and the quote that fixed the rate. `amount_minor` is what the payee receives.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fx: Option<crate::fx::FxDetails>,
+    /// Failed: why, when the bank said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_reason: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -380,7 +389,13 @@ pub(crate) fn check_currency(currency: &str) -> Result<(), String> {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StatusChange {
     pub status: InstructionStatus,
+    /// Why it failed, in the bank's words ("account closed"). Only with `failed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
+
+/// The longest failure reason kept.
+pub const MAX_REASON_LEN: usize = 200;
 
 #[cfg(test)]
 mod tests {

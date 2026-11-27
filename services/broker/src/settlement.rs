@@ -78,6 +78,7 @@ struct BatchRow {
     file_name: Option<String>,
     file_sha256: Option<String>,
     error: Option<String>,
+    correspondent_file_id: Option<String>,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
 }
@@ -90,7 +91,7 @@ async fn load_batches(
 ) -> Result<Vec<Batch>, AppError> {
     let rows = sqlx::query_as::<_, BatchRow>(
         "SELECT id, rail, status, instruction_count, file_name, file_sha256, error,
-                created_at, updated_at
+                correspondent_file_id, created_at, updated_at
          FROM settlement_batches
          WHERE ($1::bigint IS NULL OR id = $1)
          ORDER BY id DESC
@@ -128,6 +129,7 @@ async fn load_batches(
                 file_name: r.file_name,
                 file_sha256: r.file_sha256,
                 error: r.error,
+                correspondent_file_id: r.correspondent_file_id,
                 created_at: r.created_at,
                 updated_at: r.updated_at,
             })
@@ -423,15 +425,49 @@ async fn written(
     actor.user()?;
     check_file(&w)?;
     let mut tx = s.db.begin().await?;
+    // Files that went to the correspondent carry its id for them; no others do.
+    let rail: common::instructions::Rail =
+        sqlx::query_scalar::<_, String>("SELECT rail FROM settlement_batches WHERE id = $1")
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?
+            .parse()
+            .map_err(AppError::Internal)?;
+    match (&w.correspondent_file_id, rail.via_correspondent()) {
+        (None, true) => {
+            return Err(AppError::BadRequest(format!(
+                "a {} file goes to the correspondent: give its correspondent_file_id",
+                rail.label()
+            )));
+        }
+        (Some(_), false) => {
+            return Err(AppError::BadRequest(format!(
+                "a {} file doesn't go to the correspondent",
+                rail.label()
+            )));
+        }
+        (Some(f), true)
+            if f.is_empty()
+                || f.len() > 64
+                || !f.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') =>
+        {
+            return Err(AppError::BadRequest(
+                "correspondent_file_id must be 1-64 letters, digits or '-'".into(),
+            ));
+        }
+        _ => {}
+    }
     let updated = sqlx::query_scalar::<_, i64>(
         "UPDATE settlement_batches
-         SET status = 'written', file_name = $2, file_sha256 = $3, updated_at = now()
+         SET status = 'written', file_name = $2, file_sha256 = $3,
+             correspondent_file_id = $4, updated_at = now()
          WHERE id = $1 AND status = 'claimed'
          RETURNING id",
     )
     .bind(id)
     .bind(&w.file_name)
     .bind(&w.file_sha256)
+    .bind(&w.correspondent_file_id)
     .fetch_optional(&mut *tx)
     .await?;
     let batch = load_batch(&mut tx, id).await?;
@@ -446,7 +482,10 @@ async fn written(
         &actor,
         "settlement.written",
         &format!("batch {id}"),
-        &format!("file {}", w.file_name),
+        &match &w.correspondent_file_id {
+            Some(f) => format!("file {}, sent to the correspondent as {f}", w.file_name),
+            None => format!("file {}", w.file_name),
+        },
     )
     .await?;
     tx.commit().await?;
@@ -528,6 +567,7 @@ mod tests {
         let ok = BatchWritten {
             file_name: "ach-000001-20261126T101500.ach".into(),
             file_sha256: "a".repeat(64),
+            correspondent_file_id: None,
         };
         assert!(check_file(&ok).is_ok());
         for (name, hash) in [
@@ -539,6 +579,7 @@ mod tests {
             let w = BatchWritten {
                 file_name: name.into(),
                 file_sha256: hash,
+                correspondent_file_id: None,
             };
             assert!(check_file(&w).is_err(), "{name}");
         }

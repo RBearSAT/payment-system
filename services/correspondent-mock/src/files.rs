@@ -119,10 +119,8 @@ fn bacs(contents: &str, me: &Identity) -> Result<Vec<Payment>, String> {
             ));
         }
         let amount = field(line, 35, 46, &format!("the amount on line {row}"))?;
-        if amount <= 0 || amount > BACS_MAX_MINOR {
-            return Err(format!(
-                "line {row}: a Bacs payment is £0.01 to £20,000,000"
-            ));
+        if amount <= 0 {
+            return Err(format!("line {row}: the amount must be more than 0"));
         }
         let from = &line[17..31];
         if *originator.get_or_insert(from) != from {
@@ -133,6 +131,10 @@ fn bacs(contents: &str, me: &Identity) -> Result<Vec<Payment>, String> {
         let reference = line[64..82].trim();
         match (&line[15..17], reference == "CONTRA") {
             ("99", false) => {
+                // The scheme's limit is per payment; the contra carries the whole file.
+                if amount > BACS_MAX_MINOR {
+                    return Err(format!("line {row}: a Bacs payment is at most £20,000,000"));
+                }
                 let id = reference
                     .strip_prefix("PI")
                     .and_then(|r| r.split(' ').next())
@@ -443,6 +445,25 @@ mod tests {
             }]
         );
         assert!(parse(Rail::Bacs, &bacs_file(5_000, 4_000, "J"), &me(), |_| true).is_err());
+        // The contra can be over £20m (it's the file's total); a payment can't.
+        assert!(
+            parse(
+                Rail::Bacs,
+                &bacs_file(2_000_000_000, 2_000_000_000, "A"),
+                &me(),
+                |_| true
+            )
+            .is_ok()
+        );
+        assert!(
+            parse(
+                Rail::Bacs,
+                &bacs_file(2_000_000_001, 2_000_000_001, "A"),
+                &me(),
+                |_| true
+            )
+            .is_err()
+        );
         assert!(parse(Rail::Bacs, "VOL1", &me(), |_| true).is_err());
     }
 }

@@ -6,19 +6,23 @@
 //! | Bacs | Bacs Standard 18 (100-character records, simplified labels) | [`bacs`] |
 //! | SEPA | ISO 20022 `pain.001.001.09` credit transfers (XML) | [`sepa`] |
 //! | Card | Card batch (CSV) | [`card`] |
+//! | Wire | ISO 20022 `pain.001.001.09`, cross-border (XML) | [`wire`] |
 //!
 //! The builders get each party's number already opened ([`OpenedItem`]) and write
 //! straight into one [`Zeroizing`] buffer, so the plain text only exists in the
 //! [`Sensitive`] values and that buffer, and both are wiped from memory afterwards.
 //!
 //! The Bank's own accounts (ACC-) appear as themselves in ACH and card files (their
-//! numbers are at this Bank). Bacs and SEPA payments are paid from the Bank's own GBP or
-//! EUR account instead ([`own_account`]): that's who the foreign bank sees paying.
+//! numbers are at this Bank). Bacs, SEPA and wire files go to the correspondent bank,
+//! and are paid from the Bank's nostro account there in the payee's currency
+//! ([`own_account`]): that's who the payee's bank sees paying. The customer's own
+//! account was debited in dollars at the quoted rate; its number isn't in the file.
 
 pub mod bacs;
 pub mod card;
 pub mod nacha;
 pub mod sepa;
+pub mod wire;
 
 use chrono::{DateTime, Datelike, NaiveDate, Utc, Weekday};
 use common::{
@@ -54,20 +58,23 @@ pub struct Originator {
     pub ach_odfi_name: String,
     /// ACH: our 10-character company identification.
     pub ach_company_id: String,
-    /// Bacs: our 6-digit Service User Number.
+    /// Bacs: the correspondent's 6-digit Service User Number, which it sends our files under.
     pub bacs_sun: String,
-    /// Bacs: our own GBP account, which pays UK accounts and takes the contra records
-    /// that balance the file.
+    /// Bacs: our GBP nostro at the correspondent, which pays UK accounts and takes the
+    /// contra record that balances the file.
     pub bacs_sort_code: String,
     pub bacs_account: String,
-    /// SEPA: our own EUR account, which pays EU accounts.
+    /// SEPA: our EUR nostro at the correspondent.
     pub sepa_iban: String,
-    pub sepa_bic: String,
+    /// The correspondent's BIC: the debtor's bank in every pain.001 we send it.
+    pub correspondent_bic: String,
+    /// Wires: our nostro at the correspondent in each other currency is `{nostro_id}-{CCY}`.
+    pub nostro_id: String,
 }
 
-/// The Bank's own account that pays on `rail`, for the debtor side of a Bacs or SEPA
-/// payment from one of its customers' (ACC-) accounts; `None` on other rails.
-pub fn own_account(rail: Rail, o: &Originator) -> Option<OpenedParty> {
+/// The Bank's nostro account that pays on `rail` in `currency`: the debtor side of a
+/// payment abroad from one of its customers' (ACC-) accounts. `None` on other rails.
+pub fn own_account(rail: Rail, o: &Originator, currency: &str) -> Option<OpenedParty> {
     let (details, number, label) = match rail {
         Rail::Bacs => (
             AccountDetails {
@@ -76,23 +83,32 @@ pub fn own_account(rail: Rail, o: &Originator) -> Option<OpenedParty> {
                 ..Default::default()
             },
             o.bacs_account.clone(),
-            "the Bank (GBP)",
+            "the Bank's GBP nostro".to_string(),
         ),
         Rail::Sepa => (
             AccountDetails {
                 scheme: Some(ForeignScheme::Sepa),
-                bic: Some(o.sepa_bic.clone()),
+                bic: Some(o.correspondent_bic.clone()),
                 country: o.sepa_iban.get(..2).map(str::to_string),
                 ..Default::default()
             },
             o.sepa_iban.clone(),
-            "the Bank (EUR)",
+            "the Bank's EUR nostro".to_string(),
         ),
-        Rail::Book | Rail::Ach | Rail::Card | Rail::Wire => return None,
+        Rail::Wire => (
+            AccountDetails {
+                scheme: Some(ForeignScheme::Wire),
+                bic: Some(o.correspondent_bic.clone()),
+                ..Default::default()
+            },
+            format!("{}-{currency}", o.nostro_id),
+            format!("the Bank's {currency} nostro"),
+        ),
+        Rail::Book | Rail::Ach | Rail::Card => return None,
     };
     Some(OpenedParty {
         party: SettlementParty {
-            account_ref: label.into(),
+            account_ref: label,
             name: o.name.clone(),
             kind: AccountKind::ForeignBank,
             details: AccountDetails {
@@ -137,7 +153,7 @@ pub fn build(
         Rail::Bacs => bacs::build(batch_id, items, originator, now)?,
         Rail::Sepa => sepa::build(batch_id, items, originator, now)?,
         Rail::Card => card::build(batch_id, items)?,
-        Rail::Wire => return Err("wires aren't filed yet".into()),
+        Rail::Wire => wire::build(batch_id, items, originator, now)?,
     };
     let extension = match rail {
         Rail::Book => "",
@@ -224,6 +240,11 @@ pub fn decimal_2(minor: i64) -> String {
     format!("{}.{:02}", minor / 100, minor % 100)
 }
 
+/// Minor units in `currency`'s own decimals: 12345 USD → "123.45", 15000 JPY → "15000".
+pub fn decimal(minor: i64, currency: &str) -> rust_decimal::Decimal {
+    rust_decimal::Decimal::new(minor, common::money::decimals(currency))
+}
+
 #[cfg(test)]
 pub(crate) mod test_data {
     //! Instructions and parties for the format tests.
@@ -254,7 +275,8 @@ pub(crate) mod test_data {
             bacs_sort_code: "400000".into(),
             bacs_account: "12345678".into(),
             sepa_iban: "DE02120300000000202051".into(),
-            sepa_bic: "BYLADEM1001".into(),
+            correspondent_bic: "MOCKUS33XXX".into(),
+            nostro_id: "PST-NOSTRO".into(),
         }
     }
 
@@ -369,6 +391,7 @@ pub(crate) mod test_data {
                 rail,
                 batch_id: Some(7),
                 fx: None,
+                failure_reason: None,
                 created_at: now(),
                 updated_at: now(),
             },

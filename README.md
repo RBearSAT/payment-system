@@ -281,8 +281,17 @@ on each rail. **Write … file** then:
    `submitted` in a new batch (instructions that fail the check stay pending);
 2. decrypts each party's number with the private key, in memory;
 3. writes the file to the outbox (`$OUTBOX_DIR/<rail>/`, owner-only, written atomically);
-4. reports the file name and SHA-256 to the Broker, or releases the batch (its
-   instructions go back to pending) if anything failed.
+4. for Bacs, SEPA and wires, uploads the file to the correspondent bank: if it refuses
+   the file, the file comes back out of the outbox and the batch is released (an upload
+   that gets no answer is tried again; the correspondent gives the same file the same id);
+5. reports the file name and SHA-256 (and the correspondent's id for it) to the Broker,
+   or releases the batch (its instructions go back to pending) if anything failed.
+
+The correspondent answers for each payment later. Every `CORRESPONDENT_POLL_SECONDS`
+(15) the app asks about each batch still waiting and records the results itself,
+`completed` or `failed` with the correspondent's reason ("account closed"); the Broker
+logs them as `settlement-app`. ACH and card results are still recorded by hand on the
+page.
 
 The files hold the decrypted numbers, so they don't stay: the app deletes each one
 `OUTBOX_KEEP_DAYS` days after it was written (14 by default), checking at start-up and
@@ -294,15 +303,20 @@ of the app's own: the volume's root belongs to root and is world-writable.
 | Rail | File | Notes |
 |---|---|---|
 | ACH | NACHA, 94-character records in blocks of 10 | a debit entry for the debtor and a credit for the creditor (the Bank's own accounts at its routing number; its credit cards post as checking); PPD; entry hash and control totals; a bill payment's individual ID is the customer number |
-| Bacs | Bacs Standard 18, 100-character records | paid from the Bank's own GBP account; debit (17) / credit (99) plus contra records; **header/trailer labels are simplified**, so check them against a bureau's spec before real use |
-| SEPA | ISO 20022 `pain.001.001.09` XML | paid from the Bank's own EUR account; one credit transfer per instruction; SEPA character set |
+| Bacs | Bacs Standard 18, 100-character records | to the correspondent, paid from the GBP nostro: a credit (99) per payee and one contra (17) debiting the nostro; **header/trailer labels are simplified**, so check them against a bureau's spec before real use |
+| SEPA | ISO 20022 `pain.001.001.09` XML | to the correspondent, paid from the EUR nostro (the debtor's bank is the correspondent's BIC); one credit transfer per instruction; SEPA character set |
+| Wire | ISO 20022 `pain.001.001.09` XML, cross-border | to the correspondent, paid from the nostro in the payment's currency (`NOSTRO_ID-CCY`); the beneficiary's bank by BIC, charges shared; amounts in the currency's own decimals |
 | Card | CSV batch | both sides per row: card `charge` / `credit`, bank `debit` / `credit` |
 
 The page shows batches, counts, totals and file hashes, never file contents. Our own
 details at each scheme come from `ORIGINATOR_NAME`, `BANK_ROUTING_NUMBER` (the ACH
-origin), `ACH_ODFI_NAME`, `ACH_COMPANY_ID`, `BACS_SUN`, `BACS_SORT_CODE` and `BACS_ACCOUNT`
-(the Bank's GBP account), and `SEPA_IBAN` and `SEPA_BIC` (its EUR account); test defaults
-in `services/settlement-app/src/main.rs`. Book transfers have no file.
+origin), `ACH_ODFI_NAME` and `ACH_COMPANY_ID`; at the correspondent, from
+`CORRESPONDENT_BIC`, `BACS_SUN` (the service user number it sends our Bacs files under),
+`BACS_SORT_CODE` and `BACS_ACCOUNT` (the GBP nostro), `SEPA_IBAN` (the EUR nostro) and
+`NOSTRO_ID` (the others); test defaults in `services/settlement-app/src/main.rs`, which
+match `correspondent-mock`'s. It reaches the correspondent at `CORRESPONDENT_URL` with
+`CORRESPONDENT_TOKEN`: without it, those rails' batches are released unsent. Book
+transfers have no file.
 
 ### Keys
 
@@ -683,6 +697,9 @@ when it's done. It covers:
   validation rule and duplicate case;
 - every rail (book, ACH, Bacs, SEPA, card, bill payments), the rails' limits, which pairs
   of accounts are refused, and every instruction and account status change;
+- the correspondent: Bacs, SEPA and wire files sent to the mock, results collected by
+  Settlement (both failure triggers, with their reasons), the nostro balances matching
+  what completed, and files it refuses (released, and taken out of the outbox);
 - payments abroad: quotes from the mock correspondent (the markup, yen rounding, both
   directions, refusals), and quotes that are used, expired, someone else's or don't match;
 - the Settlement API (token, batch rules, concurrent claims) and each file format's
@@ -697,7 +714,7 @@ when it's done. It covers:
 
 It prints each check and exits non-zero if any fail. `--keep` keeps the logs, keys and
 outbox files for a look afterwards; `--no-build` skips the build. Postgres uses port 55433
-(`REGRESSION_DB_PORT` to change it), and the services use 18181–18182 and 13100–13117.
+(`REGRESSION_DB_PORT` to change it), and the services use 18181–18182 and 13100–13118.
 
 ## Where things go
 

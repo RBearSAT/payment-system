@@ -61,14 +61,14 @@ LAST_MONTH = (TODAY.year, TODAY.month - 1) if TODAY.month > 1 else (TODAY.year -
 P = dict(broker=18181, money=13100, payments=13101, transfers=13102, accounts=13103,
          settlement=13104, wrongkey=13105, othercak=13106, tlsapp=13107, tlshub=13108, bank=13109,
          identity=13110, identity2=13111, noident=13112, external=13113, disbursements=13114,
-         billpay=13115, settlement2=13116, correspondent=13117, broker2=18182)
+         billpay=13115, settlement2=13116, correspondent=13117, wrongbic=13118, broker2=18182)
 # Where each component lives on the Bank: tests give paths relative to it ("/payments"),
 # and req() puts them under it ("/money/payments/payments").
 BASES = dict(money="/money", payments="/money/payments", transfers="/money/transfers", accounts="/accounts",
              settlement="/money/settlement", wrongkey="/money/settlement", othercak="/money/payments",
              tlsapp="/money/payments", tlshub="/money", noident="/money/payments", external="/money/accounts",
              disbursements="/money/disbursements", billpay="/money/bill-payments",
-             settlement2="/money/settlement")
+             settlement2="/money/settlement", wrongbic="/money/settlement")
 BASE_OF = {P[k]: v for k, v in BASES.items()}
 # Served over HTTPS (our CA), like every hop in Kubernetes: the Broker, and one web app.
 TLS_PORTS = (P["broker"], P["broker2"], P["tlsapp"])
@@ -446,6 +446,7 @@ def boot():
         os.chmod(path, 0o666)
     os.chmod(outbox, 0o777)
     os.makedirs(os.path.join(WORK, "outbox-wrong"), exist_ok=True)
+    os.makedirs(os.path.join(WORK, "outbox-wrongbic"), exist_ok=True)
     tls = dict(TLS_CERT=os.path.join(CERTS, "broker.crt"), TLS_KEY=os.path.join(CERTS, "broker.key"))
     ca = dict(BROKER_CA=os.path.join(CERTS, "ca.crt"))
     # The MOCK correspondent bank, with rates held still so the sums can be checked.
@@ -470,9 +471,16 @@ def boot():
     web = dict(IDENTITY_URL=f"http://127.0.0.1:{P['identity']}",
                SESSION_CHECK_TOKEN=IKEYS["SESSION_CHECK_TOKEN"])
     burl = f"https://127.0.0.1:{P['broker']}"
+    corr = dict(CORRESPONDENT_URL=f"http://127.0.0.1:{P['correspondent']}",
+                CORRESPONDENT_TOKEN=CORRESPONDENT_TOKEN, CORRESPONDENT_POLL_SECONDS="1")
     launch("settlement", "settlement-app", dict(BROKER_URL=burl, PORT=str(P["settlement"]),
                                                 SEAL_PRIVATE_KEY=keys["SEAL_PRIVATE_KEY"],
-                                                SETTLEMENT_TOKEN=TOKEN, OUTBOX_DIR=outbox, **web, **ca))
+                                                SETTLEMENT_TOKEN=TOKEN, OUTBOX_DIR=outbox, **web, **ca, **corr))
+    # One whose files name the wrong bank as ours: the correspondent refuses them.
+    launch("wrongbic", "settlement-app", dict(BROKER_URL=burl, PORT=str(P["wrongbic"]),
+                                              SEAL_PRIVATE_KEY=keys["SEAL_PRIVATE_KEY"], SETTLEMENT_TOKEN=TOKEN,
+                                              OUTBOX_DIR=os.path.join(WORK, "outbox-wrongbic"),
+                                              CORRESPONDENT_BIC="WRONGB22XXX", **web, **ca, **corr))
     launch("wrongkey", "settlement-app", dict(BROKER_URL=burl, PORT=str(P["wrongkey"]),
                                               SEAL_PRIVATE_KEY=other["SEAL_PRIVATE_KEY"],
                                               SETTLEMENT_TOKEN=TOKEN,
@@ -503,7 +511,7 @@ def boot():
         f.write(bank_functions())
     launch("bank", "bank", dict(FUNCTIONS_FILE=functions, PORT=str(P["bank"]), PUBLIC_URL="https://bank.localhost",
                                 **web))
-    for app in ("settlement", "wrongkey", *WEB_APPS, "money", "othercak", "tlsapp", "tlshub", "noident", "bank"):
+    for app in ("settlement", "wrongkey", "wrongbic", *WEB_APPS, "money", "othercak", "tlsapp", "tlshub", "noident", "bank"):
         check(f"{app} app starts", wait_up(P[app]))
     ach = os.path.join(outbox, "ach")
     check("outbox: a file past 14 days is deleted at start-up",
@@ -1121,6 +1129,124 @@ def fx_tests(R):
         check("the database refuses half the FX details", "fx_all_or_nothing" in str(e), str(e)[:200])
 
 
+def wait_final(ids, seconds=30):
+    """Wait for the instructions to get their bank results; returns id -> instruction."""
+    deadline = time.time() + seconds
+    while True:
+        got = {i: broker("GET", f"/v1/transactions/{i}")[1] for i in ids}
+        if all(g and g["status"] in ("completed", "failed") for g in got.values()) or time.time() > deadline:
+            return got
+        time.sleep(1)
+
+
+def correspondent_tests(R, I, outbox):
+    corr = {"authorization": f"Bearer {CORRESPONDENT_TOKEN}"}
+    start("Correspondent: files go to it")
+    s, js, _, _ = broker("GET", "/settlement", auth=True)
+    sent = [b for b in js["batches"] if b["rail"] in ("bacs", "sepa") and b["status"] == "written"]
+    check("the Bacs and SEPA files were sent: each batch keeps the correspondent's id for its file",
+          len(sent) >= 2 and all(re.fullmatch(r"F-[0-9a-f]{16}", b.get("correspondent_file_id") or "") for b in sent),
+          str(sent)[:300])
+    ach = [b for b in js["batches"] if b["rail"] == "ach" and b["status"] == "written"]
+    check("... and ACH files weren't", ach and all(b.get("correspondent_file_id") is None for b in ach))
+    s, rj, text, _ = open_ext("REJECT ME", {"kind": "other_bank", "country": "JP", "bic": "MHCBJPJT",
+                                            "account_number": "1112223"}, "JPY")
+    PLAIN.add("1112223")
+    check("(a payee the mock's banks turn down)", s == 201, f"{s} {text[:160]}")
+    wires = {}
+    for label, amt, cur, c in [("ok", 15_000, "JPY", R["Tokyo Trading"]), ("closed", 50_013, "CAD", R["Maple Ltd"]),
+                               ("rejected", 2_000, "JPY", rj.get("account_ref"))]:
+        s, w, text, _ = fx_instr("payment", amt, cur, R["Jane Doe"], c, f"wire {label}")
+        check(f"(a wire: {label})", s == 201 and w["rail"] == "wire", f"{s} {text[:200]}")
+        wires[label] = w if s == 201 else {}
+    s, q = write_file("wire")
+    _, text = outbox_file(outbox, "wire", int(q["written"])) if "written" in q else (None, "")
+    check("Wire: the file is written and sent", bool(text), str(q))
+    if wires.get("ok"):
+        s, _, msg, _ = set_status(wires["ok"]["id"], "completed")
+        check("a person can't record a wire's result: the correspondent reports it (409)",
+              s == 409 and "correspondent" in msg, f"{s} {msg[:160]}")
+        s, _, page, _ = req(P["settlement"], "GET", "/")
+        check("... and the Settlement page offers no buttons for it", "Reported by the correspondent" in page
+              or wires["ok"]["id"] not in [i["id"] for i in broker("GET", "/v1/transactions?status=submitted")[1]])
+    try:
+        root = ET.fromstring(text or "<x/>")
+        ns = {"p": root.tag.split("}")[0][1:]}
+        amts = {(e.get("Ccy"), e.text) for e in root.iter(f"{{{ns['p']}}}InstdAmt")}
+        check("Wire: pain.001.001.09, each amount in its own currency's decimals (¥ have none)",
+              ns["p"].endswith("pain.001.001.09") and amts == {("JPY", "15000"), ("CAD", "500.13"), ("JPY", "2000")},
+              str(amts))
+        others = [e.text for e in root.iter(f"{{{ns['p']}}}Id")]
+        check("Wire: paid from the nostro in each currency, at the correspondent",
+              "PST-NOSTRO-JPY" in others and "PST-NOSTRO-CAD" in others and "<BICFI>MOCKUS33XXX</BICFI>" in text,
+              str(others))
+        check("Wire: to the beneficiary's bank and account", "<BICFI>MHCBJPJT</BICFI>" in text
+              and "<BICFI>ROYCCAT2</BICFI>" in text and "7654321" in others and "0001234567" in others)
+        check("Wire: never the customer's own account", not any(n in text for n in ISSUED.values()))
+    except ET.ParseError as e:
+        check("Wire: parses as XML", False, str(e))
+
+    start("Correspondent: results")
+    ids = [i["id"] for i in I.get("bacs", []) + I.get("sepa", [])] + [w["id"] for w in wires.values() if w]
+    got = wait_final(ids)
+    check("Settlement collects the correspondent's results by itself",
+          all(g["status"] in ("completed", "failed") for g in got.values()),
+          str({i: g["status"] for i, g in got.items()}))
+    check("... Bacs and SEPA payments completed",
+          all(got[i["id"]]["status"] == "completed" for i in I.get("bacs", []) + I.get("sepa", [])))
+    if all(wires.values()):
+        ok, closed, rejected = (got[wires[k]["id"]] for k in ("ok", "closed", "rejected"))
+        check("... a wire completed", ok["status"] == "completed" and "failure_reason" not in ok, str(ok)[:200])
+        check("... an amount ending in .13 failed: \"account closed\"",
+              closed["status"] == "failed" and closed.get("failure_reason") == "account closed", str(closed)[:300])
+        check("... a payee called REJECT ME failed: \"beneficiary bank rejected\"",
+              rejected["status"] == "failed" and rejected.get("failure_reason") == "beneficiary bank rejected",
+              str(rejected)[:300])
+        check("the rate stays the one quoted: ¥15,000 for $100.84 at 148.7475",
+              ok["fx"]["rate"] == "148.7475" and ok["fx"]["source_amount_minor"] == 10_084, str(ok.get("fx")))
+    n = psql("SELECT count(*) FROM audit_log WHERE actor = 'settlement-app' AND via = 'settlement' "
+             "AND action = 'instruction.status'")
+    check("... logged as the Settlement app's own", int(n or 0) >= len(ids), n)
+    n = psql("SELECT count(*) FROM audit_log WHERE detail = 'submitted → failed: account closed'")
+    check("... with the reason", n == "1", n)
+    s, _, text, _ = broker("POST", f"/v1/transactions/{ids[0]}/result", {"status": "completed", "reason": "x"},
+                           auth=True)
+    check("only a failed result has a reason (400)", s == 400, f"{s} {text[:120]}")
+
+    start("Correspondent: the nostro accounts")
+    s, nos, text, _ = req(P["correspondent"], "GET", "/nostro", headers=corr)
+    paid = {a["currency"]: a["opening_minor"] - a["balance_minor"] for a in (nos or {}).get("accounts", [])}
+    rows = psql("SELECT currency, sum(amount_minor) FROM payment_instructions "
+                "WHERE rail IN ('bacs', 'sepa', 'wire') AND status = 'completed' GROUP BY currency")
+    want = {c: int(v) for c, v in (r.split("|") for r in rows.splitlines() if r)}
+    check("each nostro is down by exactly what completed in its currency",
+          s == 200 and want and all(paid.get(c, 0) == want.get(c, 0) for c in set(paid) | set(want)),
+          f"paid {paid}, completed {want}")
+    check("... and failed payments took nothing (no CAD left the nostro)", paid.get("CAD") == 0, str(paid))
+    check("the nostro needs the token (401)", req(P["correspondent"], "GET", "/nostro")[0] == 401)
+    s, _, page, _ = req(P["correspondent"], "GET", "/")
+    check("the mock's page says it's a MOCK, with the balances", s == 200 and "MOCK" in page and "JPY" in page)
+
+    start("Correspondent: refused files")
+    s, _, text, _ = req(P["correspondent"], "POST", "/files", headers=corr,
+                        body={"rail": "sepa", "file_name": "bad.xml", "contents": "<Document/>"})
+    check("the mock refuses a malformed file (400)", s == 400 and "pain.001" in text, f"{s} {text[:160]}")
+    s, p, text, _ = fx_instr("payment", 4242, "EUR", R["Jane Doe"], R["Belgique SA"], "refused file")
+    check("(a SEPA payment for a Settlement app that names the wrong bank)", s == 201, f"{s} {text[:160]}")
+    s, q = write_file("sepa", port=P["wrongbic"])
+    check("a file the correspondent refuses isn't written: its batch is released", "failed" in q, str(q))
+    batch = [b for b in broker("GET", "/settlement", auth=True)[1]["batches"] if str(b["id"]) == q.get("failed")]
+    check("... with the correspondent's reason", batch and batch[0]["status"] == "released"
+          and "debtor agent" in (batch[0]["error"] or ""), str(batch)[:300])
+    left = os.listdir(os.path.join(WORK, "outbox-wrongbic", "sepa")) \
+        if os.path.isdir(os.path.join(WORK, "outbox-wrongbic", "sepa")) else []
+    check("... the unsent file is taken out of the outbox", left == [], str(left))
+    if s == 201 or p:
+        check("... and the payment is pending again", broker("GET", f"/v1/transactions/{p['id']}")[1]["status"]
+              == "pending")
+        set_status(p["id"], "cancelled")
+
+
 def settlement_api_tests(R):
     start("Settlement API: authentication")
     s, _, _, _ = broker("GET", "/settlement", anon=True)
@@ -1336,11 +1462,16 @@ def settlement_file_tests(R, I, outbox):
     data = [l for l in lines if len(l) == 100]
     labels = [l for l in lines if len(l) == 80]
     check("Bacs: 100-character data records and 80-character labels", len(data) + len(labels) == len(lines)
-          and len(data) >= 4, f"{len(data)} data, {len(labels)} labels, {len(lines)} lines")
-    check("Bacs: sort codes and decrypted account numbers present",
-          "12345631415926" in text and "20000055779911" in text)
-    check("Bacs: paid from the Bank's own GBP account (400000 12345678), not the ACC- accounts",
-          "40000012345678" in text and not any(n in text for n in ISSUED.values()))
+          and len(data) == len(I["bacs"]) + 1, f"{len(data)} data, {len(labels)} labels, {len(lines)} lines")
+    check("Bacs: a credit (99) to each payee, with its sort code and decrypted account number",
+          sorted(l[:17] for l in data if l[15:17] == "99") == ["12345631415926099", "20000055779911099"],
+          str([l[:17] for l in data]))
+    check("Bacs: paid from the GBP nostro (400000 12345678), not the ACC- accounts",
+          all(l[17:31] == "40000012345678" for l in data) and not any(n in text for n in ISSUED.values()))
+    contra = [l for l in data if l[15:17] == "17"]
+    check("Bacs: one contra debits the nostro with the total",
+          len(contra) == 1 and contra[0][:14] == "40000012345678"
+          and int(contra[0][35:46]) == sum(i["amount_minor"] for i in I["bacs"]), str(contra))
     check("Bacs: holds the edge amount £20m", "02000000000" in text)
 
     s, q = write_file("sepa")
@@ -1361,8 +1492,8 @@ def settlement_file_tests(R, I, outbox):
         check("SEPA: decrypted IBANs present",
               {"DE89370400440532013000", "ES9121000418450200051332", "FR1420041010050500013M02606"} <= ibans,
               str(ibans))
-        check("SEPA: paid from the Bank's own EUR account", "DE02120300000000202051" in ibans
-              and "BYLADEM1001" in text and not any(n in text for n in ISSUED.values()))
+        check("SEPA: paid from the EUR nostro, at the correspondent", "DE02120300000000202051" in ibans
+              and "<BICFI>MOCKUS33XXX</BICFI>" in text and not any(n in text for n in ISSUED.values()))
         names = [e.text for e in root.iter(f"{{{ns['p']}}}Nm")]
         check("SEPA: names transliterated to the SEPA character set",
               "Jurgen Muller" in names and "Cafe Lumiere" in names and "Espana SL" in names, str(names))
@@ -1453,8 +1584,10 @@ def settlement_file_tests(R, I, outbox):
           "re-sealed" not in open(os.path.join(WORK, "settlement.log"), encoding="utf-8", errors="replace").read())
 
     start("Instructions: lifecycle after settlement")
-    sub = broker("GET", "/v1/transactions?status=submitted&limit=200")[1]
-    check("everything settled is submitted", len(sub) >= 12, str(len(sub)))
+    # Payments abroad are answered by the correspondent (see correspondent_tests).
+    sub = [i for i in broker("GET", "/v1/transactions?status=submitted&limit=200")[1]
+           if i["rail"] not in ("bacs", "sepa", "wire")]
+    check("everything settled is submitted", len(sub) >= 8, str(len(sub)))
     for n, i in enumerate(sub):
         want = "failed" if n % 3 == 0 else "completed"
         s, js, _, _ = set_status(i["id"], want)
@@ -2752,6 +2885,7 @@ def main():
         R, I = instruction_tests(A)
         fx_tests(R)
         settlement_file_tests(R, I, outbox)
+        correspondent_tests(R, I, outbox)
         migration_tests(keys, R)
         settlement_api_tests(R)
         access_tests(R)

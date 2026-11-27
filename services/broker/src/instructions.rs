@@ -34,7 +34,7 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use common::instructions::{
-    Instruction, InstructionKind, InstructionStatus, NewTransaction, StatusChange,
+    Instruction, InstructionKind, InstructionStatus, MAX_REASON_LEN, NewTransaction, StatusChange,
 };
 use serde::Deserialize;
 use sqlx::PgConnection;
@@ -98,6 +98,7 @@ pub struct Row {
     fx_quote_id: Option<String>,
     fx_rate_source: Option<String>,
     fx_quoted_at: Option<DateTime<Utc>>,
+    failure_reason: Option<String>,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
 }
@@ -150,6 +151,7 @@ impl Row {
             rail: self.rail.parse().map_err(AppError::Internal)?,
             batch_id: self.batch_id,
             fx,
+            failure_reason: self.failure_reason,
             created_at: self.created_at,
             updated_at: self.updated_at,
         })
@@ -379,7 +381,15 @@ async fn cancel(
     Path(id): Path<i64>,
 ) -> Result<Json<Instruction>, AppError> {
     caller.require(Caller::App, "cancel instructions")?;
-    change_status(&s, &actor, id, Some(kind), InstructionStatus::Cancelled).await
+    change_status(
+        &s,
+        &actor,
+        id,
+        Some(kind),
+        InstructionStatus::Cancelled,
+        None,
+    )
+    .await
 }
 
 /// `POST /v1/transactions/{id}/result`: the bank's answer (completed / failed) for a
@@ -392,7 +402,17 @@ async fn record_result(
     payload: Result<Json<StatusChange>, JsonRejection>,
 ) -> Result<Json<Instruction>, AppError> {
     caller.require(Caller::Settlement, "record a bank result")?;
-    let next = body(payload)?.status;
+    let change = body(payload)?;
+    let next = change.status;
+    let reason = change
+        .reason
+        .map(|r| r.trim().chars().take(MAX_REASON_LEN).collect::<String>())
+        .filter(|r| !r.is_empty());
+    if reason.is_some() && next != InstructionStatus::Failed {
+        return Err(AppError::BadRequest(
+            "only a failed result has a reason".into(),
+        ));
+    }
     if !matches!(
         next,
         InstructionStatus::Completed | InstructionStatus::Failed
@@ -402,7 +422,31 @@ async fn record_result(
                 .into(),
         ));
     }
-    change_status(&s, &actor, id, None, next).await
+    // Payments abroad are answered by the correspondent bank, and only the Settlement
+    // app's own poller (which names no one) records what it said: a person can't.
+    let rail: Option<String> =
+        sqlx::query_scalar("SELECT rail FROM payment_instructions WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&s.db)
+            .await?;
+    let rail: common::instructions::Rail = rail
+        .ok_or(AppError::NotFound)?
+        .parse()
+        .map_err(AppError::Internal)?;
+    if actor.is_named() && rail.via_correspondent() {
+        return Err(AppError::Conflict(format!(
+            "{} results come from the correspondent bank: the Settlement app records them by itself",
+            rail.label()
+        )));
+    }
+    // The Settlement app records the correspondent's results by itself, for no one in
+    // particular: they're logged as its own.
+    let actor = if actor.is_named() {
+        actor
+    } else {
+        Actor::service(caller, "settlement-app")
+    };
+    change_status(&s, &actor, id, None, next, reason.as_deref()).await
 }
 
 /// Move instruction `id` (of `kind`, when given: another kind is 404) to `next`.
@@ -415,6 +459,7 @@ async fn change_status(
     id: i64,
     kind: Option<InstructionKind>,
     next: InstructionStatus,
+    reason: Option<&str>,
 ) -> Result<Json<Instruction>, AppError> {
     actor.user()?;
     let mut tx = s.db.begin().await?;
@@ -440,12 +485,13 @@ async fn change_status(
     }
 
     let row = sqlx::query_as::<_, Row>(
-        "UPDATE payment_instructions SET status = $1, updated_at = now()
+        "UPDATE payment_instructions SET status = $1, failure_reason = $3, updated_at = now()
          WHERE id = $2
          RETURNING *",
     )
     .bind(next.as_str())
     .bind(id)
+    .bind(reason)
     .fetch_one(&mut *tx)
     .await?;
     audit::record(
@@ -453,7 +499,10 @@ async fn change_status(
         actor,
         "instruction.status",
         &format!("instruction {id}"),
-        &format!("{} → {next}", current.status),
+        &match reason {
+            Some(r) => format!("{} → {next}: {r}", current.status),
+            None => format!("{} → {next}", current.status),
+        },
     )
     .await?;
     tx.commit().await?;

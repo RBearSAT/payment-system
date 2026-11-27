@@ -15,7 +15,7 @@
 //!
 //! Settings: `CORRESPONDENT_TOKEN` (required, 32+ characters), `MOCK_FX_FIXED` (`true`
 //! holds the rates still), `MOCK_RESULT_SECONDS` (default 30), `MOCK_BIC` (default
-//! MOCKUS33XXX), `MOCK_BACS_SUN` (default 987654), `PORT`, and `TLS_CERT` / `TLS_KEY`.
+//! MOCKUS33XXX), `MOCK_BACS_SUN` (default 123456), `PORT`, and `TLS_CERT` / `TLS_KEY`.
 
 mod files;
 mod rates;
@@ -154,7 +154,7 @@ async fn main() -> anyhow::Result<()> {
         .unwrap_or(30);
     let identity = files::Identity {
         bic: env::var("MOCK_BIC").unwrap_or_else(|_| "MOCKUS33XXX".into()),
-        bacs_sun: env::var("MOCK_BACS_SUN").unwrap_or_else(|_| "987654".into()),
+        bacs_sun: env::var("MOCK_BACS_SUN").unwrap_or_else(|_| "123456".into()),
     };
     if identity.bacs_sun.len() != 6 || !identity.bacs_sun.bytes().all(|b| b.is_ascii_digit()) {
         anyhow::bail!("MOCK_BACS_SUN must be 6 digits");

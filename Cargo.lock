@@ -2231,6 +2231,7 @@ dependencies = [
  "deunicode",
  "rcgen",
  "reqwest",
+ "rust_decimal",
  "sealing",
  "serde",
  "sha2",

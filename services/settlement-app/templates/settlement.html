@@ -48,7 +48,9 @@
               <td class="num nowrap"><strong>{{ a.amount }}</strong> {{ a.currency }}</td>
               <td class="muted">#{{ a.batch_id }}</td>
               <td class="row-actions">
-                {% if a.file_written %}
+                {% if a.from_correspondent %}
+                  <span class="muted" title="The correspondent bank answers; this app records it by itself">Reported by the correspondent</span>
+                {% else if a.file_written %}
                   <form method="post" action="{{ app.base }}/results/{{ a.id }}">
                     <button name="status" value="completed" class="small" title="The bank confirmed it">Complete</button>
                     <button name="status" value="failed" class="small secondary" title="The bank rejected it">Fail</button>

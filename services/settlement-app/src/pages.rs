@@ -40,6 +40,7 @@ use common::{
 };
 use sealing::OpeningKey;
 use serde::Deserialize;
+use zeroize::Zeroizing;
 
 use crate::{
     client::SettlementClient,
@@ -53,6 +54,8 @@ pub struct Settlement {
     pub opening_key: OpeningKey,
     pub outbox: Outbox,
     pub originator: Originator,
+    /// Where Bacs, SEPA and wire files go (`None`: those rails can't be sent).
+    pub correspondent: Option<common::correspondent::CorrespondentClient>,
 }
 
 pub fn routes(settlement: Arc<Settlement>) -> Router<AppContext> {
@@ -101,6 +104,8 @@ struct AwaitingRow {
     /// Its file is in the outbox, so the bank can have answered. (A batch that's only
     /// claimed is still being written.)
     file_written: bool,
+    /// Abroad: the correspondent reports the result, and this app records it by itself.
+    from_correspondent: bool,
 }
 
 impl AwaitingRow {
@@ -120,6 +125,7 @@ impl AwaitingRow {
             rail: i.rail.label(),
             batch_id,
             file_written,
+            from_correspondent: i.rail.via_correspondent(),
         }
     }
 }
@@ -304,7 +310,7 @@ async fn record_result(
             "A bank result is either completed or failed.".into(),
         ));
     }
-    match s.client.record_result(id, status).await {
+    match s.client.record_result(id, status, None).await {
         Ok(_) => {
             tracing::info!(instruction_id = id, %status, "bank result recorded");
             Ok(Redirect::to(&format!(
@@ -347,15 +353,49 @@ async fn write_file(s: Arc<Settlement>, form: FileForm) -> Result<Response, Page
         .into_response());
     };
 
+    if rail.via_correspondent() && s.correspondent.is_none() {
+        let reason = "there's no correspondent bank to send it to (CORRESPONDENT_TOKEN)";
+        s.client.release(batch.id, reason).await?;
+        return Ok(Redirect::to(&format!(
+            "{}?failed={}&skipped={skipped}",
+            common::webapp::base(),
+            batch.id
+        ))
+        .into_response());
+    }
     match produce(&s, rail, batch.id, claim.items) {
-        Ok((name, sha)) => {
+        Ok((name, sha, contents)) => {
+            // Payments abroad: the correspondent must take the file, or it was never sent.
+            let mut correspondent_file_id = None;
+            if let (Some(c), Some(contents)) = (&s.correspondent, contents) {
+                match crate::correspondent::send(c, rail, &name, contents).await {
+                    Ok(id) => correspondent_file_id = Some(id),
+                    Err(reason) => {
+                        tracing::error!(batch_id = batch.id, %rail, %reason, "the correspondent didn't take the file");
+                        if let Err(e) = s.outbox.remove(rail, &name) {
+                            tracing::warn!(file = %name, "couldn't take the unsent file out of the outbox: {e}");
+                        }
+                        s.client.release(batch.id, &reason).await?;
+                        return Ok(Redirect::to(&format!(
+                            "{}?failed={}&skipped={skipped}",
+                            common::webapp::base(),
+                            batch.id
+                        ))
+                        .into_response());
+                    }
+                }
+            }
             // The file is in the outbox, so the batch can't be released any more. Retry
             // a few times; if the Broker still can't be told, the batch stays "claimed"
             // on this page and the error is logged with the file name.
             let mut attempt = 0;
             loop {
                 attempt += 1;
-                match s.client.written(batch.id, &name, &sha).await {
+                match s
+                    .client
+                    .written(batch.id, &name, &sha, correspondent_file_id.as_deref())
+                    .await
+                {
                     Ok(_) => break,
                     Err(e) if attempt < 3 => {
                         tracing::warn!(
@@ -392,14 +432,15 @@ async fn write_file(s: Arc<Settlement>, form: FileForm) -> Result<Response, Page
     }
 }
 
-/// Open the numbers, build the file and put it in the outbox. Returns the file's name
-/// and SHA-256. Errors are safe to store and show: they never include a number.
+/// Open the numbers, build the file and put it in the outbox. Returns the file's name,
+/// its SHA-256 and, for the correspondent, its contents. Errors are safe to store and
+/// show: they never include a number.
 fn produce(
     s: &Settlement,
     rail: Rail,
     batch_id: i64,
     items: Vec<SettlementItem>,
-) -> Result<(String, String), String> {
+) -> Result<(String, String, Option<Zeroizing<String>>), String> {
     // Each number opens only with the reference it was sealed under: usually the
     // account's own, a biller's linked bank account's, or an old ACC- one not yet re-sealed.
     let open = |p: common::settlement::SettlementParty| -> Result<OpenedParty, String> {
@@ -422,9 +463,10 @@ fn produce(
     let opened = items
         .into_iter()
         .map(|item| {
-            // Bacs and SEPA from one of the Bank's own accounts: the Bank's GBP or EUR
-            // account pays, so the customer's account number isn't needed (or opened).
-            let debtor = match files::own_account(rail, &s.originator) {
+            // Abroad from one of the Bank's own accounts: its nostro at the correspondent
+            // pays, so the customer's account number isn't needed (or opened).
+            let own = files::own_account(rail, &s.originator, &item.instruction.currency);
+            let debtor = match own {
                 Some(own) if item.debtor.kind.family() == AccountFamily::Bank => own,
                 _ => open(item.debtor)?,
             };
@@ -444,5 +486,6 @@ fn produce(
         .outbox
         .write(rail, &file)
         .map_err(|e| format!("writing {} failed: {e}", file.name))?;
-    Ok((file.name.clone(), sha))
+    let contents = rail.via_correspondent().then_some(file.contents);
+    Ok((file.name, sha, contents))
 }

@@ -122,6 +122,9 @@ pub struct Batch {
     pub file_sha256: Option<String>,
     /// Set when released: why the file couldn't be written.
     pub error: Option<String>,
+    /// Sent to the correspondent bank: its id for the file.
+    #[serde(default)]
+    pub correspondent_file_id: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -137,6 +140,10 @@ pub struct CurrencyTotal {
 pub struct BatchWritten {
     pub file_name: String,
     pub file_sha256: String,
+    /// Bacs, SEPA and wires: the correspondent's id for the file it accepted, to ask it
+    /// for the results. Required on those rails, refused on the others.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correspondent_file_id: Option<String>,
 }
 
 /// Body of `POST /settlement/batches/{id}/release`.

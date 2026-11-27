@@ -128,6 +128,11 @@ impl Actor {
         }
     }
 
+    /// Whether the call named a person.
+    pub fn is_named(&self) -> bool {
+        self.user.is_some()
+    }
+
     pub fn user(&self) -> Result<&str, AppError> {
         self.user.as_deref().ok_or_else(|| {
             AppError::BadRequest(format!(

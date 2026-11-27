@@ -13,6 +13,7 @@
 
 mod certgen;
 mod client;
+mod correspondent;
 mod files;
 mod outbox;
 mod pages;
@@ -78,13 +79,28 @@ async fn main() -> anyhow::Result<()> {
         ach_odfi_routing: bank.routing_number.clone(),
         ach_odfi_name: setting("ACH_ODFI_NAME", "Test Bank"),
         ach_company_id: setting("ACH_COMPANY_ID", "1234567890"),
+        // Payments abroad go through the correspondent bank, from the Bank's nostro
+        // accounts there (test values, matching correspondent-mock's defaults).
         bacs_sun: setting("BACS_SUN", "123456"),
         bacs_sort_code: setting("BACS_SORT_CODE", "400000"),
         bacs_account: setting("BACS_ACCOUNT", "12345678"),
-        // The Bank's own EUR account, which pays SEPA transfers (test values).
         sepa_iban: setting("SEPA_IBAN", "DE02120300000000202051"),
-        sepa_bic: setting("SEPA_BIC", "BYLADEM1001"),
+        correspondent_bic: setting("CORRESPONDENT_BIC", "MOCKUS33XXX"),
+        nostro_id: setting("NOSTRO_ID", "PST-NOSTRO"),
     };
+    let correspondent = if env::var("CORRESPONDENT_TOKEN").is_ok() {
+        let c = common::correspondent::CorrespondentClient::from_env()?;
+        tracing::info!("correspondent bank at {}", c.base_url());
+        Some(c)
+    } else {
+        tracing::warn!("no CORRESPONDENT_TOKEN: Bacs, SEPA and wire files can't be sent");
+        None
+    };
+    let poll_every: u64 = setting("CORRESPONDENT_POLL_SECONDS", "15")
+        .parse()
+        .ok()
+        .filter(|s| (1..=3600).contains(s))
+        .ok_or_else(|| anyhow::anyhow!("CORRESPONDENT_POLL_SECONDS must be 1-3600"))?;
     check_originator(&originator)?;
     let keep_days: u64 = setting("OUTBOX_KEEP_DAYS", &DEFAULT_KEEP_DAYS.to_string())
         .parse()
@@ -114,7 +130,12 @@ async fn main() -> anyhow::Result<()> {
         opening_key,
         outbox,
         originator,
+        correspondent,
     });
+    tokio::spawn(correspondent::run(
+        settlement.clone(),
+        Duration::from_secs(poll_every),
+    ));
     // Numbers still sealed under an old reference are re-sealed in the background, once
     // the Broker answers.
     let resealer = settlement.clone();
@@ -165,13 +186,22 @@ fn check_originator(o: &Originator) -> anyhow::Result<()> {
         Ok((compact, _)) if compact.expose() == o.sepa_iban => {}
         _ => anyhow::bail!("SEPA_IBAN must be a valid IBAN from a SEPA country, without spaces"),
     }
-    if common::account_rules::bic(&o.sepa_bic)
+    if common::account_rules::bic(&o.correspondent_bic)
         .ok()
         .flatten()
         .as_deref()
-        != Some(o.sepa_bic.as_str())
+        != Some(o.correspondent_bic.as_str())
     {
-        anyhow::bail!("SEPA_BIC must be a valid BIC, in capitals");
+        anyhow::bail!("CORRESPONDENT_BIC must be a valid BIC, in capitals");
+    }
+    if o.nostro_id.is_empty()
+        || o.nostro_id.len() > 30
+        || !o
+            .nostro_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        anyhow::bail!("NOSTRO_ID must be 1-30 letters, digits or '-'");
     }
     if o.ach_company_id.len() != 10 {
         anyhow::bail!("ACH_COMPANY_ID must be 10 characters");

@@ -5,9 +5,11 @@
 //! the same information: who we are, the processing day, and the control totals. Before
 //! sending to a real bureau, check them against its specification.
 //!
-//! Each instruction becomes a direct debit (code 17) from the debtor and a credit
-//! (code 99) to the creditor, plus two contra records against our own account that
-//! balance them, as Standard 18 requires.
+//! The file goes to the correspondent bank, which sends it in under its own service user
+//! number (`BACS_SUN`), paying from the Bank's GBP nostro account there (`BACS_SORT_CODE`,
+//! `BACS_ACCOUNT`). Each instruction becomes a credit (code 99) to the payee, and one
+//! contra record (code 17) debits the nostro with the total, balancing the file as
+//! Standard 18 requires. Payments abroad only go out, so there are no direct debits.
 //!
 //! Data record:
 //!
@@ -66,56 +68,36 @@ pub fn build(
         &format!("UHL1{julian}999999    000000001 DAILY  001"),
     )?;
 
-    // ---- Data records ----
-    let (mut debits, mut credits) = (0i64, 0i64);
-    let mut count = 0i64;
+    // ---- Data records: a credit (99) to each payee, from our GBP nostro ----
+    let mut credits = 0i64;
     for item in items {
         let i = &item.instruction;
         if i.currency != "GBP" {
             return Err(format!("instruction {} isn't in GBP", i.id));
         }
         let reference = bank_text(&format!("PI{} {}", i.id, i.reference), BACS_PUNCTUATION);
-        for (party, code) in [(&item.debtor, "17"), (&item.creditor, "99")] {
-            let sort = party
-                .party
-                .details
-                .sort_code
-                .as_deref()
-                .ok_or_else(|| format!("{} has no sort code", party.party.account_ref))?;
-            record(
-                &mut out,
-                sort,
-                party.number.expose(),
-                code,
-                o,
-                i.amount_minor,
-                &user_name,
-                &reference,
-                &bank_text(&party.party.name, BACS_PUNCTUATION),
-            )?;
-            count += 1;
-            if code == "17" {
-                debits += i.amount_minor;
-            } else {
-                credits += i.amount_minor;
-            }
-        }
+        let payee = &item.creditor;
+        let sort = payee
+            .party
+            .details
+            .sort_code
+            .as_deref()
+            .ok_or_else(|| format!("{} has no sort code", payee.party.account_ref))?;
+        record(
+            &mut out,
+            sort,
+            payee.number.expose(),
+            "99",
+            o,
+            i.amount_minor,
+            &user_name,
+            &reference,
+            &bank_text(&payee.party.name, BACS_PUNCTUATION),
+        )?;
+        credits += i.amount_minor;
     }
 
-    // ---- Contras: our own account takes the other side of each total ----
-    // Money collected by the debits is credited to us (99); money paid out by the
-    // credits is debited from us (17).
-    record(
-        &mut out,
-        &o.bacs_sort_code,
-        &o.bacs_account,
-        "99",
-        o,
-        debits,
-        &user_name,
-        "CONTRA",
-        &user_name,
-    )?;
+    // ---- Contra: the nostro pays the total (17) ----
     record(
         &mut out,
         &o.bacs_sort_code,
@@ -127,9 +109,8 @@ pub fn build(
         "CONTRA",
         &user_name,
     )?;
-    let total_debits = debits + credits;
-    let total_credits = credits + debits;
-    let (debit_count, credit_count) = (count / 2 + 1, count / 2 + 1);
+    let (total_debits, total_credits) = (credits, credits);
+    let (debit_count, credit_count) = (1i64, items.len() as i64);
 
     // ---- Trailer labels ----
     label(
@@ -221,13 +202,13 @@ mod tests {
         let lines: Vec<&str> = f.lines().collect();
         assert_eq!(
             lines.len(),
-            3 + 2 + 2 + 2,
-            "labels, 2 records, 2 contras, trailers"
+            3 + 1 + 1 + 2,
+            "labels, a credit, the contra, trailers"
         );
         for l in &lines[..3] {
             assert_eq!(l.len(), 80);
         }
-        for l in &lines[3..7] {
+        for l in &lines[3..5] {
             assert_eq!(l.len(), 100, "{l:?}");
         }
         assert!(lines[0].starts_with("VOL1000007"));
@@ -238,24 +219,26 @@ mod tests {
     fn data_records() {
         let f = file();
         let lines: Vec<&str> = f.lines().collect();
-        let debit = lines[3];
-        assert_eq!(&debit[0..6], "123456");
-        assert_eq!(&debit[6..14], "31415926");
-        assert_eq!(&debit[14..15], "0");
-        assert_eq!(&debit[15..17], "17");
-        assert_eq!(&debit[17..23], "400000");
-        assert_eq!(&debit[23..31], "12345678");
-        assert_eq!(&debit[35..46], "00000250000");
-        assert_eq!(debit[46..64].trim_end(), "PAYMENT SYSTEM TES");
-        assert_eq!(debit[64..82].trim_end(), "PI51 RENT DEC");
-        assert_eq!(debit[82..100].trim_end(), "SAM SMITH");
-        let credit = lines[4];
-        assert_eq!(&credit[0..14], "20000027182818");
+        let credit = lines[3];
+        assert_eq!(&credit[0..6], "200000");
+        assert_eq!(&credit[6..14], "27182818");
+        assert_eq!(&credit[14..15], "0");
         assert_eq!(&credit[15..17], "99");
-        // Contras against our own account.
-        assert_eq!(&lines[5][0..17], "40000012345678099");
-        assert_eq!(&lines[6][0..17], "40000012345678017");
-        assert_eq!(lines[5][64..82].trim_end(), "CONTRA");
+        // From the GBP nostro, never the customer's own account.
+        assert_eq!(&credit[17..23], "400000");
+        assert_eq!(&credit[23..31], "12345678");
+        assert_eq!(&credit[35..46], "00000250000");
+        assert_eq!(credit[46..64].trim_end(), "PAYMENT SYSTEM TES");
+        assert_eq!(credit[64..82].trim_end(), "PI51 RENT DEC");
+        assert_eq!(credit[82..100].trim_end(), "FLAT LETTINGS LTD");
+        assert!(
+            !f.contains("31415926"),
+            "the customer's account isn't in the file"
+        );
+        // The contra debits the nostro.
+        assert_eq!(&lines[4][0..17], "40000012345678017");
+        assert_eq!(lines[4][64..82].trim_end(), "CONTRA");
+        assert_eq!(&lines[4][35..46], "00000250000");
     }
 
     #[test]
@@ -263,9 +246,9 @@ mod tests {
         let f = file();
         let utl = f.lines().last().unwrap();
         assert_eq!(&utl[0..4], "UTL1");
-        assert_eq!(&utl[4..17], "0000000500000", "debits incl. contra");
-        assert_eq!(&utl[17..30], "0000000500000", "credits incl. contra");
-        assert_eq!(&utl[30..37], "0000002");
-        assert_eq!(&utl[37..44], "0000002");
+        assert_eq!(&utl[4..17], "0000000250000", "debits: the contra");
+        assert_eq!(&utl[17..30], "0000000250000", "credits");
+        assert_eq!(&utl[30..37], "0000001");
+        assert_eq!(&utl[37..44], "0000001");
     }
 }

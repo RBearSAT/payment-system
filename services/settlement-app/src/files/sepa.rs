@@ -4,8 +4,9 @@
 //! One `PmtInf` (payment information block) per instruction, since every instruction
 //! has its own debtor, each with one `CdtTrfTxInf` (the transfer to the creditor).
 //! Service level `SEPA`, charges `SLEV`, requested execution date the next business
-//! day. Without a BIC, the debtor's bank is given as `NOTPROVIDED` and the creditor's
-//! bank is left out, as the EPC rulebook allows.
+//! day. The debtor is the Bank's EUR nostro and its bank the correspondent (see
+//! `own_account`); without a BIC, a creditor's bank is left out, as the EPC rulebook
+//! allows.
 //!
 //! Text is limited to the SEPA character set (Latin letters, digits and `/-?:().,'+`
 //! and space) and XML-escaped.
@@ -100,7 +101,7 @@ pub fn build(
     Ok(out)
 }
 
-fn party(out: &mut String, indent: usize, tag: &str, p: &OpenedParty) {
+pub(super) fn party(out: &mut String, indent: usize, tag: &str, p: &OpenedParty) {
     open(out, indent, tag);
     element(out, indent + 2, "Nm", &sepa_text(&p.party.name, 70));
     close(out, indent, tag);
@@ -145,21 +146,21 @@ fn agent(out: &mut String, indent: usize, tag: &str, p: &OpenedParty, required: 
     close(out, indent, tag);
 }
 
-fn open(out: &mut String, indent: usize, tag: &str) {
+pub(super) fn open(out: &mut String, indent: usize, tag: &str) {
     out.extend(std::iter::repeat_n(' ', indent));
     out.push('<');
     out.push_str(tag);
     out.push_str(">\n");
 }
 
-fn close(out: &mut String, indent: usize, tag: &str) {
+pub(super) fn close(out: &mut String, indent: usize, tag: &str) {
     out.extend(std::iter::repeat_n(' ', indent));
     out.push_str("</");
     out.push_str(tag);
     out.push_str(">\n");
 }
 
-fn element(out: &mut String, indent: usize, tag: &str, text: &str) {
+pub(super) fn element(out: &mut String, indent: usize, tag: &str, text: &str) {
     out.extend(std::iter::repeat_n(' ', indent));
     out.push('<');
     out.push_str(tag);
@@ -180,7 +181,7 @@ fn element(out: &mut String, indent: usize, tag: &str, text: &str) {
 }
 
 /// Text in the SEPA (EPC basic Latin) character set, at most `max` characters.
-fn sepa_text(s: &str, max: usize) -> String {
+pub(super) fn sepa_text(s: &str, max: usize) -> String {
     let allowed = "/-?:().,'+ ";
     deunicode::deunicode(s)
         .chars()
