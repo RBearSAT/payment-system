@@ -1333,6 +1333,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "instruction-app"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "common",
+ "tokio",
+]
+
+[[package]]
 name = "ipnet"
 version = "2.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1632,15 +1641,6 @@ checksum = "aab41826031698d6ffcd9cff78ef56ef998e39dc7e5067cdfebe373842d4723b"
 dependencies = [
  "getrandom 0.4.3",
  "phc",
-]
-
-[[package]]
-name = "payment-app"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "common",
- "tokio",
 ]
 
 [[package]]
@@ -2881,15 +2881,6 @@ dependencies = [
  "tracing",
  "tracing-core",
  "tracing-log",
-]
-
-[[package]]
-name = "transfer-app"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "common",
- "tokio",
 ]
 
 [[package]]

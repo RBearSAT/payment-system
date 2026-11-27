@@ -8,7 +8,7 @@
 //! | `db.crt`, `db.key`       | Postgres                                                      |
 //! | `web.crt`, `web.key`     | the Kubernetes Ingress (bank.localhost and the old app hosts) |
 //! | `correspondent-mock.crt`, `.key` | the MOCK correspondent bank's HTTPS; the Broker and the Settlement app connect to it |
-//! | `<app>.crt`, `<app>.key` | each web app's own HTTPS in Kubernetes (`payment-app`, `transfer-app`, `disbursement-app`, `bill-payment-app`, `external-account-app`, `account-app`, `money-app`, `settlement-app`, `identity`, `bank`); the Bank, Traefik (to the Bank) and the Money hub connect to them |
+//! | `<app>.crt`, `<app>.key` | each web app's own HTTPS in Kubernetes (`instruction-app`, `disbursement-app`, `bill-payment-app`, `external-account-app`, `account-app`, `money-app`, `settlement-app`, `identity`, `bank`); the Bank, Traefik (to the Bank) and the Money hub connect to them |
 //!
 //! The CA's private key is never written: it signs these certificates and is gone. To
 //! renew (they last two years), or if a key leaks, run `certgen` again and replace every
@@ -27,9 +27,8 @@ const VALID_MONTHS: u32 = 24;
 
 /// The web apps, by Kubernetes Service name. Each gets its own certificate, so one app's
 /// key can't impersonate another.
-pub const APPS: [&str; 10] = [
-    "payment-app",
-    "transfer-app",
+pub const APPS: [&str; 9] = [
+    "instruction-app",
     "disbursement-app",
     "bill-payment-app",
     "external-account-app",
@@ -181,8 +180,8 @@ mod tests {
             "db.key",
             "web.crt",
             "web.key",
-            "payment-app.crt",
-            "payment-app.key",
+            "instruction-app.crt",
+            "instruction-app.key",
             "settlement-app.crt",
             "settlement-app.key",
             "identity.crt",

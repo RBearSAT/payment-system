@@ -1,5 +1,7 @@
 //! Transaction endpoints. Each kind of instruction has its own collection, `{type}` being
-//! `payments`, `transfers`, `disbursements` or `bill-payments`:
+//! `payments`, `transfers`, `disbursements` or `bill-payments`; and `instructions` holds
+//! payments and transfers together, working out which a new one is (a transfer when both
+//! sides belong to one person, a payment otherwise):
 //!
 //! | Method | Path                              | What                                          |
 //! |--------|-----------------------------------|-----------------------------------------------|
@@ -20,6 +22,11 @@
 //! accounts (anyone else's is 404), uses only their own accounts, and cancels only what
 //! they submitted; an admin sees and cancels any. The Settlement app sees them all.
 //!
+//! A payment to someone at this Bank (their EXT- payee entry, with this Bank's routing
+//! number) is booked at once into their deposit account (see `account_checks.rs`). The
+//! payee stays the creditor; the deposit is kept in `book_account`, shown as `paid_into`
+//! only to its owner and admins, so the payer never learns its reference.
+//!
 //! There's deliberately no DELETE: financial records are cancelled, never removed.
 //!
 //! The accounts are checked when an instruction is created, which also decides its rail
@@ -39,7 +46,8 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use common::instructions::{
-    Instruction, InstructionKind, InstructionStatus, MAX_REASON_LEN, NewTransaction, StatusChange,
+    Collection, Instruction, InstructionKind, InstructionStatus, MAX_REASON_LEN, NewTransaction,
+    StatusChange,
 };
 use serde::Deserialize;
 use sqlx::PgConnection;
@@ -57,20 +65,23 @@ const DEFAULT_LIMIT: i64 = 50;
 const MAX_LIMIT: i64 = 200;
 
 pub fn routes(state: AppState) -> Router<AppState> {
-    // One set of handlers serves every type: each type's routes carry their kind as an
+    // One set of handlers serves every collection: each one's routes carry it as an
     // extension, so `/v1/payments/…` can only ever see or change payments.
     let mut router = Router::new();
-    for kind in InstructionKind::ALL {
-        let base = format!("/v1/{}", kind.plural());
+    for collection in Collection::ALL {
+        let base = format!("/v1/{}", collection.path());
         router = router
-            .route(&base, get(list_kind).post(create).layer(Extension(kind)))
+            .route(
+                &base,
+                get(list_kind).post(create).layer(Extension(collection)),
+            )
             .route(
                 &format!("{base}/{{id}}"),
-                get(fetch_kind).layer(Extension(kind)),
+                get(fetch_kind).layer(Extension(collection)),
             )
             .route(
                 &format!("{base}/{{id}}/cancel"),
-                post(cancel).layer(Extension(kind)),
+                post(cancel).layer(Extension(collection)),
             );
     }
     router
@@ -104,6 +115,13 @@ pub struct Row {
     fx_quoted_at: Option<DateTime<Utc>>,
     failure_reason: Option<String>,
     submitted_by: String,
+    /// The deposit a payment to someone at this Bank went into (never shown as is).
+    #[allow(dead_code)]
+    book_account: Option<String>,
+    /// `book_account`, when the person asking may see it (see [`paid_into`]); absent from
+    /// queries that don't ask.
+    #[sqlx(default)]
+    paid_into: Option<String>,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
 }
@@ -114,7 +132,18 @@ pub fn visible_to(n: u8) -> String {
     format!(
         "(${n}::text IS NULL OR submitted_by = ${n} OR EXISTS (
              SELECT 1 FROM account_directory d
-             WHERE d.owner = ${n} AND d.account_ref IN (debtor_account, creditor_account)))"
+             WHERE d.owner = ${n}
+               AND d.account_ref IN (debtor_account, creditor_account, book_account)))"
+    )
+}
+
+/// SQL column `paid_into`: `book_account`, for the person bound as `$n` (NULL meaning
+/// an admin or the Settlement app) when it's theirs; NULL otherwise.
+fn paid_into(n: u8) -> String {
+    format!(
+        "CASE WHEN ${n}::text IS NULL OR EXISTS (
+             SELECT 1 FROM bank_accounts b WHERE b.account_ref = book_account AND b.owner = ${n})
+         THEN book_account END AS paid_into"
     )
 }
 
@@ -168,6 +197,7 @@ impl Row {
             fx,
             failure_reason: self.failure_reason,
             submitted_by: self.submitted_by,
+            paid_into: self.paid_into,
             created_at: self.created_at,
             updated_at: self.updated_at,
         })
@@ -184,7 +214,7 @@ fn body<T>(payload: Result<Json<T>, JsonRejection>) -> Result<T, AppError> {
 
 async fn create(
     State(s): State<AppState>,
-    Extension(kind): Extension<InstructionKind>,
+    Extension(collection): Extension<Collection>,
     Extension(caller): Extension<Caller>,
     Extension(actor): Extension<Actor>,
     payload: Result<Json<NewTransaction>, JsonRejection>,
@@ -192,13 +222,20 @@ async fn create(
     caller.require(Caller::App, "create instructions")?;
     let submitted_by = actor.user()?.to_string();
     let scope = actor.scope()?;
-    let new = body(payload)?
-        .of_kind(kind)
+    let mut new = body(payload)?
+        .of_kind(collection.kinds()[0])
         .normalized()
         .map_err(AppError::BadRequest)?;
 
     // Check the accounts and insert in one transaction, so the accounts can't change in between.
     let mut tx = s.db.begin().await?;
+    let accounts =
+        account_checks::load(&mut tx, &[&new.debtor_account, &new.creditor_account]).await?;
+    // `/v1/instructions`: a transfer if the money stays with one person, else a payment.
+    if collection == Collection::Instructions {
+        new.kind =
+            account_checks::derived_kind(&accounts, &new.debtor_account, &new.creditor_account);
+    }
     let parties = Parties {
         kind: new.kind,
         currency: &new.currency,
@@ -207,9 +244,12 @@ async fn create(
         creditor: &new.creditor_account,
         only_owner: scope.owner(),
     };
-    let rail = account_checks::check(&mut tx, &parties, Utc::now().date_naive())
-        .await?
+    let rail = account_checks::evaluate(&parties, &accounts, Utc::now().date_naive())
         .map_err(AppError::BadRequest)?;
+    // Someone at this Bank: the deposit it's booked into.
+    let book_account = (rail == common::instructions::Rail::Book)
+        .then(|| account_checks::book_account(&accounts, &new.creditor_account))
+        .flatten();
     // Between two of the Bank's own accounts there's no file to wait for: the transfer
     // is booked now, in this transaction. (There are no balances to move yet.)
     // A payment abroad takes its quote, which fixes the rate; nothing else has one.
@@ -239,9 +279,10 @@ async fn create(
         "INSERT INTO payment_instructions
              (kind, amount_minor, currency, debtor_account, creditor_account, reference, rail,
               status, source_amount_minor, source_currency, fx_rate, fx_mid_rate,
-              fx_margin_bps, fx_quote_id, fx_rate_source, fx_quoted_at, submitted_by)
+              fx_margin_bps, fx_quote_id, fx_rate_source, fx_quoted_at, submitted_by,
+              book_account)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::numeric, $12::numeric, $13, $14,
-                 $15, $16, $17)
+                 $15, $16, $17, $18)
          RETURNING *",
     )
     .bind(new.kind.as_str())
@@ -261,6 +302,7 @@ async fn create(
     .bind(fx.as_ref().map(|f| f.rate_source.as_str()))
     .bind(fx.as_ref().map(|f| f.quoted_at))
     .bind(&submitted_by)
+    .bind(&book_account)
     .fetch_one(&mut *tx)
     .await?;
     let instruction = row.into_instruction()?;
@@ -319,13 +361,13 @@ struct KindListParams {
 
 async fn list_kind(
     State(s): State<AppState>,
-    Extension(kind): Extension<InstructionKind>,
+    Extension(collection): Extension<Collection>,
     Extension(actor): Extension<Actor>,
     params: Result<Query<KindListParams>, QueryRejection>,
 ) -> Result<Json<Vec<Instruction>>, AppError> {
     let scope = actor.scope()?;
     let Query(p) = params.map_err(|e| AppError::BadRequest(e.body_text()))?;
-    list(&s, &scope, Some(kind), p.status, p.limit).await
+    list(&s, &scope, Some(collection.kinds()), p.status, p.limit).await
 }
 
 async fn list_all(
@@ -335,13 +377,19 @@ async fn list_all(
 ) -> Result<Json<Vec<Instruction>>, AppError> {
     let scope = actor.scope()?;
     let Query(p) = params.map_err(|e| AppError::BadRequest(e.body_text()))?;
-    list(&s, &scope, p.kind, p.status, p.limit).await
+    let kind = p.kind.map(|k| Collection::Of(k).kinds());
+    list(&s, &scope, kind, p.status, p.limit).await
+}
+
+/// The kinds as the database stores them, for `kind = ANY($n)` (NULL: any kind).
+fn kind_names(kinds: Option<&[InstructionKind]>) -> Option<Vec<&'static str>> {
+    kinds.map(|ks| ks.iter().map(|k| k.as_str()).collect())
 }
 
 async fn list(
     s: &AppState,
     scope: &Scope,
-    kind: Option<InstructionKind>,
+    kinds: Option<&[InstructionKind]>,
     status: Option<InstructionStatus>,
     limit: Option<i64>,
 ) -> Result<Json<Vec<Instruction>>, AppError> {
@@ -353,15 +401,16 @@ async fn list(
     }
     // NULL filter = "any", so one query covers every combination.
     let rows = sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(format!(
-        "SELECT * FROM payment_instructions
-         WHERE ($1::text IS NULL OR kind = $1)
+        "SELECT *, {} FROM payment_instructions
+         WHERE ($1::text[] IS NULL OR kind = ANY($1))
            AND ($2::text IS NULL OR status = $2)
            AND {}
          ORDER BY id DESC
          LIMIT $3",
+        paid_into(4),
         visible_to(4)
     )))
-    .bind(kind.map(InstructionKind::as_str))
+    .bind(kind_names(kinds))
     .bind(status.map(InstructionStatus::as_str))
     .bind(limit)
     .bind(scope.owner())
@@ -376,11 +425,11 @@ async fn list(
 
 async fn fetch_kind(
     State(s): State<AppState>,
-    Extension(kind): Extension<InstructionKind>,
+    Extension(collection): Extension<Collection>,
     Extension(actor): Extension<Actor>,
     Path(id): Path<i64>,
 ) -> Result<Json<Instruction>, AppError> {
-    fetch(&s, &actor.scope()?, id, Some(kind)).await
+    fetch(&s, &actor.scope()?, id, Some(collection.kinds())).await
 }
 
 async fn fetch_any(
@@ -391,20 +440,21 @@ async fn fetch_any(
     fetch(&s, &actor.scope()?, id, None).await
 }
 
-/// One instruction (of `kind`, when given), if `scope` may see it; 404 otherwise.
+/// One instruction (of one of `kinds`, when given), if `scope` may see it; 404 otherwise.
 async fn fetch(
     s: &AppState,
     scope: &Scope,
     id: i64,
-    kind: Option<InstructionKind>,
+    kinds: Option<&[InstructionKind]>,
 ) -> Result<Json<Instruction>, AppError> {
     let row = sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(format!(
-        "SELECT * FROM payment_instructions
-         WHERE id = $1 AND ($2::text IS NULL OR kind = $2) AND {}",
+        "SELECT *, {} FROM payment_instructions
+         WHERE id = $1 AND ($2::text[] IS NULL OR kind = ANY($2)) AND {}",
+        paid_into(3),
         visible_to(3)
     )))
     .bind(id)
-    .bind(kind.map(InstructionKind::as_str))
+    .bind(kind_names(kinds))
     .bind(scope.owner())
     .fetch_one(&s.db)
     .await?;
@@ -414,7 +464,7 @@ async fn fetch(
 /// `POST /v1/{type}/{id}/cancel`: a web app cancels a pending instruction of that type.
 async fn cancel(
     State(s): State<AppState>,
-    Extension(kind): Extension<InstructionKind>,
+    Extension(collection): Extension<Collection>,
     Extension(caller): Extension<Caller>,
     Extension(actor): Extension<Actor>,
     Path(id): Path<i64>,
@@ -423,7 +473,7 @@ async fn cancel(
     // A user cancels only what they submitted; one they can merely see (it touches their
     // account) is 403, and one they can't see is 404.
     let scope = actor.scope()?;
-    let Json(seen) = fetch(&s, &scope, id, Some(kind)).await?;
+    let Json(seen) = fetch(&s, &scope, id, Some(collection.kinds())).await?;
     if let Scope::Own(me) = &scope
         && seen.submitted_by != **me
     {
@@ -435,7 +485,7 @@ async fn cancel(
         &s,
         &actor,
         id,
-        Some(kind),
+        Some(collection),
         InstructionStatus::Cancelled,
         None,
     )
@@ -499,7 +549,7 @@ async fn record_result(
     change_status(&s, &actor, id, None, next, reason.as_deref()).await
 }
 
-/// Move instruction `id` (of `kind`, when given: another kind is 404) to `next`.
+/// Move instruction `id` (in `collection`, when given: another kind is 404) to `next`.
 /// `FOR UPDATE` locks the instruction, so two concurrent requests can't both change it.
 /// Accounts aren't re-checked: the money has already moved (or not) by the time the bank
 /// replies.
@@ -507,14 +557,14 @@ async fn change_status(
     s: &AppState,
     actor: &Actor,
     id: i64,
-    kind: Option<InstructionKind>,
+    collection: Option<Collection>,
     next: InstructionStatus,
     reason: Option<&str>,
 ) -> Result<Json<Instruction>, AppError> {
     actor.user()?;
     let mut tx = s.db.begin().await?;
     let current = lock(&mut tx, id).await?;
-    if kind.is_some_and(|k| k != current.kind) {
+    if collection.is_some_and(|c| !c.holds(current.kind)) {
         return Err(AppError::NotFound);
     }
     if !current.rail.is_filed() {

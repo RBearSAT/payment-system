@@ -1,8 +1,8 @@
 # Builds the images Kubernetes runs (`docker compose build`), and can also run the whole
 # system locally without Kubernetes (`docker compose up -d`).
 #
-#   browser -> bank (http://localhost:8000) -> identity, money-app, payment-app,
-#              transfer-app, disbursement-app, bill-payment-app, account-app,
+#   browser -> bank (http://localhost:8000) -> identity, money-app, instruction-app,
+#              disbursement-app, bill-payment-app, account-app,
 #              external-account-app, settlement-app -> broker -> db
 #
 # Only the Bank publishes a port (on 127.0.0.1, so it's reachable from this machine but
@@ -74,8 +74,7 @@ services:
       BROKER_CA: /certs/ca.crt
       IDENTITY_URL: http://identity:3000
       SESSION_CHECK_TOKEN: ${SESSION_CHECK_TOKEN}
-      PAYMENTS_INTERNAL_URL: http://payment-app:3000
-      TRANSFERS_INTERNAL_URL: http://transfer-app:3000
+      INSTRUCTIONS_INTERNAL_URL: http://instruction-app:3000
       DISBURSEMENTS_INTERNAL_URL: http://disbursement-app:3000
       BILL_PAYMENTS_INTERNAL_URL: http://bill-payment-app:3000
       EXTERNAL_ACCOUNTS_INTERNAL_URL: http://external-account-app:3000
@@ -90,15 +89,11 @@ services:
       - broker
       - identity
 
-  payment-app:
+  # Payments and transfers (it replaced payment-app and transfer-app).
+  instruction-app:
     <<: *web-app
-    build: { context: ., args: { SERVICE: payment-app } }
-    image: paysys-payment-app:latest
-
-  transfer-app:
-    <<: *web-app
-    build: { context: ., args: { SERVICE: transfer-app } }
-    image: paysys-transfer-app:latest
+    build: { context: ., args: { SERVICE: instruction-app } }
+    image: paysys-instruction-app:latest
 
   account-app:
     <<: *web-app

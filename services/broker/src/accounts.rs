@@ -367,6 +367,11 @@ async fn create_external(
         .validate(Utc::now().date_naive(), &s.bank)
         .map_err(AppError::BadRequest)?;
     let fingerprint = s.keys.fingerprints.fingerprint(&valid.identity);
+    // Someone at this Bank: the fingerprint their deposit account has, to pay it by book.
+    let book_fingerprint = valid
+        .book_identity
+        .as_ref()
+        .map(|i| s.keys.fingerprints.fingerprint(i));
 
     let mut tx = s.db.begin().await?;
     let account_ref = new_ref(&mut tx, AccountFamily::External).await?;
@@ -382,8 +387,9 @@ async fn create_external(
         "INSERT INTO external_accounts (account_ref, name, currency, kind, scheme,
              routing_number, account_type, sort_code, bic, country, card_brand,
              card_exp_month, card_exp_year, number_sealed, number_masked, fingerprint,
-             sealed_ref, owner)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $1, $17)
+             sealed_ref, owner, book_fingerprint)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $1, $17,
+                 $18)
          RETURNING id",
     )
     .bind(&account_ref)
@@ -403,6 +409,7 @@ async fn create_external(
     .bind(&d.number_masked)
     .bind(&fingerprint)
     .bind(&owner)
+    .bind(&book_fingerprint)
     .fetch_one(&mut *tx)
     .await;
     let id = match id {

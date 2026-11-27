@@ -37,6 +37,7 @@
       <input name="reference" value="{{ form.reference }}" maxlength="140" placeholder="{{ pages.reference_placeholder }}">
     </label>
     <div class="wide"><button type="submit">Create {{ pages.noun|lower }}</button></div>
+    {% if pages.mixed() %}<p class="wide muted form-note">Between two of your own accounts it's a transfer; to anyone else it's a payment. To pay someone, even at this Bank, add them in <a href="/money/accounts">External accounts</a> as a US bank account with their routing and account numbers: at this Bank's routing number it's booked into their account at once.</p>{% endif %}
     <p class="wide muted form-note">Every {{ pages.noun|lower }} involves at least one of this Bank's own accounts (ACC-). Between two of them it's booked at once; to or from a US bank account it goes by ACH, to or from a card by the card network, to a biller by ACH, and to a bank account abroad by Bacs, SEPA or wire through the Bank's correspondent bank, in the payee's currency, at a rate you're shown and confirm first (give the amount in either currency). Foreign accounts only receive. Both accounts must be active; ACH and book transfers are in USD. Open the Bank's accounts in <a href="/accounts">Account Management</a> and external ones in <a href="/money/accounts">External accounts</a>.</p>
   </form>
 </details>
@@ -57,7 +58,7 @@
       <table>
         <thead>
           <tr>
-            <th>#</th><th>Created (UTC)</th><th>From → To</th><th>Reference</th><th>Rail</th>
+            <th>#</th>{% if pages.mixed() %}<th>Kind</th>{% endif %}<th>Created (UTC)</th><th>From → To</th><th>Reference</th><th>Rail</th>
             <th class="num">Amount</th><th>Status</th><th><span class="sr-only">Actions</span></th>
           </tr>
         </thead>
@@ -65,6 +66,7 @@
           {% for p in rows %}
             <tr>
               <td class="muted">{{ p.id }}</td>
+              {% if pages.mixed() %}<td>{{ p.kind }}</td>{% endif %}
               <td class="nowrap">{{ p.created }}<div class="muted">by {{ p.submitted_by }}</div></td>
               <td>
                 <div><code>{{ p.from.account_ref }}</code>{% if !p.from.detail.is_empty() %} <span class="muted">{{ p.from.detail }}</span>{% endif %}</div>

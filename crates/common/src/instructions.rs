@@ -257,8 +257,57 @@ pub struct Instruction {
     pub failure_reason: Option<String>,
     /// Who submitted it: an Identity user name, from their identity token.
     pub submitted_by: String,
+    /// Paid by book to someone at this Bank (the creditor is their EXT- payee entry):
+    /// the deposit account it went into. Shown only to that account's owner and admins.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paid_into: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+/// Where instructions of some kinds are created, listed and cancelled: one kind's own
+/// collection (`/v1/payments`), or `/v1/instructions`, payments and transfers together,
+/// where the Broker works out which one a new instruction is (a transfer between two
+/// accounts with the same owner, a payment otherwise).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Collection {
+    Of(InstructionKind),
+    Instructions,
+}
+
+impl Collection {
+    /// Every collection, each kind's own first.
+    pub const ALL: [Self; 5] = [
+        Self::Of(InstructionKind::Payment),
+        Self::Of(InstructionKind::Transfer),
+        Self::Of(InstructionKind::Disbursement),
+        Self::Of(InstructionKind::BillPayment),
+        Self::Instructions,
+    ];
+
+    /// Its path under `/v1/`: "payments", …, "instructions".
+    pub fn path(self) -> &'static str {
+        match self {
+            Self::Of(k) => k.plural(),
+            Self::Instructions => "instructions",
+        }
+    }
+
+    /// The kinds it holds.
+    pub fn kinds(self) -> &'static [InstructionKind] {
+        use InstructionKind::*;
+        match self {
+            Self::Of(Payment) => &[Payment],
+            Self::Of(Transfer) => &[Transfer],
+            Self::Of(Disbursement) => &[Disbursement],
+            Self::Of(BillPayment) => &[BillPayment],
+            Self::Instructions => &[Payment, Transfer],
+        }
+    }
+
+    pub fn holds(self, kind: InstructionKind) -> bool {
+        self.kinds().contains(&kind)
+    }
 }
 
 /// An instruction to create, kind included. It travels as a [`NewTransaction`] to its

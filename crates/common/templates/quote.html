@@ -1,9 +1,9 @@
 {% extends "base.html" %}
 
-{% block title %}Confirm {{ pages.noun|lower }}{% endblock %}
+{% block title %}Confirm {{ pages.abroad_noun() }}{% endblock %}
 
 {% block content %}
-<h1>Confirm {{ pages.noun|lower }} abroad</h1>
+<h1>Confirm {{ pages.abroad_noun() }} abroad</h1>
 <p class="muted">Paid through the Bank's correspondent bank, at the rate below.</p>
 
 {% if let Some(n) = notice %}

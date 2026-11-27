@@ -14,8 +14,7 @@ resources:
   - namespace.yaml
   - db.yaml
   - broker.yaml
-  - payment-app.yaml
-  - transfer-app.yaml
+  - instruction-app.yaml
   - external-account-app.yaml
   - disbursement-app.yaml
   - bill-payment-app.yaml
@@ -72,14 +71,10 @@ secretGenerator:
     files:
       - tls.crt=certs/web.crt
       - tls.key=certs/web.key
-  - name: payment-app-tls
+  - name: instruction-app-tls
     files:
-      - certs/payment-app.crt
-      - certs/payment-app.key
-  - name: transfer-app-tls
-    files:
-      - certs/transfer-app.crt
-      - certs/transfer-app.key
+      - certs/instruction-app.crt
+      - certs/instruction-app.key
   - name: external-account-app-tls
     files:
       - certs/external-account-app.crt

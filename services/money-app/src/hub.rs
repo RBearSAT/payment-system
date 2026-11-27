@@ -1,14 +1,13 @@
 //! The hub page (`GET /`).
 //!
 //! Each component card needs two addresses: the path on the Bank the browser opens (e.g.
-//! /money/payments) and the **internal** one the hub uses to check it's up (e.g.
-//! http://payment-app:3000 inside the cluster). Both come from environment variables,
+//! /money/instructions) and the **internal** one the hub uses to check it's up (e.g.
+//! http://instruction-app:3000 inside the cluster). Both come from environment variables,
 //! with defaults for Kubernetes:
 //!
 //! | Component | Link (`*_URL`)      | Health check (`*_INTERNAL_URL`) |
 //! |-----------|---------------------|---------------------------------|
-//! | Payments  | `/money/payments`   | `http://payment-app:3000`       |
-//! | Transfers | `/money/transfers`  | `http://transfer-app:3000`      |
+//! | Instructions | `/money/instructions` | `http://instruction-app:3000` |
 //! | Disbursements | `/money/disbursements` | `http://disbursement-app:3000` |
 //! | Bill payments | `/money/bill-payments` | `http://bill-payment-app:3000` |
 //! | Accounts  | `/accounts`         | `http://account-app:3000`       |
@@ -49,16 +48,17 @@ struct Component {
 }
 
 enum Shows {
-    Instructions(InstructionKind),
+    /// Instructions of these kinds (payments and transfers share the Instructions card).
+    Instructions(&'static [InstructionKind]),
     /// Accounts of these families (EXT- and BIL- share the External accounts card).
     Accounts(&'static [AccountFamily]),
     Settlement,
 }
 
 struct Hub {
-    /// Payments, Transfers, Disbursements, Bill payments, Accounts, External accounts,
+    /// Instructions, Disbursements, Bill payments, Accounts, External accounts,
     /// Settlement: in that order.
-    components: [Component; 7],
+    components: [Component; 6],
     http: reqwest::Client,
 }
 
@@ -78,22 +78,13 @@ pub fn routes() -> anyhow::Result<Router<AppContext>> {
         };
     let components = [
         component(
-            "Payments",
-            "payments",
-            "Create and track payments.",
-            "PAYMENTS",
-            "/money/payments",
-            "http://payment-app:3000",
-            Shows::Instructions(InstructionKind::Payment),
-        ),
-        component(
-            "Transfers",
-            "transfers",
-            "Move money between accounts.",
-            "TRANSFERS",
-            "/money/transfers",
-            "http://transfer-app:3000",
-            Shows::Instructions(InstructionKind::Transfer),
+            "Instructions",
+            "instructions",
+            "Pay someone or move money between your own accounts.",
+            "INSTRUCTIONS",
+            "/money/instructions",
+            "http://instruction-app:3000",
+            Shows::Instructions(&[InstructionKind::Payment, InstructionKind::Transfer]),
         ),
         component(
             "Disbursements",
@@ -102,7 +93,7 @@ pub fn routes() -> anyhow::Result<Router<AppContext>> {
             "DISBURSEMENTS",
             "/money/disbursements",
             "http://disbursement-app:3000",
-            Shows::Instructions(InstructionKind::Disbursement),
+            Shows::Instructions(&[InstructionKind::Disbursement]),
         ),
         component(
             "Bill payments",
@@ -111,7 +102,7 @@ pub fn routes() -> anyhow::Result<Router<AppContext>> {
             "BILL_PAYMENTS",
             "/money/bill-payments",
             "http://bill-payment-app:3000",
-            Shows::Instructions(InstructionKind::BillPayment),
+            Shows::Instructions(&[InstructionKind::BillPayment]),
         ),
         component(
             "Accounts",
@@ -208,15 +199,14 @@ struct Card {
 
 async fn page(hub: Arc<Hub>, ctx: AppContext) -> Result<Html<String>, PageError> {
     // Ask everything at once: the health checks, the Broker's numbers and its status.
-    let [c1, c2, c3, c4, c5, c6, c7] = &hub.components;
-    let (h1, h2, h3, h4, h5, h6, h7, summary, status) = tokio::join!(
+    let [c1, c2, c3, c4, c5, c6] = &hub.components;
+    let (h1, h2, h3, h4, h5, h6, summary, status) = tokio::join!(
         health(&hub.http, &c1.health_url),
         health(&hub.http, &c2.health_url),
         health(&hub.http, &c3.health_url),
         health(&hub.http, &c4.health_url),
         health(&hub.http, &c5.health_url),
         health(&hub.http, &c6.health_url),
-        health(&hub.http, &c7.health_url),
         ctx.broker.summary(),
         ctx.broker.status(),
     );
@@ -237,7 +227,7 @@ async fn page(hub: Arc<Hub>, ctx: AppContext) -> Result<Html<String>, PageError>
     let cards = hub
         .components
         .iter()
-        .zip([h1, h2, h3, h4, h5, h6, h7])
+        .zip([h1, h2, h3, h4, h5, h6])
         .filter(|(c, _)| admin || !matches!(c.shows, Shows::Settlement))
         .map(|(c, h)| card(c, h, summary.as_ref()))
         .collect();
@@ -252,38 +242,37 @@ async fn page(hub: Arc<Hub>, ctx: AppContext) -> Result<Html<String>, PageError>
 
 fn card(c: &Component, health: Option<Duration>, summary: Option<&Summary>) -> Card {
     let (stats, volumes) = match (summary, &c.shows) {
-        (Some(s), Shows::Instructions(kind)) => (
-            vec![
-                (
-                    "Pending",
-                    s.count(*kind, InstructionStatus::Pending).to_string(),
-                ),
-                (
-                    "Submitted",
-                    s.count(*kind, InstructionStatus::Submitted).to_string(),
-                ),
-                (
-                    "Completed",
-                    s.count(*kind, InstructionStatus::Completed).to_string(),
-                ),
-                (
-                    "Failed / cancelled",
-                    (s.count(*kind, InstructionStatus::Failed)
-                        + s.count(*kind, InstructionStatus::Cancelled))
-                    .to_string(),
-                ),
-            ],
-            s.volumes(*kind)
-                .into_iter()
-                .map(|v| {
-                    format!(
-                        "{} {}",
-                        money::format_amount(v.amount_minor, &v.currency),
-                        v.currency
-                    )
-                })
-                .collect(),
-        ),
+        (Some(s), Shows::Instructions(kinds)) => {
+            let count = |statuses: &[InstructionStatus]| -> String {
+                kinds
+                    .iter()
+                    .flat_map(|k| statuses.iter().map(|st| s.count(*k, *st)))
+                    .sum::<i64>()
+                    .to_string()
+            };
+            // Completed volume per currency, the kinds added together.
+            let mut volumes: std::collections::BTreeMap<&str, i64> = Default::default();
+            for v in kinds.iter().flat_map(|k| s.volumes(*k)) {
+                *volumes.entry(v.currency.as_str()).or_default() += v.amount_minor;
+            }
+            (
+                vec![
+                    ("Pending", count(&[InstructionStatus::Pending])),
+                    ("Submitted", count(&[InstructionStatus::Submitted])),
+                    ("Completed", count(&[InstructionStatus::Completed])),
+                    (
+                        "Failed / cancelled",
+                        count(&[InstructionStatus::Failed, InstructionStatus::Cancelled]),
+                    ),
+                ],
+                volumes
+                    .into_iter()
+                    .map(|(currency, amount)| {
+                        format!("{} {currency}", money::format_amount(amount, currency))
+                    })
+                    .collect(),
+            )
+        }
         (Some(s), Shows::Accounts(families)) => {
             let count = |status| -> i64 {
                 families

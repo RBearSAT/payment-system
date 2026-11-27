@@ -579,6 +579,10 @@ pub struct ValidAccount {
     /// What makes this bank account or card unique, e.g. routing number + account
     /// number. The Broker stores a keyed hash of it, to refuse duplicates.
     pub identity: Sensitive,
+    /// A US bank account at this Bank (its routing number): the identity a deposit
+    /// account with that number has (`bank:<number>`). The Broker stores its keyed hash,
+    /// and pays the payee by book into that deposit.
+    pub book_identity: Option<Sensitive>,
 }
 
 impl NewExternalAccount {
@@ -624,6 +628,7 @@ impl NewExternalAccount {
         };
         // The identity strings are the ones used before the account families, so an
         // account carried over from then is still recognized as a duplicate.
+        let mut book_identity = None;
         let (number, identity) = match self.details {
             NewAccountDetails::UsBank {
                 routing_number,
@@ -631,13 +636,12 @@ impl NewExternalAccount {
                 account_type,
             } => {
                 let routing = account_rules::routing_number(&routing_number)?;
-                if routing == bank.routing_number {
-                    return Err(
-                        "that's this Bank's routing number: open the account in Account Management"
-                            .into(),
-                    );
-                }
                 let number = account_rules::us_account_number(&account_number)?;
+                // Someone at this Bank: a payee like any other, paid by book once the
+                // Broker finds the deposit account with this number.
+                if routing == bank.routing_number {
+                    book_identity = Some(Sensitive::new(format!("bank:{}", number.expose())));
+                }
                 let identity = format!("us_bank:{routing}:{}", number.expose());
                 details.routing_number = Some(routing);
                 details.account_type = Some(account_type);
@@ -700,6 +704,7 @@ impl NewExternalAccount {
             details,
             number,
             identity: Sensitive::new(identity),
+            book_identity,
         })
     }
 }
@@ -851,18 +856,20 @@ mod tests {
     }
 
     #[test]
-    fn refuses_the_bank_s_own_routing_number_and_cards() {
+    fn someone_at_this_bank_is_a_payee_but_its_cards_are_refused() {
         let mut a = us();
         a.details = NewAccountDetails::UsBank {
             routing_number: bank_identity::DEFAULT_ROUTING_NUMBER.into(),
-            account_number: Sensitive::new("123456789"),
+            account_number: Sensitive::new("0123456789"),
             account_type: UsAccountType::Checking,
         };
-        assert!(
-            a.validate(today(), &bank())
-                .unwrap_err()
-                .contains("Account Management")
+        let v = a.validate(today(), &bank()).unwrap();
+        assert_eq!(
+            v.book_identity.as_ref().map(|i| i.expose().to_string()).as_deref(),
+            Some("bank:0123456789"),
+            "the identity a deposit with that number has"
         );
+        assert!(us().validate(today(), &bank()).unwrap().book_identity.is_none());
         let pan = bank().card_number(7);
         let card = NewExternalAccount {
             owner: None,

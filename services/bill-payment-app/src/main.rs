@@ -6,7 +6,7 @@
 use common::{
     accounts::AccountFamily,
     instruction_pages::{self, InstructionPages},
-    instructions::InstructionKind,
+    instructions::{Collection, InstructionKind},
     webapp::{self, AppInfo, NavLink},
 };
 
@@ -24,7 +24,7 @@ static APP: AppInfo = AppInfo {
 };
 
 static PAGES: InstructionPages = InstructionPages {
-    kind: InstructionKind::BillPayment,
+    collection: Collection::Of(InstructionKind::BillPayment),
     slug: "bill-payments",
     noun: "Bill payment",
     plural: "Bill payments",

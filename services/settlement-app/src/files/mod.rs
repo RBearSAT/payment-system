@@ -393,6 +393,7 @@ pub(crate) mod test_data {
                 fx: None,
                 failure_reason: None,
                 submitted_by: "alice".into(),
+                paid_into: None,
                 created_at: now(),
                 updated_at: now(),
             },

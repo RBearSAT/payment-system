@@ -7,6 +7,7 @@
 //! | Debtor → Creditor          | Rail | |
 //! |----------------------------|------|-|
 //! | ACC → ACC                  | Book | completed at once, in the transaction that creates it |
+//! | ACC → EXT at this Bank     | Book | into the deposit account with the payee's number (below) |
 //! | ACC ↔ EXT US bank          | ACH  | pending, then a NACHA file |
 //! | ACC ↔ EXT card             | Card | pending, then a card batch |
 //! | ACC → BIL                  | ACH  | to the biller's linked bank account; bill payments only |
@@ -15,6 +16,12 @@
 //! | ACC → EXT foreign, other   | Wire | through the correspondent, in the payee's currency |
 //! | EXT foreign → anything     | —    | refused: foreign accounts only receive |
 //! | EXT ↔ EXT, BIL as debtor   | —    | refused |
+//!
+//! **Someone at this Bank** is paid like anyone else: through an EXT- US bank account
+//! (their payee entry) with this Bank's routing number. The Broker matches it to the
+//! open deposit account with that number (by fingerprint) and books the money there at
+//! once; with no such deposit, it's refused. Such a payee is never the paying side: that
+//! would let anyone who knows a deposit's number take money from it.
 //!
 //! For a user (not an admin, not the Settlement app) both accounts must be their own:
 //! anyone else's is refused as if it didn't exist, so a user can't learn which other
@@ -61,12 +68,26 @@ pub struct PartyAccount {
     pub payee_problem: Option<String>,
     /// Who it belongs to.
     pub owner: String,
+    /// An EXT- US bank account at this Bank (its routing number): someone here.
+    pub at_this_bank: bool,
+    /// For such a payee: the deposit account with its number, if there is one.
+    pub book: Option<BookPayee>,
+}
+
+/// The deposit account a payee at this Bank is paid into.
+#[derive(Debug, Clone)]
+pub struct BookPayee {
+    pub account_ref: String,
+    pub owner: String,
+    pub status: AccountStatus,
 }
 
 #[derive(sqlx::FromRow)]
 struct AccountRow {
     account_ref: String,
     owner: String,
+    /// Bank accounts: their fingerprint; external ones: the book fingerprint, if any.
+    fingerprint: Option<Vec<u8>>,
     kind: String,
     currency: String,
     status: String,
@@ -77,16 +98,25 @@ struct AccountRow {
 }
 
 /// Load and lock (`FOR SHARE`) the accounts with these references, whatever their
-/// family, plus the bank accounts billers are paid into. Missing ones are simply absent
-/// from the map.
+/// family, plus the bank accounts billers are paid into and the deposit accounts payees
+/// at this Bank are paid into. Missing ones are simply absent from the map.
 pub async fn load(
     conn: &mut PgConnection,
     refs: &[&str],
 ) -> Result<HashMap<String, PartyAccount>, AppError> {
+    // Payees at this Bank: which deposits they'd be paid into. Read without a lock here;
+    // the deposits are locked below with the other Bank accounts, keeping the order.
+    let book_fingerprints: Vec<Vec<u8>> = sqlx::query_scalar(
+        "SELECT book_fingerprint FROM external_accounts
+         WHERE account_ref = ANY($1) AND book_fingerprint IS NOT NULL",
+    )
+    .bind(refs)
+    .fetch_all(&mut *conn)
+    .await?;
     // Always lock in the same order (billing, bank, external; by reference within each),
     // so concurrent requests can't deadlock.
     let billers = sqlx::query_as::<_, AccountRow>(
-        "SELECT account_ref, owner, 'biller' AS kind, currency, status, NULL::smallint AS card_exp_month,
+        "SELECT account_ref, owner, NULL::bytea AS fingerprint, 'biller' AS kind, currency, status, NULL::smallint AS card_exp_month,
                 NULL::smallint AS card_exp_year, NULL::text AS scheme, linked_account
          FROM billing_accounts
          WHERE account_ref = ANY($1)
@@ -97,21 +127,38 @@ pub async fn load(
     .fetch_all(&mut *conn)
     .await?;
     let bank = sqlx::query_as::<_, AccountRow>(
-        "SELECT account_ref, owner, kind, currency, status, card_exp_month, card_exp_year,
-                NULL::text AS scheme, NULL::text AS linked_account
+        "SELECT account_ref, owner, fingerprint, kind, currency, status, card_exp_month,
+                card_exp_year, NULL::text AS scheme, NULL::text AS linked_account
          FROM bank_accounts
-         WHERE account_ref = ANY($1)
+         WHERE account_ref = ANY($1) OR (kind = 'deposit' AND fingerprint = ANY($2))
          ORDER BY account_ref
          FOR SHARE",
     )
     .bind(refs)
+    .bind(&book_fingerprints)
     .fetch_all(&mut *conn)
     .await?;
+    // The deposits payees at this Bank match, by fingerprint.
+    let deposits: HashMap<Vec<u8>, BookPayee> = bank
+        .iter()
+        .filter(|r| r.kind == AccountKind::Deposit.as_str())
+        .filter_map(|r| {
+            let status = r.status.parse().ok()?;
+            Some((
+                r.fingerprint.clone()?,
+                BookPayee {
+                    account_ref: r.account_ref.clone(),
+                    owner: r.owner.clone(),
+                    status,
+                },
+            ))
+        })
+        .collect();
     let mut external_refs: Vec<&str> = refs.to_vec();
     external_refs.extend(billers.iter().filter_map(|b| b.linked_account.as_deref()));
     let external = sqlx::query_as::<_, AccountRow>(
-        "SELECT account_ref, owner, kind, currency, status, card_exp_month, card_exp_year, scheme,
-                NULL::text AS linked_account
+        "SELECT account_ref, owner, book_fingerprint AS fingerprint, kind, currency, status,
+                card_exp_month, card_exp_year, scheme, NULL::text AS linked_account
          FROM external_accounts
          WHERE account_ref = ANY($1)
          ORDER BY account_ref
@@ -122,8 +169,19 @@ pub async fn load(
     .await?;
 
     let mut out = HashMap::new();
-    for r in bank.into_iter().chain(external) {
+    // Only the Bank accounts asked for: a matched deposit is reached through its payee.
+    let asked = bank.into_iter().filter(|r| refs.contains(&r.account_ref.as_str()));
+    for r in asked {
         let (account_ref, account) = party(r, None)?;
+        out.insert(account_ref, account);
+    }
+    for r in external {
+        let book_fingerprint = r.fingerprint.clone();
+        let (account_ref, mut account) = party(r, None)?;
+        if let Some(fp) = book_fingerprint {
+            account.at_this_bank = true;
+            account.book = deposits.get(&fp).cloned();
+        }
         out.insert(account_ref, account);
     }
     for r in billers {
@@ -173,8 +231,39 @@ fn party(r: AccountRow, payee_problem: Option<String>) -> Result<(String, PartyA
             scheme,
             payee_problem,
             owner: r.owner,
+            at_this_bank: false,
+            book: None,
         },
     ))
+}
+
+/// Whose money it ends up as on the receiving side: the matched deposit's owner for a
+/// payee at this Bank, the account's own otherwise.
+fn receiving_owner(a: &PartyAccount) -> &str {
+    a.book.as_ref().map_or(&a.owner, |b| &b.owner)
+}
+
+/// What `/v1/instructions` makes of an instruction between these accounts: a transfer
+/// when the money stays with one person, a payment otherwise. (Missing accounts make a
+/// payment, which `evaluate` then refuses.)
+pub fn derived_kind(
+    accounts: &HashMap<String, PartyAccount>,
+    debtor: &str,
+    creditor: &str,
+) -> InstructionKind {
+    match (accounts.get(debtor), accounts.get(creditor)) {
+        (Some(d), Some(c)) if d.owner == receiving_owner(c) => InstructionKind::Transfer,
+        _ => InstructionKind::Payment,
+    }
+}
+
+/// The deposit account a book payment to `creditor` (a payee at this Bank) goes into.
+pub fn book_account(accounts: &HashMap<String, PartyAccount>, creditor: &str) -> Option<String> {
+    accounts
+        .get(creditor)
+        .filter(|c| c.at_this_bank)
+        .and_then(|c| c.book.as_ref())
+        .map(|b| b.account_ref.clone())
 }
 
 /// What the check needs to know about an instruction.
@@ -227,6 +316,18 @@ pub fn evaluate(
     let [debtor, creditor] = sides[..] else {
         return Err("an account in the request doesn't exist".into());
     };
+    if debtor.at_this_bank {
+        return Err(format!(
+            "{} is a payee at this Bank: payees are only paid, never paid from",
+            p.debtor
+        ));
+    }
+    if creditor.book.as_ref().is_some_and(|b| b.account_ref == p.debtor) {
+        return Err(format!(
+            "{} is the account it's paid from: choose another payee",
+            p.creditor
+        ));
+    }
     let rail = rail(p, debtor, creditor)?;
 
     // Bill payments are exactly the instructions that pay a biller.
@@ -297,6 +398,15 @@ fn rail(p: &Parties<'_>, debtor: &PartyAccount, creditor: &PartyAccount) -> Resu
                 .into(),
         ),
         // From here on, one side is ACC- and the other EXT-: the outside one decides.
+        // Someone at this Bank: by book, into their open deposit account. A frozen or
+        // closed one reads like none, so the payer learns nothing about it.
+        (_, UsBank) if creditor.at_this_bank => match &creditor.book {
+            Some(b) if b.status == AccountStatus::Active => Ok(Rail::Book),
+            _ => Err(format!(
+                "{} has this Bank's routing number, but no open account here has that number",
+                p.creditor
+            )),
+        },
         (UsBank, _) | (_, UsBank) => Ok(Rail::Ach),
         (Card, _) | (_, Card) => Ok(Rail::Card),
         (_, ForeignBank) => match creditor.scheme {
@@ -356,6 +466,8 @@ mod tests {
             scheme: None,
             payee_problem: None,
             owner: "alice".into(),
+            at_this_bank: false,
+            book: None,
         }
     }
 
@@ -604,5 +716,116 @@ mod tests {
             .unwrap_err(),
             "ACH payments can be at most 99,999,999.99 USD"
         );
+    }
+}
+
+#[cfg(test)]
+mod book_payees {
+    use super::*;
+    use AccountKind::*;
+    use AccountStatus::*;
+
+    fn today() -> NaiveDate {
+        NaiveDate::from_ymd_opt(2026, 11, 26).unwrap()
+    }
+
+    fn acct(kind: AccountKind, owner: &str) -> PartyAccount {
+        PartyAccount {
+            kind,
+            currency: "USD".into(),
+            status: Active,
+            card_expiry: None,
+            scheme: None,
+            payee_problem: None,
+            owner: owner.into(),
+            at_this_bank: false,
+            book: None,
+        }
+    }
+
+    fn payee(owner: &str, into: Option<(&str, &str, AccountStatus)>) -> PartyAccount {
+        PartyAccount {
+            at_this_bank: true,
+            book: into.map(|(r, o, status)| BookPayee {
+                account_ref: r.into(),
+                owner: o.into(),
+                status,
+            }),
+            ..acct(UsBank, owner)
+        }
+    }
+
+    fn eval(debtor: PartyAccount, creditor: PartyAccount) -> Result<Rail, String> {
+        let accounts = HashMap::from([("D".to_string(), debtor), ("C".to_string(), creditor)]);
+        let kind = derived_kind(&accounts, "D", "C");
+        evaluate(
+            &Parties {
+                kind,
+                currency: "USD",
+                amount_minor: 100,
+                debtor: "D",
+                creditor: "C",
+                only_owner: Some("bob"),
+            },
+            &accounts,
+            today(),
+        )
+    }
+
+    #[test]
+    fn someone_here_is_paid_by_book_into_their_open_deposit() {
+        assert_eq!(
+            eval(acct(Deposit, "bob"), payee("bob", Some(("ACC-9", "carol", Active)))),
+            Ok(Rail::Book)
+        );
+        for gone in [None, Some(("ACC-9", "carol", Frozen)), Some(("ACC-9", "carol", Closed))] {
+            let err = eval(acct(Deposit, "bob"), payee("bob", gone)).unwrap_err();
+            assert!(err.contains("no open account here"), "{err}");
+            assert!(!err.contains("ACC-9"), "never names the deposit: {err}");
+        }
+    }
+
+    #[test]
+    fn a_payee_here_is_never_paid_from() {
+        let err = eval(payee("bob", Some(("ACC-9", "carol", Active))), acct(Deposit, "bob"))
+            .unwrap_err();
+        assert!(err.contains("never paid from"), "{err}");
+    }
+
+    #[test]
+    fn nor_paid_from_the_account_it_matches() {
+        let accounts = HashMap::from([
+            ("ACC-9".to_string(), acct(Deposit, "bob")),
+            ("C".to_string(), payee("bob", Some(("ACC-9", "bob", Active)))),
+        ]);
+        let p = Parties {
+            kind: InstructionKind::Transfer,
+            currency: "USD",
+            amount_minor: 100,
+            debtor: "ACC-9",
+            creditor: "C",
+            only_owner: Some("bob"),
+        };
+        assert!(evaluate(&p, &accounts, today()).unwrap_err().contains("paid from"));
+    }
+
+    #[test]
+    fn the_kind_follows_whose_money_it_becomes() {
+        let to = |owner: &str| {
+            HashMap::from([
+                ("D".to_string(), acct(Deposit, "bob")),
+                ("C".to_string(), payee("bob", Some(("ACC-9", owner, Active)))),
+            ])
+        };
+        assert_eq!(derived_kind(&to("bob"), "D", "C"), InstructionKind::Transfer);
+        assert_eq!(derived_kind(&to("carol"), "D", "C"), InstructionKind::Payment);
+        let own = HashMap::from([
+            ("D".to_string(), acct(Deposit, "bob")),
+            ("C".to_string(), acct(Deposit, "bob")),
+        ]);
+        assert_eq!(derived_kind(&own, "D", "C"), InstructionKind::Transfer);
+        assert_eq!(derived_kind(&own, "D", "missing"), InstructionKind::Payment);
+        assert_eq!(book_account(&to("carol"), "C").as_deref(), Some("ACC-9"));
+        assert_eq!(book_account(&own, "C"), None);
     }
 }

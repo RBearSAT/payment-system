@@ -1,9 +1,11 @@
-//! A ready-made set of pages for one kind of payment instruction: a list with status
-//! tabs, a form to create one, and Cancel for pending ones.
+//! A ready-made set of pages for one collection of payment instructions: a list with
+//! status tabs, a form to create one, and Cancel for pending ones.
 //!
-//! The Payments, Transfers, Disbursements and Bill payments components are each this
-//! module plus an [`InstructionPages`] describing their kind, wording and which account
-//! families each picker offers. For `slug = "transfers"` the routes are:
+//! The Instructions, Disbursements and Bill payments components are each this module
+//! plus an [`InstructionPages`] describing their collection, wording and which account
+//! families each picker offers. Instructions is payments and transfers together: the
+//! Broker says which a new one is (a transfer when the money stays with one person), and
+//! the list shows each one's kind. For `slug = "transfers"` the routes are:
 //!
 //! | Method | Path                      | What                                               |
 //! |--------|---------------------------|----------------------------------------------------|
@@ -27,7 +29,7 @@
 //!
 //! Every write ends in a redirect (Post/Redirect/Get), so refreshing the page never
 //! submits a form twice. A rejected form is re-shown with the user's input and the reason.
-//! An app only ever sees and changes instructions of its own kind.
+//! An app only ever sees and changes instructions of its own collection's kinds.
 
 use std::collections::HashMap;
 
@@ -45,7 +47,10 @@ use crate::{
     accounts::{Account, AccountFamily, AccountKind, AccountStatus},
     broker::BrokerError,
     fx::{NewQuote, Quote},
-    instructions::{Instruction, InstructionKind, InstructionStatus, NewInstruction},
+    instructions::{
+        Collection, Instruction, InstructionKind, InstructionStatus, NewInstruction,
+        NewTransaction,
+    },
     money,
     webapp::{AppContext, AppInfo, Notice, PageError, Tab, capitalize, render},
 };
@@ -55,9 +60,10 @@ const LIST_LIMIT: i64 = 50;
 /// How many accounts are loaded to label the list and fill the From/To pickers.
 const ACCOUNT_LIMIT: i64 = 200;
 
-/// Which kind of instruction the pages manage, and how to talk about it.
+/// Which instructions the pages manage, and how to talk about them.
 pub struct InstructionPages {
-    pub kind: InstructionKind,
+    /// One kind's collection, or payments and transfers together.
+    pub collection: Collection,
     /// Lowercase plural, used in URLs and sentences: "transfers".
     pub slug: &'static str,
     /// "Transfer": headings, buttons and messages ("Transfer #3 created.").
@@ -75,6 +81,32 @@ pub struct InstructionPages {
 
 /// The pickers of most kinds: the Bank's own accounts and external ones on either side.
 pub const BANK_AND_EXTERNAL: &[AccountFamily] = &[AccountFamily::Bank, AccountFamily::External];
+
+impl InstructionPages {
+    /// More than one kind: the list says which each one is.
+    pub fn mixed(&self) -> bool {
+        self.collection.kinds().len() > 1
+    }
+
+    /// What the quote page calls it: "payment" on a page of more than one kind (abroad,
+    /// it's a payment whoever it's to), the page's own noun otherwise.
+    pub fn abroad_noun(&self) -> String {
+        if self.mixed() {
+            "payment".into()
+        } else {
+            self.noun.to_lowercase()
+        }
+    }
+
+    /// What a new one is called before the Broker says which kind it is: "Payment".
+    fn kind_noun(&self, kind: InstructionKind) -> String {
+        if self.mixed() {
+            capitalize(kind.label())
+        } else {
+            self.noun.to_string()
+        }
+    }
+}
 
 /// The routes for `pages`, to pass to [`crate::webapp::run`].
 pub fn routes(pages: &'static InstructionPages) -> Router<AppContext> {
@@ -130,6 +162,8 @@ struct Party {
 /// One instruction, formatted for display.
 struct Row {
     id: i64,
+    /// "Payment" or "Transfer", shown when the page holds more than one kind.
+    kind: String,
     created: String,
     /// Who submitted it.
     submitted_by: String,
@@ -168,13 +202,23 @@ impl Row {
                 detail,
             }
         };
+        // Paid to someone at this Bank, into one of the viewer's own deposits: say which.
+        let mut to = party(i.creditor_account);
+        if let Some(into) = &i.paid_into {
+            let mine = accounts
+                .get(into.as_str())
+                .map(|a| format!("{} · {}", a.name, a.details.number_masked))
+                .unwrap_or_default();
+            to.detail = format!("into {into} {mine}").trim_end().to_string();
+        }
         Self {
             id: i.id,
+            kind: capitalize(i.kind.label()),
             created: i.created_at.format("%Y-%m-%d %H:%M").to_string(),
             amount: money::format_amount(i.amount_minor, &i.currency),
             currency: i.currency,
             from: party(i.debtor_account),
-            to: party(i.creditor_account),
+            to,
             reference: i.reference,
             rail: i.rail.label(),
             // Whoever submitted it may cancel it, and an admin any (the Broker checks).
@@ -235,7 +279,7 @@ async fn list_page(
 ) -> Result<Response, PageError> {
     let (instructions, accounts) = tokio::join!(
         ctx.broker
-            .list_instructions(Some(pages.kind), filter, LIST_LIMIT),
+            .list_instructions(Some(pages.collection), filter, LIST_LIMIT),
         ctx.broker.list_accounts(&[], None, ACCOUNT_LIMIT),
     );
     let instructions = instructions?;
@@ -300,6 +344,9 @@ struct ListQuery {
     created: Option<i64>,
     /// With `created`: it was a book transfer, completed at once.
     booked: Option<String>,
+    /// With `created`, on a page of more than one kind: which the Broker made it.
+    #[serde(rename = "as")]
+    made_as: Option<String>,
     /// Set after a status change, together with `to`.
     changed: Option<i64>,
     to: Option<String>,
@@ -312,14 +359,19 @@ async fn list(
 ) -> Result<Response, PageError> {
     let filter = parse_filter(q.status.as_deref())?;
     // Only fixed wording plus parsed numbers/statuses, so nothing in the URL is echoed raw.
+    // Which kind it became (parsed, so only a known kind's name is ever shown).
+    let made = q
+        .made_as
+        .as_deref()
+        .and_then(|k| k.parse::<InstructionKind>().ok())
+        .filter(|k| pages.collection.holds(*k))
+        .map_or_else(|| pages.noun.to_string(), |k| pages.kind_noun(k));
     let notice = match (q.created, q.changed, q.to.as_deref().map(str::parse)) {
         (Some(id), _, _) if q.booked.is_some() => Some(Notice::info(format!(
-            "{} #{id} completed: both accounts are at this Bank, so it was booked at once.",
-            pages.noun
+            "{made} #{id} completed: the money stays at this Bank, so it was booked at once."
         ))),
         (Some(id), _, _) => Some(Notice::info(format!(
-            "{} #{id} created. It's sent to the bank in the next transaction file.",
-            pages.noun
+            "{made} #{id} created. It's sent to the bank in the next transaction file."
         ))),
         (_, Some(id), Some(Ok(status))) => {
             let status: InstructionStatus = status;
@@ -363,6 +415,7 @@ impl Default for NewForm {
 
 impl NewForm {
     /// Turn the form into a validated instruction, using the same rules as the Broker.
+    /// (`kind` is only for the checks: the collection the page sends it to decides.)
     fn to_instruction(&self, kind: InstructionKind) -> Result<NewInstruction, String> {
         let currency = self.currency.trim().to_ascii_uppercase();
         let amount_minor = money::parse_amount(&self.amount, &currency)?;
@@ -396,26 +449,18 @@ async fn create(
         let payer = find(&form.debtor_account);
         return quote_step(pages, &ctx, &form, payer, payee).await;
     }
-    let new = match form.to_instruction(pages.kind) {
+    let new = match form.to_instruction(pages.collection.kinds()[0]) {
         Ok(new) => new,
         Err(msg) => {
             return list_page(pages, &ctx, None, None, form, Some(capitalize(&msg))).await;
         }
     };
-    match ctx.broker.create_instruction(&new).await {
-        Ok(created) => {
-            let booked = if created.rail.is_filed() {
-                ""
-            } else {
-                "&booked=1"
-            };
-            Ok(Redirect::to(&format!(
-                "{}?created={}{booked}",
-                crate::webapp::base(),
-                created.id
-            ))
-            .into_response())
-        }
+    match ctx
+        .broker
+        .create_instruction(pages.collection, &NewTransaction::from(&new))
+        .await
+    {
+        Ok(created) => Ok(Redirect::to(&created_url(pages, &created)).into_response()),
         // Our checks passed but the Broker still refused: show its reason on the form.
         Err(BrokerError::Rejected(msg)) => {
             list_page(pages, &ctx, None, None, form, Some(capitalize(&msg))).await
@@ -565,7 +610,7 @@ async fn confirm(
         .parse()
         .map_err(|_| PageError::BadRequest("The amount isn't a number.".into()))?;
     let new = NewInstruction {
-        kind: pages.kind,
+        kind: pages.collection.kinds()[0],
         amount_minor,
         currency: form.currency.clone(),
         debtor_account: form.debtor_account.clone(),
@@ -575,13 +620,12 @@ async fn confirm(
     }
     .normalized()
     .map_err(|e| PageError::BadRequest(capitalize(&e)))?;
-    match ctx.broker.create_instruction(&new).await {
-        Ok(created) => {
-            Ok(
-                Redirect::to(&format!("{}?created={}", crate::webapp::base(), created.id))
-                    .into_response(),
-            )
-        }
+    match ctx
+        .broker
+        .create_instruction(pages.collection, &NewTransaction::from(&new))
+        .await
+    {
+        Ok(created) => Ok(Redirect::to(&created_url(pages, &created)).into_response()),
         // The quote ran out, was used, or isn't theirs: offer a fresh one for the same
         // amount received, to confirm again. The rate may have moved, so it's shown.
         Err(BrokerError::Rejected(msg)) if stale_quote(&msg) => {
@@ -606,6 +650,19 @@ async fn confirm(
         Err(BrokerError::Rejected(msg)) => refused(pages, &ctx, &new, msg).await,
         Err(e) => Err(e.into()),
     }
+}
+
+/// Back to the list after a create, saying what was made: which kind (on a page of more
+/// than one) and whether it was booked at once.
+fn created_url(pages: &InstructionPages, created: &Instruction) -> String {
+    let mut url = format!("{}?created={}", crate::webapp::base(), created.id);
+    if pages.mixed() {
+        url.push_str(&format!("&as={}", created.kind.as_str()));
+    }
+    if !created.rail.is_filed() {
+        url.push_str("&booked=1");
+    }
+    url
 }
 
 /// Whether the Broker turned the quote down for being out of date, used or someone else's.
@@ -655,9 +712,9 @@ async fn change_status(
         ));
     }
 
-    // Only this app's kind: the Broker's path for it (`/v1/payments/{id}/cancel`) answers
-    // 404 for a transfer, so the Payments app can't change one, and vice versa.
-    match ctx.broker.cancel_instruction(pages.kind, id).await {
+    // Only this app's kinds: the Broker's path for them (`/v1/instructions/{id}/cancel`)
+    // answers 404 for a bill payment, so the Instructions app can't change one.
+    match ctx.broker.cancel_instruction(pages.collection, id).await {
         Ok(_) => {
             let back = list_url(filter);
             let sep = if back.contains('?') { '&' } else { '?' };
@@ -666,7 +723,7 @@ async fn change_status(
         // E.g. it was cancelled elsewhere, or its file was written meanwhile: re-show the
         // list with the reason.
         Err(BrokerError::Rejected(msg)) => {
-            let latest = ctx.broker.get_instruction(pages.kind, id).await?;
+            let latest = ctx.broker.get_instruction(pages.collection, id).await?;
             let notice = if latest.status.is_final() {
                 Notice::error(format!(
                     "{} #{id} is already {} and can't be changed.",

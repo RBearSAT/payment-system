@@ -16,7 +16,7 @@ use crate::{
         NewBillingAccount, NewExternalAccount,
     },
     instructions::{
-        Instruction, InstructionKind, InstructionStatus, NewInstruction, NewTransaction,
+        Collection, Instruction, InstructionKind, InstructionStatus, NewTransaction,
     },
 };
 
@@ -246,16 +246,16 @@ impl BrokerClient {
         self.send(self.http.get(self.url("/summary"))).await
     }
 
-    /// Newest first: one kind's own collection (`/v1/payments`), or with `None` every
-    /// kind (`/v1/transactions`). `None` status means any.
+    /// Newest first: one collection (`/v1/payments`, `/v1/instructions`), or with `None`
+    /// every kind (`/v1/transactions`). `None` status means any.
     pub async fn list_instructions(
         &self,
-        kind: Option<InstructionKind>,
+        collection: Option<Collection>,
         status: Option<InstructionStatus>,
         limit: i64,
     ) -> Result<Vec<Instruction>, BrokerError> {
         // The values are fixed lowercase names and a number, so no escaping is needed.
-        let collection = kind.map_or("transactions", InstructionKind::plural);
+        let collection = collection.map_or("transactions", Collection::path);
         let mut path = format!("/v1/{collection}?limit={limit}");
         if let Some(s) = status {
             path.push_str(&format!("&status={s}"));
@@ -263,28 +263,30 @@ impl BrokerClient {
         self.send(self.http.get(self.url(&path))).await
     }
 
-    /// One instruction of `kind`: one of another kind is [`BrokerError::NotFound`].
+    /// One instruction in `collection`: one of another kind is [`BrokerError::NotFound`].
     pub async fn get_instruction(
         &self,
-        kind: InstructionKind,
+        collection: Collection,
         id: i64,
     ) -> Result<Instruction, BrokerError> {
         self.send(
             self.http
-                .get(self.url(&format!("/v1/{}/{id}", kind.plural()))),
+                .get(self.url(&format!("/v1/{}/{id}", collection.path()))),
         )
         .await
     }
 
-    /// Send `new` to its kind's path (`POST /v1/payments`, …).
+    /// Create `new` in `collection` (`POST /v1/payments`, …): in `/v1/instructions` the
+    /// Broker works out whether it's a payment or a transfer.
     pub async fn create_instruction(
         &self,
-        new: &NewInstruction,
+        collection: Collection,
+        new: &NewTransaction,
     ) -> Result<Instruction, BrokerError> {
         self.send(
             self.http
-                .post(self.url(&format!("/v1/{}", new.kind.plural())))
-                .json(&NewTransaction::from(new)),
+                .post(self.url(&format!("/v1/{}", collection.path())))
+                .json(new),
         )
         .await
     }
@@ -298,15 +300,15 @@ impl BrokerClient {
             .await
     }
 
-    /// Cancel a pending instruction of `kind`.
+    /// Cancel a pending instruction in `collection`.
     pub async fn cancel_instruction(
         &self,
-        kind: InstructionKind,
+        collection: Collection,
         id: i64,
     ) -> Result<Instruction, BrokerError> {
         self.send(
             self.http
-                .post(self.url(&format!("/v1/{}/{id}/cancel", kind.plural()))),
+                .post(self.url(&format!("/v1/{}/{id}/cancel", collection.path()))),
         )
         .await
     }
