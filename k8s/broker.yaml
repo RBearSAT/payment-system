@@ -36,7 +36,7 @@ spec:
         runAsUser: 10001
         runAsGroup: 10001
         seccompProfile: { type: RuntimeDefault }
-      # Wait for Postgres before starting the first time.
+      # Wait for Postgres, then migrate it, before the Broker starts.
       initContainers:
         - name: wait-for-db
           image: postgres:17@sha256:223efeb196329b55b3b9a13db144956411dbc18e727e59f681c3e0aede6475cf
@@ -48,11 +48,13 @@ spec:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
             capabilities: { drop: [ALL] }
-      containers:
-        - name: broker
-          # Built locally by `docker compose build`; Never = don't try to pull it from a registry.
+        # As the database admin: apply the migrations and set up the Broker's own role
+        # (see services/broker/src/database.rs). Only this short-lived container gets the
+        # admin password; the Broker below never sees it.
+        - name: migrate
           image: paysys-broker:latest
           imagePullPolicy: Never
+          command: ["service", "migrate"]
           env:
             - name: POSTGRES_USER
               valueFrom: { secretKeyRef: { name: db-credentials, key: POSTGRES_USER } }
@@ -60,9 +62,35 @@ spec:
               valueFrom: { secretKeyRef: { name: db-credentials, key: POSTGRES_PASSWORD } }
             - name: POSTGRES_DB
               valueFrom: { secretKeyRef: { name: db-credentials, key: POSTGRES_DB } }
+            - name: BROKER_DB_PASSWORD
+              valueFrom: { secretKeyRef: { name: db-credentials, key: BROKER_DB_PASSWORD } }
             # $(VAR) is filled in by Kubernetes from the variables above.
             - name: DATABASE_URL
               value: postgres://$(POSTGRES_USER):$(POSTGRES_PASSWORD)@db:5432/$(POSTGRES_DB)?sslmode=verify-full&sslrootcert=/certs/ca.crt
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+          volumeMounts:
+            - name: certs
+              mountPath: /certs
+              readOnly: true
+          resources:
+            requests: { cpu: 50m, memory: 32Mi }
+            limits: { memory: 128Mi }
+      containers:
+        - name: broker
+          # Built locally by `docker compose build`; Never = don't try to pull it from a registry.
+          image: paysys-broker:latest
+          imagePullPolicy: Never
+          env:
+            # Its own role, which can only read, add and change rows (see `migrate` above).
+            - name: BROKER_DB_PASSWORD
+              valueFrom: { secretKeyRef: { name: db-credentials, key: BROKER_DB_PASSWORD } }
+            - name: POSTGRES_DB
+              valueFrom: { secretKeyRef: { name: db-credentials, key: POSTGRES_DB } }
+            - name: DATABASE_URL
+              value: postgres://broker:$(BROKER_DB_PASSWORD)@db:5432/$(POSTGRES_DB)?sslmode=verify-full&sslrootcert=/certs/ca.crt
             # Serve HTTPS only.
             - name: TLS_CERT
               value: /certs/broker.crt

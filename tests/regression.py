@@ -42,7 +42,9 @@ EXE = ".exe" if os.name == "nt" else ""
 WORK = ""  # a temporary directory, set in main()
 DB_PORT = int(os.environ.get("REGRESSION_DB_PORT", "55433"))
 DB_CONTAINER = f"paysys-regression-{os.getpid()}"
-DB_URL = ""  # set in main(): TLS, verified against our CA
+DB_URL = ""  # set in boot(): the Broker's own role (broker), TLS verified against our CA
+ADMIN_URL = ""  # set in main(): the database admin (a superuser), for `broker migrate` only
+BROKER_DB_PASSWORD = ""
 # The same Postgres image Compose and Kubernetes run (pinned by digest in k8s/db.yaml).
 PG_IMAGE = "postgres:17@sha256:223efeb196329b55b3b9a13db144956411dbc18e727e59f681c3e0aede6475cf"
 CERTS = ""   # certgen output, set in main()
@@ -210,9 +212,21 @@ def wait_up(port):
     return False
 
 
+def broker_migrate(password, url=None):
+    e = dict(os.environ, DATABASE_URL=url or ADMIN_URL, BROKER_DB_PASSWORD=password, RUST_LOG="info")
+    return subprocess.run([os.path.join(BIN, "broker" + EXE), "migrate"], env=e, capture_output=True,
+                          text=True, encoding="utf-8", timeout=120)
+
+
 def boot():
-    global TOKEN, APP_TOKEN, WEB_AUTH
+    global TOKEN, APP_TOKEN, WEB_AUTH, DB_URL, BROKER_DB_PASSWORD
     keys, other = keygen(), keygen()
+    BROKER_DB_PASSWORD = keys["BROKER_DB_PASSWORD"]
+    out = broker_migrate(BROKER_DB_PASSWORD)
+    check("`broker migrate` (as the admin) applies the migrations and sets up the broker role",
+          out.returncode == 0 and "role broker created" in out.stdout + out.stderr,
+          (out.stdout + out.stderr)[-300:])
+    DB_URL = ADMIN_URL.replace("postgres://payments:regress@", f"postgres://broker:{BROKER_DB_PASSWORD}@")
     TOKEN = keys["SETTLEMENT_TOKEN"]
     APP_TOKEN = keys["APP_TOKEN"]
     WEB_AUTH = "Basic " + base64.b64encode(f"admin:{keys['WEB_PASSWORD']}".encode()).decode()
@@ -226,7 +240,7 @@ def boot():
                                     SEAL_PUBLIC_KEY=keys["SEAL_PUBLIC_KEY"],
                                     FINGERPRINT_KEY=keys["FINGERPRINT_KEY"], SETTLEMENT_TOKEN=TOKEN,
                                     APP_TOKEN=APP_TOKEN))
-    check("Broker starts and applies migrations", wait_up(P["broker"]))
+    check("Broker starts as the broker role", wait_up(P["broker"]))
     burl = f"https://127.0.0.1:{P['broker']}"
     launch("settlement", "settlement-app", dict(BROKER_URL=burl, PORT=str(P["settlement"]),
                                                 SEAL_PRIVATE_KEY=keys["SEAL_PRIVATE_KEY"],
@@ -1095,6 +1109,51 @@ def tls_tests():
           out.returncode != 0 and "BROKER_CA" in (out.stdout + out.stderr), (out.stdout + out.stderr)[-200:])
 
 
+def database_tests(keys):
+    start("Database privileges")
+    out = broker_migrate(BROKER_DB_PASSWORD)
+    check("`broker migrate` can run again (the role is updated, nothing re-applied)",
+          out.returncode == 0 and "role broker updated" in out.stdout + out.stderr, (out.stdout + out.stderr)[-200:])
+    users = set(psql("SELECT DISTINCT usename FROM pg_stat_activity "
+                     "WHERE client_addr IS NOT NULL AND datname = 'payments'").split())
+    check("all the Broker's connections are the broker role", users == {"broker"}, str(users))
+
+    def as_broker(sql):
+        return subprocess.run(["docker", "exec", "-e", f"PGPASSWORD={BROKER_DB_PASSWORD}", DB_CONTAINER, "psql",
+                               "host=127.0.0.1 user=broker dbname=payments sslmode=require",
+                               "-v", "ON_ERROR_STOP=1", "-tAc", sql],
+                              capture_output=True, text=True, encoding="utf-8")
+    out = as_broker("SELECT rolsuper, rolcreaterole, rolcreatedb FROM pg_roles WHERE rolname = current_user")
+    check("the broker role has no admin attributes", out.returncode == 0 and out.stdout.strip() == "f|f|f",
+          out.stdout.strip() or out.stderr.strip())
+    out = as_broker("SELECT count(*) FROM accounts")
+    check("... and can read its tables", out.returncode == 0 and out.stdout.strip().isdigit(), out.stderr.strip())
+    for label, sql in (
+            ("delete rows", "DELETE FROM accounts WHERE false"),
+            ("create a table", "CREATE TABLE intruder (i int)"),
+            ("change a table", "ALTER TABLE accounts ADD COLUMN intruder int"),
+            ("drop a table", "DROP TABLE settlement_batches"),
+            ("rewrite the migration history", "UPDATE _sqlx_migrations SET success = success WHERE false"),
+            ("run a program on the server (COPY ... PROGRAM)", "COPY (SELECT 1) TO PROGRAM 'true'"),
+            ("read a server file", "SELECT pg_read_file('/etc/passwd')"),
+            ("read the password hashes", "SELECT rolpassword FROM pg_authid"),
+            ("create a role", "CREATE ROLE intruder"),
+            ("create a database", "CREATE DATABASE intruder")):
+        out = as_broker(sql)
+        check(f"the broker role can't {label}", out.returncode != 0 and (
+            "permission denied" in out.stderr or "must be" in out.stderr), (out.stdout + out.stderr).strip()[:160])
+    # The Broker won't run with more rights than it needs.
+    e = dict(os.environ, DATABASE_URL=ADMIN_URL, PORT="13197", SEAL_PUBLIC_KEY=keys["SEAL_PUBLIC_KEY"],
+             FINGERPRINT_KEY=keys["FINGERPRINT_KEY"], SETTLEMENT_TOKEN=TOKEN, APP_TOKEN=APP_TOKEN)
+    out = subprocess.run([os.path.join(BIN, "broker" + EXE)], env=e, capture_output=True, text=True,
+                         encoding="utf-8", timeout=60)
+    check("the Broker refuses to start as the database admin",
+          out.returncode != 0 and "administer" in out.stdout + out.stderr, (out.stdout + out.stderr)[-200:])
+    out = broker_migrate("short/pass")
+    check("`broker migrate` refuses an unsafe password",
+          out.returncode != 0 and "BROKER_DB_PASSWORD" in out.stdout + out.stderr, (out.stdout + out.stderr)[-200:])
+
+
 def web_tests(R):
     start("Web apps")
     s, _, page, _ = req(P["accounts"], "GET", "/")
@@ -1209,7 +1268,7 @@ def start_db():
 
 
 def main():
-    global WORK, CERTS, DB_URL
+    global WORK, CERTS, ADMIN_URL
     ap = argparse.ArgumentParser(description="End-to-end regression test for the payment system.")
     ap.add_argument("--keep", action="store_true", help="keep logs, keys and outbox files")
     ap.add_argument("--no-build", action="store_true", help="don't run cargo build first")
@@ -1222,18 +1281,19 @@ def main():
     certgen(CERTS)
     certgen(os.path.join(WORK, "other-certs"))  # a second CA, which must not be trusted
     ca_url = urllib.parse.quote(os.path.join(CERTS, "ca.crt").replace(os.sep, "/"), safe="/:")
-    DB_URL = (f"postgres://payments:regress@localhost:{DB_PORT}/payments"
-              f"?sslmode=verify-full&sslrootcert={ca_url}")
+    ADMIN_URL = (f"postgres://payments:regress@localhost:{DB_PORT}/payments"
+                 f"?sslmode=verify-full&sslrootcert={ca_url}")
     print(f"starting Postgres ({DB_CONTAINER}) on port {DB_PORT}...", flush=True)
     start_db()
     try:
-        outbox, _ = boot()
+        outbox, keys = boot()
         A = accounts_tests()
         R, I = instruction_tests(A)
         settlement_file_tests(R, I, outbox)
         settlement_api_tests(R)
         access_tests(R)
         tls_tests()
+        database_tests(keys)
         web_tests(R)
         leak_tests(outbox)
     except Exception as e:  # report and stop, don't hang
