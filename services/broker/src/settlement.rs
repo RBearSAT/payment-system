@@ -30,7 +30,7 @@ use common::{
         Overview, RailCount, SettlementItem, SettlementParty, Skipped,
     },
 };
-use sqlx::PgConnection;
+use sqlx::{AssertSqlSafe, PgConnection};
 
 use crate::{
     AppState,
@@ -289,9 +289,9 @@ async fn claim(
         .flat_map(|i| [i.debtor_account.as_str(), i.creditor_account.as_str()])
         .collect();
     let mut parties: HashMap<String, SettlementParty> = HashMap::new();
-    for row in sqlx::query_as::<_, SealedRow>(&format!(
+    for row in sqlx::query_as::<_, SealedRow>(AssertSqlSafe(format!(
         "SELECT {PUBLIC_COLUMNS}, number_sealed FROM accounts WHERE account_ref = ANY($1)"
-    ))
+    )))
     .bind(&party_refs)
     .fetch_all(&mut *tx)
     .await?

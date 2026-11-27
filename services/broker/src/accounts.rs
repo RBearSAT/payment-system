@@ -30,13 +30,16 @@ use chrono::{DateTime, Utc};
 use common::accounts::{Account, AccountDetails, AccountStatus, AccountStatusChange, NewAccount};
 use serde::Deserialize;
 
+use sqlx::AssertSqlSafe;
+
 use crate::{AppState, auth, error::AppError};
 
 const DEFAULT_LIMIT: i64 = 50;
 const MAX_LIMIT: i64 = 200;
 
 /// The columns of `accounts` that may leave the Broker: everything except the sealed
-/// number and the fingerprint.
+/// number and the fingerprint. The only text ever spliced into SQL (hence
+/// `AssertSqlSafe` where it's used): a constant, never input; values are always bound.
 pub const PUBLIC_COLUMNS: &str = "id, account_ref, name, currency, status, kind, \
     routing_number, account_type, sort_code, bic, country, card_brand, card_exp_month, \
     card_exp_year, number_masked, created_at, updated_at";
@@ -146,13 +149,13 @@ async fn create(
         .map(i16::try_from)
         .transpose()
         .map_err(|_| AppError::BadRequest("card expiry year is out of range".into()))?;
-    let row = sqlx::query_as::<_, Row>(&format!(
+    let row = sqlx::query_as::<_, Row>(AssertSqlSafe(format!(
         "INSERT INTO accounts (account_ref, name, currency, kind, routing_number, account_type,
              sort_code, bic, country, card_brand, card_exp_month, card_exp_year,
              number_sealed, number_masked, fingerprint)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
          RETURNING {PUBLIC_COLUMNS}"
-    ))
+    )))
     .bind(&account_ref)
     .bind(&valid.name)
     .bind(&valid.currency)
@@ -222,12 +225,12 @@ async fn list(
             "limit must be between 1 and {MAX_LIMIT}"
         )));
     }
-    let rows = sqlx::query_as::<_, Row>(&format!(
+    let rows = sqlx::query_as::<_, Row>(AssertSqlSafe(format!(
         "SELECT {PUBLIC_COLUMNS} FROM accounts
          WHERE ($1::text IS NULL OR status = $1)
          ORDER BY id DESC
          LIMIT $2"
-    ))
+    )))
     .bind(p.status.map(AccountStatus::as_str))
     .bind(limit)
     .fetch_all(&s.db)
@@ -240,9 +243,9 @@ async fn list(
 }
 
 async fn fetch(State(s): State<AppState>, Path(id): Path<i64>) -> Result<Json<Account>, AppError> {
-    let row = sqlx::query_as::<_, Row>(&format!(
+    let row = sqlx::query_as::<_, Row>(AssertSqlSafe(format!(
         "SELECT {PUBLIC_COLUMNS} FROM accounts WHERE id = $1"
-    ))
+    )))
     .bind(id)
     .fetch_one(&s.db)
     .await?;
@@ -264,11 +267,11 @@ async fn change_status(
         .map(AccountStatus::as_str)
         .collect();
 
-    let updated = sqlx::query_as::<_, Row>(&format!(
+    let updated = sqlx::query_as::<_, Row>(AssertSqlSafe(format!(
         "UPDATE accounts SET status = $1, updated_at = now()
          WHERE id = $2 AND status = ANY($3)
          RETURNING {PUBLIC_COLUMNS}"
-    ))
+    )))
     .bind(next.as_str())
     .bind(id)
     .bind(&from)

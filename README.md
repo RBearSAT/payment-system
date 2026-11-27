@@ -346,7 +346,12 @@ BROKER_URL=https://localhost:8080 BROKER_CA=certs/ca.crt PORT=3001 cargo run -p 
 ```bash
 cargo test --workspace         # unit tests (CI runs these, plus fmt and clippy)
 python tests/regression.py     # end-to-end regression: about 300 checks, a few minutes (CI runs it too)
+cargo audit                    # known vulnerabilities in dependencies (cargo install cargo-audit)
 ```
+
+CI runs `cargo audit` on every change and every Monday, and fails on a vulnerability.
+`chrono` and `basic-toml` (via askama's templates) are flagged as unmaintained, with no
+replacement yet. That's a warning only, and nothing to fix today.
 
 The regression test needs Docker, cargo and Python 3.9+ (no packages). It builds the
 workspace, then starts a **throwaway** stack: its own Postgres container, every service,
