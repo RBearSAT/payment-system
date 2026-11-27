@@ -1,5 +1,6 @@
-# Each web app gets its own host name on Rancher Desktop's Traefik, over HTTPS only
-# (port 443; plain HTTP on port 80 isn't routed, so the sign-in never crosses unencrypted).
+# Each web app gets its own host name on Rancher Desktop's Traefik, served over HTTPS only
+# (port 443). Plain HTTP on port 80 is redirected here (https-redirect.yaml), so the
+# sign-in never crosses unencrypted.
 # The certificate (web-tls) is from `settlement-app certgen`; trust its ca.crt in your
 # browser, or accept the warning once per host.
 # *.localhost always points at your own machine, so no hosts-file edits are needed.

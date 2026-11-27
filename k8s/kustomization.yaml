@@ -20,6 +20,7 @@ resources:
   - money-app.yaml
   - settlement-app.yaml
   - ingress.yaml
+  - https-redirect.yaml
   - network-policy.yaml
 
 # Secrets come from git-ignored files next to this one (copy each *.example):
