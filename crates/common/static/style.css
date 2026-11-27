@@ -126,6 +126,8 @@ dd { margin: 0; min-width: 0; }
 .form-grid label { font-weight: 500; font-size: 0.9rem; }
 .hint { color: var(--muted); font-weight: 400; font-size: 0.8rem; }
 .form-note { margin: 0; font-size: 0.8rem; }
+.fx-note, .failure-reason { font-size: 0.8rem; font-weight: normal; }
+dl.quote { font-size: 1rem; margin-bottom: 12px; }
 input {
   display: block; width: 100%; margin-top: 4px; padding: 7px 10px;
   font: inherit; color: var(--text); background: var(--bg);

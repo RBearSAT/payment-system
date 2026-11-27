@@ -37,7 +37,7 @@
       <input name="reference" value="{{ form.reference }}" maxlength="140" placeholder="{{ pages.reference_placeholder }}">
     </label>
     <div class="wide"><button type="submit">Create {{ pages.noun|lower }}</button></div>
-    <p class="wide muted form-note">Every {{ pages.noun|lower }} involves at least one of this Bank's own accounts (ACC-). Between two of them it's booked at once; to or from a US bank account it goes by ACH, to or from a card by the card network, to a biller by ACH, and to a UK or EU bank account by Bacs or SEPA. Foreign accounts only receive. Both accounts must be active; ACH and book transfers are in USD. Open the Bank's accounts in <a href="/accounts">Account Management</a> and external ones in <a href="/money/accounts">External accounts</a>.</p>
+    <p class="wide muted form-note">Every {{ pages.noun|lower }} involves at least one of this Bank's own accounts (ACC-). Between two of them it's booked at once; to or from a US bank account it goes by ACH, to or from a card by the card network, to a biller by ACH, and to a bank account abroad by Bacs, SEPA or wire through the Bank's correspondent bank, in the payee's currency, at a rate you're shown and confirm first (give the amount in either currency). Foreign accounts only receive. Both accounts must be active; ACH and book transfers are in USD. Open the Bank's accounts in <a href="/accounts">Account Management</a> and external ones in <a href="/money/accounts">External accounts</a>.</p>
   </form>
 </details>
 
@@ -72,8 +72,8 @@
               </td>
               <td>{{ p.reference }}</td>
               <td class="nowrap">{{ p.rail }}</td>
-              <td class="num nowrap"><strong>{{ p.amount }}</strong> {{ p.currency }}</td>
-              <td><span class="status status-{{ p.status }}">{{ p.status }}</span></td>
+              <td class="num nowrap"><strong>{{ p.amount }}</strong> {{ p.currency }}{% if let Some(n) = p.fx_note %}<div class="muted fx-note">{{ n }}</div>{% endif %}</td>
+              <td><span class="status status-{{ p.status }}">{{ p.status }}</span>{% if let Some(r) = p.failure_reason %}<div class="muted failure-reason">{{ r }}</div>{% endif %}</td>
               <td class="row-actions">
                 {% if p.can_cancel %}
                   <form method="post" action="{{ app.base }}/{{ pages.slug }}/{{ p.id }}/status">

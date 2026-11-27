@@ -172,6 +172,14 @@ pays in US dollars; the payee gets their own currency.
    someone else (403); get a new one. The instruction keeps both amounts, the rate, the
    mid rate, the markup and the quote: the rate is never worked out again.
 
+On the **Payments, Transfers and Disbursements pages**, choosing a payee abroad shows the
+quote first: both amounts, the rate (and the mid-market rate it came from), the rail and
+when it runs out. Give the amount in either currency: the paying account's (what leaves
+it) or the payee's (what arrives). Nothing is paid until **Confirm and pay**. A quote that
+ran out or was already used is replaced by a fresh one for the same amount received, shown
+to confirm again, never taken silently. The lists show what each payment abroad cost and
+at what rate, and why a failed one failed.
+
 Rates are fixed-point (`NUMERIC(18,8)`, `rust_decimal`), never floats. Currencies:
 GBP (Bacs), EUR (SEPA), and CAD, MXN, CHF, JPY, AUD by wire (`FX_CURRENCIES`).
 
@@ -702,6 +710,9 @@ when it's done. It covers:
   what completed, and files it refuses (released, and taken out of the outbox);
 - payments abroad: quotes from the mock correspondent (the markup, yen rounding, both
   directions, refusals), and quotes that are used, expired, someone else's or don't match;
+- paying abroad on the pages: the quote shown before anything is paid, either currency,
+  Confirm and pay, a fresh quote for one that was used or ran out, and the cost, rate and
+  failure reason in the lists;
 - the Settlement API (token, batch rules, concurrent claims) and each file format's
   structure and totals;
 - skipped (frozen) accounts, a sealed number moved to another account, and a Settlement

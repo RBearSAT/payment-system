@@ -1247,6 +1247,67 @@ def correspondent_tests(R, I, outbox):
         set_status(p["id"], "cancelled")
 
 
+def hidden(page, name):
+    m = re.search(rf'name="{name}" value="([^"]*)"', page)
+    return html.unescape(m.group(1)) if m else None
+
+
+def web_fx_tests(R):
+    start("Pages: paying abroad")
+    form = {"amount": "100.00", "currency": "USD", "debtor_account": R["Jane Doe"],
+            "creditor_account": R["Thames Lettings"], "reference": "rent abroad"}
+    s, _, page, _ = req(P["payments"], "POST", "/payments", form=form)
+    q1 = hidden(page, "quote_id")
+    check("a payee abroad: the page shows a quote to confirm, not a payment",
+          s == 200 and "Confirm payment abroad" in page and q1 and re.fullmatch(r"Q-[0-9a-f]{32}", q1), f"{s} {page[:300]}")
+    check("... you send $100.00, they receive £78.21, at 0.7821 (mid 0.79, less 1.00%)",
+          "100.00</strong> USD" in page and "78.21</strong> GBP" in page and "= 0.7821 GBP" in page
+          and "mid-market 0.79" in page and "1.00%" in page and "Bacs, through the correspondent bank" in page,
+          page[page.find("<dl"):page.find("</dl>")][:600])
+    check("... with both accounts by name, and when the rate runs out",
+          "Thames Lettings" in page and "Jane Doe" in page and "UTC</strong> (two minutes" in page)
+    n = broker("GET", "/v1/payments?status=pending&limit=200")[1]
+    check("... and nothing is paid yet", not any(i["reference"] == "rent abroad" for i in n))
+    s, _, page2, _ = req(P["payments"], "POST", "/payments", form=dict(form, amount="50", currency="GBP"))
+    check("... or give what arrives: £50.00 costs $63.93 (50 / 0.7821)",
+          s == 200 and "50.00</strong> GBP" in page2 and "63.93</strong> USD" in page2, page2[:300])
+    s, _, page3, _ = req(P["payments"], "POST", "/payments", form=dict(form, currency="EUR"))
+    check("... in neither currency, it says which to use (400)",
+          s == 400 and "Give the amount in USD" in page3 and "GBP" in page3, f"{s}")
+    confirm = {k: hidden(page, k) for k in ("quote_id", "amount_minor", "currency", "debtor_account",
+                                            "creditor_account", "reference")}
+    s, _, _, loc = req(P["payments"], "POST", "/payments/confirm", form=confirm)
+    made = created_id(loc) if s == 303 else None
+    got = broker("GET", f"/v1/transactions/{made}")[1] if made else {}
+    check("Confirm and pay: the payment is made at the quote",
+          made and got["rail"] == "bacs" and got["amount_minor"] == 7_821 and got["fx"]["quote_id"] == q1
+          and got["fx"]["source_amount_minor"] == 10_000, f"{s} {loc} {str(got)[:200]}")
+    s, _, page4, _ = req(P["payments"], "POST", "/payments/confirm", form=confirm)
+    q2 = hidden(page4, "quote_id")
+    check("confirming the same quote again offers a fresh one instead",
+          s == 200 and "has been used" in page4 and "new quote" in page4 and q2 and q2 != q1, f"{s} {page4[:300]}")
+    psql(f"UPDATE fx_quotes SET quoted_at = now() - interval '3 minutes', expires_at = now() - interval '1 minute' "
+         f"WHERE id = '{q2}'")
+    s, _, page5, _ = req(P["payments"], "POST", "/payments/confirm", form=dict(confirm, quote_id=q2))
+    q3 = hidden(page5, "quote_id")
+    check("a quote that ran out: a fresh one, for the same amount received",
+          s == 200 and "expired" in page5 and q3 and q3 not in (q1, q2) and "78.21</strong> GBP" in page5,
+          f"{s} {page5[:300]}")
+    s, _, page6, _ = req(P["payments"], "POST", "/payments/confirm", form=dict(confirm, amount_minor="7822", quote_id=q3))
+    check("a confirm that doesn't match its quote goes back to the form (400)",
+          s == 400 and "78.21" in page6, f"{s}")
+    s, _, page7, _ = req(P["payments"], "GET", "/?status=pending")
+    check("the list says what it cost and at what rate", "for 100.00 USD at 0.7821" in page7, "")
+    s, _, page8, _ = req(P["payments"], "GET", "/?status=failed")
+    check("... and why a payment abroad failed", "account closed" in page8 and "beneficiary bank rejected" in page8)
+    s, _, page9, _ = req(P["transfers"], "POST", "/transfers", form=dict(form, creditor_account=R["Tokyo Trading"],
+                                                                           amount="10"))
+    check("Transfers quote abroad too (a wire, in yen)",
+          s == 200 and "Wire, through the correspondent bank" in page9 and "1,487</strong> JPY" in page9, page9[:300])
+    if made:
+        set_status(made, "cancelled")
+
+
 def settlement_api_tests(R):
     start("Settlement API: authentication")
     s, _, _, _ = broker("GET", "/settlement", anon=True)
@@ -2893,6 +2954,7 @@ def main():
         database_tests(keys)
         audit_tests(R)
         web_tests(R)
+        web_fx_tests(R)
         bank_tests()
         identity_tests()
         leak_tests(outbox)

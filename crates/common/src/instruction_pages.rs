@@ -8,8 +8,15 @@
 //! | Method | Path                      | What                                               |
 //! |--------|---------------------------|----------------------------------------------------|
 //! | GET    | `/`                       | List (`?status=` tabs) + new-instruction form      |
-//! | POST   | `/transfers`              | Create one, then back to the list                  |
+//! | POST   | `/transfers`              | Create one, then back to the list (abroad: quote)  |
+//! | POST   | `/transfers/confirm`      | Pay abroad at the quote just shown                 |
 //! | POST   | `/transfers/{id}/status`  | Cancel a pending one                               |
+//!
+//! A payee abroad (a foreign bank account) is paid through the correspondent bank in
+//! their own currency. The amount can be given in the paying account's currency (what
+//! leaves it) or the payee's (what arrives); the page shows a quote with both amounts and
+//! the rate, held for two minutes, and pays only once it's confirmed. A quote that has
+//! run out (or was used) is replaced by a fresh one to confirm, never silently.
 //!
 //! Instructions are created `pending`; the Settlement app moves them to `submitted` when
 //! it writes their transaction file, and records the bank's answer (completed / failed)
@@ -35,8 +42,9 @@ use axum::{
 use serde::Deserialize;
 
 use crate::{
-    accounts::{Account, AccountFamily, AccountStatus},
+    accounts::{Account, AccountFamily, AccountKind, AccountStatus},
     broker::BrokerError,
+    fx::{NewQuote, Quote},
     instructions::{Instruction, InstructionKind, InstructionStatus, NewInstruction},
     money,
     webapp::{AppContext, AppInfo, Notice, PageError, Tab, capitalize, render},
@@ -75,6 +83,10 @@ pub fn routes(pages: &'static InstructionPages) -> Router<AppContext> {
         .route(
             &format!("/{}", pages.slug),
             post(move |State(ctx), Form(form)| create(pages, ctx, form)),
+        )
+        .route(
+            &format!("/{}/confirm", pages.slug),
+            post(move |State(ctx), Form(form)| confirm(pages, ctx, form)),
         )
         .route(
             &format!("/{}/{{id}}/status", pages.slug),
@@ -129,6 +141,10 @@ struct Row {
     can_cancel: bool,
     /// Submitted: the bank's answer is recorded in the Settlement app.
     awaiting_bank: bool,
+    /// Paid abroad: what it cost, at what rate ("for 100.84 USD at 148.7475").
+    fx_note: Option<String>,
+    /// Failed: why, when the bank said.
+    failure_reason: Option<String>,
 }
 
 impl Row {
@@ -161,6 +177,15 @@ impl Row {
             rail: i.rail.label(),
             can_cancel: i.status.can_become(InstructionStatus::Cancelled),
             awaiting_bank: i.status == InstructionStatus::Submitted,
+            fx_note: i.fx.as_ref().map(|f| {
+                format!(
+                    "for {} {} at {}",
+                    money::format_amount(f.source_amount_minor, &f.source_currency),
+                    f.source_currency,
+                    f.rate
+                )
+            }),
+            failure_reason: i.failure_reason,
             status: i.status,
         }
     }
@@ -304,7 +329,7 @@ async fn list(
 
 // ---- POST /{slug} ----
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct NewForm {
     #[serde(default)]
     amount: String,
@@ -353,6 +378,18 @@ async fn create(
     ctx: AppContext,
     form: NewForm,
 ) -> Result<Response, PageError> {
+    // A payee abroad: quote it first, and pay once it's confirmed.
+    let accounts = ctx
+        .broker
+        .list_accounts(&[], None, ACCOUNT_LIMIT)
+        .await
+        .unwrap_or_default();
+    let find = |r: &str| accounts.iter().find(|a| a.account_ref == r.trim());
+    if let Some(payee) = find(&form.creditor_account).filter(|a| a.kind == AccountKind::ForeignBank)
+    {
+        let payer = find(&form.debtor_account);
+        return quote_step(pages, &ctx, &form, payer, payee).await;
+    }
     let new = match form.to_instruction(pages.kind) {
         Ok(new) => new,
         Err(msg) => {
@@ -379,6 +416,212 @@ async fn create(
         }
         Err(e) => Err(e.into()),
     }
+}
+
+// ---- Paying abroad: the quote, then POST /{slug}/confirm ----
+
+#[derive(Template)]
+#[template(path = "quote.html")]
+struct QuotePage {
+    app: &'static AppInfo,
+    pages: &'static InstructionPages,
+    notice: Option<Notice>,
+    quote: Quote,
+    from: String,
+    to: String,
+    send: String,
+    receive: String,
+    margin: String,
+    rail: &'static str,
+    expires: String,
+    reference: String,
+}
+
+/// Quote the form's payment to `payee` (abroad) and show it to confirm.
+async fn quote_step(
+    pages: &'static InstructionPages,
+    ctx: &AppContext,
+    form: &NewForm,
+    payer: Option<&Account>,
+    payee: &Account,
+) -> Result<Response, PageError> {
+    let refuse = |msg: String| async move {
+        list_page(pages, ctx, None, None, form.clone(), Some(msg)).await
+    };
+    let Some(payer) = payer else {
+        return refuse(format!(
+            "Choose the {} account.",
+            pages.from_label.to_lowercase()
+        ))
+        .await;
+    };
+    let currency = form.currency.trim().to_ascii_uppercase();
+    let sending = if currency == payer.currency {
+        true
+    } else if currency == payee.currency {
+        false
+    } else {
+        return refuse(format!(
+            "Give the amount in {} (what leaves {}) or in {} (what {} receives).",
+            payer.currency, payer.account_ref, payee.currency, payee.name
+        ))
+        .await;
+    };
+    let amount = match money::parse_amount(&form.amount, &currency) {
+        Ok(a) => a,
+        Err(msg) => return refuse(capitalize(&msg)).await,
+    };
+    let new = NewQuote {
+        debtor_account: payer.account_ref.clone(),
+        creditor_account: payee.account_ref.clone(),
+        send_amount_minor: sending.then_some(amount),
+        receive_amount_minor: (!sending).then_some(amount),
+    };
+    match ctx.broker.create_quote(&new).await {
+        Ok(quote) => quote_page(pages, ctx, quote, form.reference.trim(), None).await,
+        Err(BrokerError::Rejected(msg)) => refuse(capitalize(&msg)).await,
+        Err(BrokerError::Unavailable(msg)) => {
+            tracing::warn!("couldn't get a quote: {msg}");
+            refuse("Payments abroad aren't available right now: the exchange rate couldn't be fetched. Try again in a minute.".into()).await
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+async fn quote_page(
+    pages: &'static InstructionPages,
+    ctx: &AppContext,
+    quote: Quote,
+    reference: &str,
+    notice: Option<Notice>,
+) -> Result<Response, PageError> {
+    // Who's who, by name (the quote has only references); without them it still shows.
+    let accounts = ctx
+        .broker
+        .list_accounts(&[], None, ACCOUNT_LIMIT)
+        .await
+        .unwrap_or_default();
+    let name = |r: &str| {
+        accounts
+            .iter()
+            .find(|a| a.account_ref == r)
+            .map(|a| {
+                format!(
+                    "{} · {} {}",
+                    a.name,
+                    a.kind.label(),
+                    a.details.number_masked
+                )
+            })
+            .unwrap_or_default()
+    };
+    let page = render(QuotePage {
+        app: ctx.app,
+        pages,
+        notice,
+        from: name(&quote.debtor_account),
+        to: name(&quote.creditor_account),
+        send: money::format_amount(quote.source_amount_minor, &quote.source_currency),
+        receive: money::format_amount(quote.target_amount_minor, &quote.target_currency),
+        margin: format!("{}.{:02}%", quote.margin_bps / 100, quote.margin_bps % 100),
+        rail: match quote.rail {
+            crate::instructions::Rail::Wire => "Wire, through the correspondent bank",
+            crate::instructions::Rail::Bacs => "Bacs, through the correspondent bank",
+            crate::instructions::Rail::Sepa => "SEPA, through the correspondent bank",
+            other => other.label(),
+        },
+        expires: quote.expires_at.format("%H:%M:%S").to_string(),
+        reference: reference.to_string(),
+        quote,
+    })?;
+    Ok(page.into_response())
+}
+
+#[derive(Deserialize)]
+struct ConfirmForm {
+    quote_id: String,
+    amount_minor: String,
+    currency: String,
+    debtor_account: String,
+    creditor_account: String,
+    #[serde(default)]
+    reference: String,
+}
+
+async fn confirm(
+    pages: &'static InstructionPages,
+    ctx: AppContext,
+    form: ConfirmForm,
+) -> Result<Response, PageError> {
+    let amount_minor: i64 = form
+        .amount_minor
+        .trim()
+        .parse()
+        .map_err(|_| PageError::BadRequest("The amount isn't a number.".into()))?;
+    let new = NewInstruction {
+        kind: pages.kind,
+        amount_minor,
+        currency: form.currency.clone(),
+        debtor_account: form.debtor_account.clone(),
+        creditor_account: form.creditor_account.clone(),
+        reference: form.reference.clone(),
+        fx_quote_id: Some(form.quote_id.clone()),
+    }
+    .normalized()
+    .map_err(|e| PageError::BadRequest(capitalize(&e)))?;
+    match ctx.broker.create_instruction(&new).await {
+        Ok(created) => {
+            Ok(
+                Redirect::to(&format!("{}?created={}", crate::webapp::base(), created.id))
+                    .into_response(),
+            )
+        }
+        // The quote ran out, was used, or isn't theirs: offer a fresh one for the same
+        // amount received, to confirm again. The rate may have moved, so it's shown.
+        Err(BrokerError::Rejected(msg)) if stale_quote(&msg) => {
+            let again = NewQuote {
+                debtor_account: new.debtor_account.clone(),
+                creditor_account: new.creditor_account.clone(),
+                send_amount_minor: None,
+                receive_amount_minor: Some(new.amount_minor),
+            };
+            match ctx.broker.create_quote(&again).await {
+                Ok(quote) => {
+                    let notice = Notice::error(format!(
+                        "{}. Here's a new quote: check it and confirm again.",
+                        capitalize(msg.split(':').next().unwrap_or(&msg))
+                    ));
+                    quote_page(pages, &ctx, quote, &new.reference, Some(notice)).await
+                }
+                Err(BrokerError::Rejected(m)) => refused(pages, &ctx, &new, m).await,
+                Err(e) => Err(e.into()),
+            }
+        }
+        Err(BrokerError::Rejected(msg)) => refused(pages, &ctx, &new, msg).await,
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Whether the Broker turned the quote down for being out of date, used or someone else's.
+fn stale_quote(msg: &str) -> bool {
+    msg.contains("quote") && (msg.contains("get a new one") || msg.contains("get your own"))
+}
+
+/// Back to the form, filled in with what they were paying, and why it was refused.
+async fn refused(
+    pages: &'static InstructionPages,
+    ctx: &AppContext,
+    new: &NewInstruction,
+    msg: String,
+) -> Result<Response, PageError> {
+    let form = NewForm {
+        amount: money::format_amount(new.amount_minor, &new.currency).replace(',', ""),
+        currency: new.currency.clone(),
+        debtor_account: new.debtor_account.clone(),
+        creditor_account: new.creditor_account.clone(),
+        reference: new.reference.clone(),
+    };
+    list_page(pages, ctx, None, None, form, Some(capitalize(&msg))).await
 }
 
 // ---- POST /{slug}/{id}/status ----
