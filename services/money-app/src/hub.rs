@@ -69,48 +69,47 @@ pub fn routes() -> anyhow::Result<Router<AppContext>> {
             ),
             shows,
         };
+    let components = [
+        component(
+            "Payments",
+            "payments",
+            "Create and track payments.",
+            "PAYMENTS",
+            "http://payments.localhost",
+            "http://payment-app:3000",
+            Shows::Instructions(InstructionKind::Payment),
+        ),
+        component(
+            "Transfers",
+            "transfers",
+            "Move money between accounts.",
+            "TRANSFERS",
+            "http://transfers.localhost",
+            "http://transfer-app:3000",
+            Shows::Instructions(InstructionKind::Transfer),
+        ),
+        component(
+            "Accounts",
+            "accounts",
+            "Open and manage accounts.",
+            "ACCOUNTS",
+            "http://accounts.localhost",
+            "http://account-app:3000",
+            Shows::Accounts,
+        ),
+        component(
+            "Settlement",
+            "settlement",
+            "Send instructions to the banks in transaction files.",
+            "SETTLEMENT",
+            "http://settlement.localhost",
+            "http://settlement-app:3000",
+            Shows::Settlement,
+        ),
+    ];
     let hub = Arc::new(Hub {
-        components: [
-            component(
-                "Payments",
-                "payments",
-                "Create and track payments.",
-                "PAYMENTS",
-                "http://payments.localhost",
-                "http://payment-app:3000",
-                Shows::Instructions(InstructionKind::Payment),
-            ),
-            component(
-                "Transfers",
-                "transfers",
-                "Move money between accounts.",
-                "TRANSFERS",
-                "http://transfers.localhost",
-                "http://transfer-app:3000",
-                Shows::Instructions(InstructionKind::Transfer),
-            ),
-            component(
-                "Accounts",
-                "accounts",
-                "Open and manage accounts.",
-                "ACCOUNTS",
-                "http://accounts.localhost",
-                "http://account-app:3000",
-                Shows::Accounts,
-            ),
-            component(
-                "Settlement",
-                "settlement",
-                "Send instructions to the banks in transaction files.",
-                "SETTLEMENT",
-                "http://settlement.localhost",
-                "http://settlement-app:3000",
-                Shows::Settlement,
-            ),
-        ],
-        http: reqwest::Client::builder()
-            .timeout(Duration::from_secs(2))
-            .build()?,
+        http: health_client(&components)?,
+        components,
     });
     for c in &hub.components {
         tracing::info!(
@@ -259,6 +258,22 @@ fn card(c: &Component, health: Option<Duration>, summary: Option<&Summary>) -> C
         stats,
         volumes,
     }
+}
+
+/// The client for the apps' `/health`. When their internal URLs are `https://` (as in
+/// Kubernetes), it trusts only the internal CA (`BROKER_CA`) and checks each app's name.
+fn health_client(components: &[Component]) -> anyhow::Result<reqwest::Client> {
+    let https = components
+        .iter()
+        .filter(|c| c.health_url.starts_with("https://"))
+        .count();
+    if https != 0 && https != components.len() {
+        anyhow::bail!("the *_INTERNAL_URL settings must all be https://, or all http://");
+    }
+    if https == 0 {
+        tracing::warn!("the apps' *_INTERNAL_URL are plain HTTP: health checks aren't encrypted");
+    }
+    common::broker::internal_http_client("*_INTERNAL_URL", https != 0, Duration::from_secs(2))
 }
 
 /// How long `url` took to answer 2xx, or `None` if it didn't.

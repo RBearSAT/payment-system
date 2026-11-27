@@ -51,7 +51,9 @@ TODAY = datetime.datetime.now(datetime.timezone.utc).date()
 FAR = TODAY.year + 4
 LAST_MONTH = (TODAY.year, TODAY.month - 1) if TODAY.month > 1 else (TODAY.year - 1, 12)
 P = dict(broker=18181, money=13100, payments=13101, transfers=13102, accounts=13103,
-         settlement=13104, wrongkey=13105, othercak=13106)
+         settlement=13104, wrongkey=13105, othercak=13106, tlsapp=13107, tlshub=13108)
+# Served over HTTPS (our CA), like every hop in Kubernetes: the Broker, and one web app.
+TLS_PORTS = (P["broker"], P["tlsapp"])
 
 results = []          # (section, name, ok, detail)
 section = "setup"
@@ -92,7 +94,7 @@ def req(port, method, path, body=None, headers=None, form=None, raw=None, anon=F
     elif body is not None:
         data = json.dumps(body).encode()
         h["content-type"] = "application/json"
-    if port == P["broker"]:
+    if port in TLS_PORTS:
         ctx = ssl.create_default_context(cafile=os.path.join(CERTS, "ca.crt"))
         c = http.client.HTTPSConnection("127.0.0.1", port, timeout=30, context=ctx)
     else:
@@ -244,7 +246,17 @@ def boot():
         SETTLEMENT_INTERNAL_URL=f"http://127.0.0.1:{P['settlement']}"))
     launch("othercak", "payment-app", dict(BROKER_URL=burl, PORT=str(P["othercak"]), APP_TOKEN=APP_TOKEN,
                                            BROKER_CA=os.path.join(WORK, "other-certs", "ca.crt"), **web))
-    for app in ("settlement", "wrongkey", "accounts", "payments", "transfers", "money", "othercak"):
+    # As in Kubernetes: an app serving HTTPS with its own certificate, and a Money hub that
+    # checks it over HTTPS (all four cards point at it).
+    launch("tlsapp", "payment-app", dict(BROKER_URL=burl, PORT=str(P["tlsapp"]), APP_TOKEN=APP_TOKEN, **web, **ca,
+                                         TLS_CERT=os.path.join(CERTS, "payment-app.crt"),
+                                         TLS_KEY=os.path.join(CERTS, "payment-app.key")))
+    tls_app = f"https://127.0.0.1:{P['tlsapp']}"
+    launch("tlshub", "money-app", dict(
+        BROKER_URL=burl, PORT=str(P["tlshub"]), APP_TOKEN=APP_TOKEN, **web, **ca,
+        **{f"{c}_INTERNAL_URL": tls_app for c in ("PAYMENTS", "TRANSFERS", "ACCOUNTS", "SETTLEMENT")}))
+    for app in ("settlement", "wrongkey", "accounts", "payments", "transfers", "money", "othercak",
+                "tlsapp", "tlshub"):
         check(f"{app} app starts", wait_up(P[app]))
     return outbox, keys
 
@@ -1007,6 +1019,42 @@ def tls_tests():
                          capture_output=True, text=True, encoding="utf-8")
     check("and takes one with TLS 1.2 or newer", out.returncode == 0 and out.stdout.strip() in ("TLSv1.2", "TLSv1.3"),
           out.stdout.strip() or out.stderr.strip()[:160])
+    # The web apps' own HTTPS (Kubernetes: Traefik and the Money hub connect to them).
+    try:
+        c = http.client.HTTPConnection("127.0.0.1", P["tlsapp"], timeout=10)
+        c.request("GET", "/health")
+        plain = c.getresponse().status
+    except (OSError, http.client.HTTPException) as e:
+        plain = type(e).__name__
+    check("an app with TLS_CERT gets no answer over plain HTTP", plain != 200, str(plain))
+    s, _, page, _ = req(P["tlsapp"], "GET", "/")
+    check("... and serves its pages over HTTPS, trusted through our CA", s == 200 and "<html" in page, str(s))
+    names = {}
+    for name in ("payment-app", "payment-app.payment-system.svc", "transfer-app"):
+        try:
+            with socket.create_connection(("127.0.0.1", P["tlsapp"]), timeout=10) as raw:
+                with ours.wrap_socket(raw, server_hostname=name):
+                    names[name] = "ok"
+        except ssl.SSLCertVerificationError:
+            names[name] = "verify failed"
+    check("each app's certificate carries its own name, not another app's",
+          names == {"payment-app": "ok", "payment-app.payment-system.svc": "ok", "transfer-app": "verify failed"},
+          str(names))
+    s, _, page, _ = req(P["tlshub"], "GET", "/")
+    check("the Money hub checks the apps' /health over HTTPS",
+          s == 200 and page.count("Up ·") == 4 and "Not responding" not in page,
+          f"{page.count('Up ·')} up")
+    hub_env = dict(os.environ, BROKER_URL=f"https://127.0.0.1:{P['broker']}", PORT="13198", APP_TOKEN=APP_TOKEN,
+                   WEB_PASSWORD="x" * 20, BROKER_CA=os.path.join(CERTS, "ca.crt"),
+                   PAYMENTS_INTERNAL_URL=f"https://127.0.0.1:{P['tlsapp']}",
+                   TRANSFERS_INTERNAL_URL=f"http://127.0.0.1:{P['transfers']}",
+                   ACCOUNTS_INTERNAL_URL=f"http://127.0.0.1:{P['accounts']}",
+                   SETTLEMENT_INTERNAL_URL=f"http://127.0.0.1:{P['settlement']}")
+    out = subprocess.run([os.path.join(BIN, "money-app" + EXE)], env=hub_env, capture_output=True, text=True,
+                         timeout=30)
+    check("a hub with some https and some http app URLs refuses to start",
+          out.returncode != 0 and "INTERNAL_URL" in (out.stdout + out.stderr), (out.stdout + out.stderr)[-200:])
+
     # A web app told to use HTTPS without a CA won't start.
     e = dict(os.environ, BROKER_URL=f"https://127.0.0.1:{P['broker']}", PORT="13199", APP_TOKEN=APP_TOKEN,
              WEB_PASSWORD="x" * 20)

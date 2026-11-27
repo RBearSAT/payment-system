@@ -4,7 +4,8 @@
 # The certificate (web-tls) is from `settlement-app certgen`; trust its ca.crt in your
 # browser, or accept the warning once per host.
 # *.localhost always points at your own machine, so no hosts-file edits are needed.
-# The Broker and database are deliberately not exposed.
+# Traefik then connects to each app over HTTPS too (its Service's annotations and
+# traefik-backend-tls.yaml). The Broker and database are deliberately not exposed.
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:

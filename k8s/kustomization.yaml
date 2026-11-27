@@ -21,6 +21,7 @@ resources:
   - settlement-app.yaml
   - ingress.yaml
   - https-redirect.yaml
+  - traefik-backend-tls.yaml
   - network-policy.yaml
 
 # Secrets come from git-ignored files next to this one (copy each *.example):
@@ -55,12 +56,40 @@ secretGenerator:
     files:
       - tls.crt=certs/web.crt
       - tls.key=certs/web.key
+  - name: payment-app-tls
+    files:
+      - certs/payment-app.crt
+      - certs/payment-app.key
+  - name: transfer-app-tls
+    files:
+      - certs/transfer-app.crt
+      - certs/transfer-app.key
+  - name: account-app-tls
+    files:
+      - certs/account-app.crt
+      - certs/account-app.key
+  - name: money-app-tls
+    files:
+      - certs/money-app.crt
+      - certs/money-app.key
+  - name: settlement-app-tls
+    files:
+      - certs/settlement-app.crt
+      - certs/settlement-app.key
 
 configMapGenerator:
   # The private CA's certificate (public): everyone that connects checks against it.
   - name: internal-ca
     files:
       - certs/ca.crt
+  # The same CA for Traefik's checks of the apps (traefik-backend-tls.yaml). Traefik's own
+  # resources aren't rewritten by kustomize, so this one keeps a fixed name; Traefik
+  # notices when its contents change.
+  - name: traefik-internal-ca
+    files:
+      - certs/ca.crt
+    options:
+      disableNameSuffixHash: true
   # How Postgres starts with TLS, and who may connect (shared with Compose).
   - name: postgres-config
     files:

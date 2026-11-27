@@ -148,12 +148,29 @@ pub struct BrokerClient {
 /// `BROKER_CA` (a PEM file: `ca.crt` from `settlement-app certgen`) and the Broker's
 /// certificate must name the host in the URL; it never falls back to plain HTTP.
 pub fn broker_http_client(base_url: &str, timeout: Duration) -> anyhow::Result<reqwest::Client> {
+    let https = base_url.starts_with("https://");
+    if !https {
+        tracing::warn!(
+            "BROKER_URL {base_url} is plain HTTP: tokens and account numbers cross the network unencrypted"
+        );
+    }
+    internal_http_client("BROKER_URL", https, timeout)
+}
+
+/// A client for calls inside the system. Over HTTPS (`https`) it trusts only the private
+/// CA in `BROKER_CA` (the system's internal CA, from `certgen`), checks the server's
+/// name, and refuses plain HTTP. `setting` names the URL setting, for error messages.
+pub fn internal_http_client(
+    setting: &str,
+    https: bool,
+    timeout: Duration,
+) -> anyhow::Result<reqwest::Client> {
     crate::server::install_crypto();
     let mut builder = reqwest::Client::builder().timeout(timeout);
-    if base_url.starts_with("https://") {
+    if https {
         let path = std::env::var("BROKER_CA").map_err(|_| {
             anyhow::anyhow!(
-                "BROKER_URL is https, so BROKER_CA must name the CA certificate (ca.crt)"
+                "{setting} is https, so BROKER_CA must name the internal CA certificate (ca.crt)"
             )
         })?;
         let pem = std::fs::read(&path)
@@ -162,10 +179,6 @@ pub fn broker_http_client(base_url: &str, timeout: Duration) -> anyhow::Result<r
             .tls_built_in_root_certs(false)
             .add_root_certificate(reqwest::Certificate::from_pem(&pem)?)
             .https_only(true);
-    } else {
-        tracing::warn!(
-            "BROKER_URL {base_url} is plain HTTP: tokens and account numbers cross the network unencrypted"
-        );
     }
     Ok(builder.build()?)
 }
