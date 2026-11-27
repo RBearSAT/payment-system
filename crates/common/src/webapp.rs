@@ -228,7 +228,7 @@ fn basic_credentials(headers: &HeaderMap) -> Option<Option<(String, Zeroizing<Ve
 /// The browser's address: the connection's, or with `behind_proxy` the last
 /// `X-Forwarded-For` entry (added by the proxy itself; any earlier ones came from the
 /// browser and could say anything).
-fn client_address(request: &Request, behind_proxy: bool) -> Option<IpAddr> {
+pub fn client_address(request: &Request, behind_proxy: bool) -> Option<IpAddr> {
     let peer = request
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
@@ -397,7 +397,7 @@ async fn same_origin_forms(request: Request, next: Next) -> Response {
 /// `Origin`, which must then be this host. A request with neither isn't from a browser
 /// (curl, a script), and a cross-site attack needs a browser, so it's let through: the
 /// sign-in still applies.
-fn is_cross_origin(headers: &HeaderMap) -> bool {
+pub fn is_cross_origin(headers: &HeaderMap) -> bool {
     if let Some(site) = headers.get("sec-fetch-site") {
         return !matches!(site.as_bytes(), b"same-origin" | b"none");
     }

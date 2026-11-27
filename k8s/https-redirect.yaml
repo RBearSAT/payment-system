@@ -25,6 +25,12 @@ spec:
   # The backends are never reached (every request is redirected first), but an Ingress
   # rule needs one.
   rules:
+    - host: bank.localhost
+      http:
+        paths:
+          - path: /identity
+            pathType: Prefix
+            backend: { service: { name: identity, port: { name: http } } }
     - host: money.localhost
       http:
         paths:

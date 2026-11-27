@@ -1,0 +1,136 @@
+# Identity: sign-in, sessions and users. Public through the Ingress at
+# https://bank.localhost/identity (it sets the session cookie for that host); other
+# components check sessions at its internal /internal/sessions/validate. It has a database
+# of its own on the same Postgres server (`identity`), which the Broker can't reach.
+apiVersion: v1
+kind: Service
+metadata:
+  name: identity
+  annotations:
+    # Identity serves HTTPS: Traefik connects with TLS, checking the certificate against
+    # the internal CA and the name identity.payment-system.svc (traefik-backend-tls.yaml).
+    traefik.ingress.kubernetes.io/service.serversscheme: https
+    traefik.ingress.kubernetes.io/service.serverstransport: payment-system-identity@kubernetescrd
+spec:
+  selector:
+    app.kubernetes.io/name: identity
+  ports:
+    - name: http
+      port: 3000
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: identity
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: identity
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: identity
+    spec:
+      # Hardening (the namespace enforces the "restricted" Pod Security standard).
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile: { type: RuntimeDefault }
+      initContainers:
+        - name: wait-for-db
+          image: postgres:17@sha256:223efeb196329b55b3b9a13db144956411dbc18e727e59f681c3e0aede6475cf
+          command: ["sh", "-c", "until pg_isready -h db -p 5432; do echo waiting for db; sleep 2; done"]
+          securityContext:
+            runAsUser: 999
+            runAsGroup: 999
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+        # As the database admin: create Identity's database, migrate it, set up the
+        # identity role, and copy the users from the Broker's database (see
+        # services/identity/src/database.rs). Only this short-lived container gets the
+        # admin password.
+        - name: migrate
+          image: paysys-identity:latest
+          imagePullPolicy: Never
+          command: ["service", "migrate"]
+          env:
+            - name: POSTGRES_USER
+              valueFrom: { secretKeyRef: { name: db-credentials, key: POSTGRES_USER } }
+            - name: POSTGRES_PASSWORD
+              valueFrom: { secretKeyRef: { name: db-credentials, key: POSTGRES_PASSWORD } }
+            - name: POSTGRES_DB
+              valueFrom: { secretKeyRef: { name: db-credentials, key: POSTGRES_DB } }
+            - name: IDENTITY_DB_PASSWORD
+              valueFrom: { secretKeyRef: { name: identity-keys, key: IDENTITY_DB_PASSWORD } }
+            # The Broker's database: where the users are copied from.
+            - name: DATABASE_URL
+              value: postgres://$(POSTGRES_USER):$(POSTGRES_PASSWORD)@db:5432/$(POSTGRES_DB)?sslmode=verify-full&sslrootcert=/certs/ca.crt
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+          volumeMounts:
+            - name: certs
+              mountPath: /certs
+              readOnly: true
+          resources:
+            requests: { cpu: 50m, memory: 32Mi }
+            limits: { memory: 128Mi }
+      containers:
+        - name: identity
+          image: paysys-identity:latest
+          imagePullPolicy: Never
+          env:
+            # Its own role, in its own database.
+            - name: IDENTITY_DB_PASSWORD
+              valueFrom: { secretKeyRef: { name: identity-keys, key: IDENTITY_DB_PASSWORD } }
+            - name: DATABASE_URL
+              value: postgres://identity:$(IDENTITY_DB_PASSWORD)@db:5432/identity?sslmode=verify-full&sslrootcert=/certs/ca.crt
+            # Signs identity tokens (the Broker gets only the public key).
+            - name: IDENTITY_SIGNING_KEY
+              valueFrom: { secretKeyRef: { name: identity-keys, key: IDENTITY_SIGNING_KEY } }
+            # What components send to check a session.
+            - name: SESSION_CHECK_TOKEN
+              valueFrom: { secretKeyRef: { name: identity-keys, key: SESSION_CHECK_TOKEN } }
+            # Only Traefik reaches the pages (network-policy.yaml): the browser's address is
+            # the last X-Forwarded-For entry, for the sign-in limits.
+            - name: BEHIND_PROXY
+              value: "true"
+            - name: TLS_CERT
+              value: /certs/identity.crt
+            - name: TLS_KEY
+              value: /certs/identity.key
+            - name: RUST_LOG
+              value: info
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+          ports:
+            - name: http
+              containerPort: 3000
+          volumeMounts:
+            - name: certs
+              mountPath: /certs
+              readOnly: true
+          readinessProbe:
+            httpGet: { path: /health, port: http, scheme: HTTPS }
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: { path: /health, port: http, scheme: HTTPS }
+            periodSeconds: 20
+          resources:
+            # Password hashing takes about 19 MiB each, two at a time.
+            requests: { cpu: 50m, memory: 64Mi }
+            limits: { memory: 192Mi }
+      volumes:
+        - name: certs
+          projected:
+            sources:
+              - secret: { name: identity-tls }
+              - configMap: { name: internal-ca }

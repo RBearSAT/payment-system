@@ -26,6 +26,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 zeroize.workspace = true
 argon2 = { version = "0.6", features = ["zeroize"] }
-
-[dev-dependencies]
+# Identity tokens: PASETO v4.public (Ed25519), see identity_token.rs. No PASERK.
+pasetors = { version = "0.8", default-features = false, features = ["std", "v4"] }
 serde_json = "1"
+

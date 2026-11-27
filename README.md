@@ -228,6 +228,39 @@ private key means the stored numbers can't be decrypted again: keep a copy safe.
   answer without a token (`/status`, with the Broker's version, host and database details,
   needs one of the two). Rules: `services/broker/src/auth.rs`.
 
+### Identity: sign-in and sessions
+
+The Bank redesign (see the design doc) moves sign-in out of the web apps and the Broker
+into **Identity** (`services/identity`), at https://bank.localhost/identity. For now it
+runs beside the existing apps, which still use the sign-in below; phase 3 moves them
+behind it.
+
+- **Its own database**, `identity`, on the same Postgres, with its own role. `identity
+  migrate` (as the admin) creates it, sets up the role and copies the users, with their
+  password hashes, from the Broker's database; running it again copies only newer rows.
+- **Sessions.** Signing in sets one cookie, `__Host-session` (Secure, HttpOnly,
+  SameSite=Strict, Path=/, no Domain), holding 32 random bytes. The `sessions` table keeps
+  only their SHA-256. A session ends **20 minutes after it was last used**, when its user
+  signs out, is disabled or has their password changed, or from their account page ("End"
+  or "Sign out everywhere"). Every 30 minutes (and at start-up) a sweep deletes expired
+  and stale rows; one replica at a time sweeps.
+- **Back where you were.** A page without a session sends the browser to
+  `/identity/sign-in?return=<path>`, and back afterwards. Only paths on this host under
+  `RETURN_PREFIXES` (default `/`) are followed. A form sent after the session ended isn't
+  carried out: the browser goes back to its page, with a notice.
+- **Checking a session.** Components `POST /internal/sessions/validate` with
+  `{"session": "<cookie value>"}` and `Authorization: Bearer <SESSION_CHECK_TOKEN>`. A good
+  session answers 200 with `user`, `role`, `expires_at` and a 60-second identity token for
+  the Broker (PASETO v4.public, signed with `IDENTITY_SIGNING_KEY`); anything else 401.
+  The Ingress doesn't route `/internal`, so browsers can't reach it.
+- **Pages:** `/identity/account` (who you are, your sessions, change your password) and
+  `/identity/users` (admins: add people, change roles, disable, set passwords). Sign-ins
+  are limited as in the Broker, and changes go to Identity's own `audit_log`.
+
+`identity keygen` prints `IDENTITY_SIGNING_KEY`, `IDENTITY_PUBLIC_KEY`, `SESSION_CHECK_TOKEN`
+and `IDENTITY_DB_PASSWORD`; the first admin of a fresh database comes from `identity
+add-admin <name>`.
+
 ### Sign-ins and the audit log
 
 Each person has their own name and password, in the database's `users` table: an
@@ -365,13 +398,19 @@ cp k8s/broker-keys.env.example k8s/broker-keys.env          # paste the Broker s
 cp k8s/web-keys.env.example k8s/web-keys.env                # paste the web apps' section
 cp k8s/settlement-keys.env.example k8s/settlement-keys.env  # paste the Settlement section
 cp k8s/users-keys.env.example k8s/users-keys.env            # paste the Users section
+cargo run -p identity -- keygen                             # Identity's own keys:
+cp k8s/identity-keys.env.example k8s/identity-keys.env      # paste all but IDENTITY_PUBLIC_KEY
 docker compose build                         # the cluster uses these locally built images
 kubectl apply -k k8s/                        # create / update everything
-kubectl -n payment-system get pods           # all eight should be Running
+kubectl -n payment-system get pods           # all nine should be Running
 # First time only: the first admin (see Sign-ins and the audit log)
 kubectl -n payment-system exec -it deploy/broker -c broker -- service add-admin <your-name>
 ```
 
+> **Adding Identity:** create `k8s/identity-keys.env` as above, and re-run
+> `certgen k8s/certs` for Identity's certificate and `bank.localhost` (a new CA: trust it
+> again). Its `migrate` step copies the existing users, so everyone keeps their password.
+>
 > **Upgrading to the 14-day outbox:** the Settlement app now writes to `/outbox/files`.
 > Move the existing files there once, after re-applying, or they're kept for good:
 > `kubectl -n payment-system exec deploy/settlement-app -- sh -c 'mkdir -p /outbox/files && mv /outbox/ach /outbox/bacs /outbox/card /outbox/sepa /outbox/files/'`
@@ -487,6 +526,12 @@ DATABASE_URL='postgres://broker:BROKER_DB_PASSWORD@localhost:5432/payments?sslmo
 # The first admin (same DATABASE_URL as the Broker's): asks for a password.
 cargo run -p broker -- add-admin <your-name>
 
+# Identity (needs IDENTITY_SIGNING_KEY, SESSION_CHECK_TOKEN; TLS_CERT / TLS_KEY for HTTPS).
+# First, as the admin: create its database and role, and copy the Broker's users.
+DATABASE_URL=postgres://payments:…@localhost:5432/payments IDENTITY_DB_PASSWORD=…   cargo run -p identity -- migrate
+# Then as its own role, in its own database.
+DATABASE_URL=postgres://identity:…@localhost:5432/identity PORT=3006 cargo run -p identity
+
 # Settlement app (needs SEAL_PRIVATE_KEY, SETTLEMENT_TOKEN; writes to OUTBOX_DIR, kept
 # OUTBOX_KEEP_DAYS days, 14 by default)
 BROKER_URL=https://localhost:8080 BROKER_CA=certs/ca.crt OUTBOX_DIR=./outbox PORT=3004 \
@@ -550,6 +595,9 @@ outbox files for a look afterwards; `--no-build` skips the build. Postgres uses 
 | Change the payment / transfer pages (both at once) | `crates/common/src/instruction_pages.rs`, `crates/common/templates/instructions.html` |
 | Change one app's wording (labels, placeholders) | the `PAGES` settings in its `src/main.rs` |
 | Give an app pages of its own | add `src/pages.rs` + `templates/` and pass the routes to `webapp::run`. To extend the shared `base.html`, add an `askama.toml` with `[general] dirs = ["templates", "../../crates/common/templates"]` |
+| Change sign-in, sessions or the account / users pages | `services/identity/src/` (`sessions.rs`, `web.rs`, `users.rs`), `services/identity/templates/` |
+| Change Identity's database | add a new file in `services/identity/migrations/` |
+| Change the identity token | `crates/common/src/identity_token.rs` |
 | Change Kubernetes settings | `k8s/` |
 | Add an end-to-end check | `tests/regression.py` (one function per area; `check(name, condition)`) |
 
@@ -583,6 +631,22 @@ Without the right one: 401 (none or unknown) or 403 (the other token).
 | POST | `/settlement/batches` | settlement | `{"rail": "ach"}`: claim pending instructions; returns them with sealed numbers |
 | POST | `/settlement/batches/{id}/written` | settlement | `{"file_name", "file_sha256"}` |
 | POST | `/settlement/batches/{id}/release` | settlement | `{"error"}`: its instructions go back to pending |
+
+**Identity** (https://bank.localhost/identity; port 3000 in the cluster)
+
+| Method | Path | Who | What |
+|---|---|---|---|
+| GET / POST | `/identity/sign-in` | anyone | The form; `?return=<path>` says where to go after. Sets `__Host-session` |
+| POST | `/identity/sign-out` | anyone | End this browser's session, clear the cookie |
+| GET | `/identity/account` | signed in | Who you are, your sessions, change your password |
+| POST | `/identity/account/password` | signed in | Change it; other sessions end, this browser gets a fresh one |
+| POST | `/identity/account/sessions/{id}/end` | signed in | End one of your other sessions |
+| POST | `/identity/account/sign-out-everywhere` | signed in | End all of yours |
+| GET / POST | `/identity/users` | admins | List; add someone |
+| POST | `/identity/users/{id}` | admins | `to=admin\|user\|disable\|enable` |
+| POST | `/identity/users/{id}/password` | admins | Set their password; their sessions end |
+| POST | `/internal/sessions/validate` | `SESSION_CHECK_TOKEN` | `{"session"}` → 200 `{user, role, expires_at, token}` or 401 (not routed by the Ingress) |
+| GET | `/health`, `/health/db` | none | Process / database |
 
 **Payments app** (https://payments.localhost) and **Transfers app** (https://transfers.localhost)
 

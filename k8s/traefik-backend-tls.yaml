@@ -55,3 +55,12 @@ spec:
   serverName: users-app.payment-system.svc
   rootCAs:
     - configMap: traefik-internal-ca
+---
+apiVersion: traefik.io/v1alpha1
+kind: ServersTransport
+metadata:
+  name: identity
+spec:
+  serverName: identity.payment-system.svc
+  rootCAs:
+    - configMap: traefik-internal-ca

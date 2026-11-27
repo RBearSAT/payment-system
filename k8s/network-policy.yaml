@@ -1,7 +1,8 @@
 # Who may talk to whom, inside the cluster. A default-deny (below) refuses anything not
 # listed; each pod then has its own allow-list.
 #
-# Only the Broker may connect to Postgres, and Postgres connects to nothing. (The Broker's settlement endpoints are
+# Only the Broker and Identity may connect to Postgres (each to its own database, with its
+# own role), and Postgres connects to nothing. (The Broker's settlement endpoints are
 # protected by SETTLEMENT_TOKEN rather than here: a NetworkPolicy works on ports, not
 # URL paths, and every app needs to reach the Broker.)
 apiVersion: networking.k8s.io/v1
@@ -16,8 +17,10 @@ spec:
   ingress:
     - from:
         - podSelector:
-            matchLabels:
-              app.kubernetes.io/name: broker
+            matchExpressions:
+              - key: app.kubernetes.io/name
+                operator: In
+                values: [broker, identity]
       ports:
         - port: 5432
 ---
@@ -155,6 +158,46 @@ spec:
                 values: [payment-app, transfer-app, account-app, settlement-app]
       ports:
         - port: 3000
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - { port: 53, protocol: UDP }
+        - { port: 53, protocol: TCP }
+---
+# Identity: its pages are reached through Traefik, and its session checks
+# (/internal/sessions/validate) by the components; it calls only Postgres. (The components
+# don't check sessions yet: they're added to `from` as phase 3 moves them behind it.)
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: identity
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: identity
+  policyTypes: ["Ingress", "Egress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: traefik
+      ports:
+        - port: 3000
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: db
+      ports:
+        - port: 5432
     - to:
         - namespaceSelector:
             matchLabels:

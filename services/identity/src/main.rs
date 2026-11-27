@@ -1,0 +1,215 @@
+//! Identity: who may sign in to the Bank, and who is signed in.
+//!
+//! It owns the users and their sessions, in a database of its own (see `database.rs`),
+//! and is the only service that sets or clears the session cookie. Its pages live under
+//! `/identity`: sign-in and sign-out, your own account (password, sessions), and the
+//! users admin page. Other components ask it whether a session is good at
+//! `POST /internal/sessions/validate` (see `internal.rs`), and get back an identity
+//! token, signed with Identity's private key, to pass to the Broker.
+//!
+//! Commands:
+//!
+//! - `identity keygen`: print a fresh set of Identity's keys and passwords.
+//! - `identity migrate`: as the database admin, set up Identity's database and role and
+//!   copy the users from the Broker's database.
+//! - `identity add-admin <name>`: create an admin (the first one), password typed twice.
+//! - no command: serve.
+//!
+//! Settings: `DATABASE_URL` (Identity's role, or the admin's for `migrate`),
+//! `IDENTITY_DB_PASSWORD` (`migrate`), `IDENTITY_SIGNING_KEY`, `SESSION_CHECK_TOKEN` (what
+//! components send to validate a session), `BEHIND_PROXY`, `RETURN_PREFIXES`, `PORT`,
+//! `TLS_CERT` / `TLS_KEY`.
+
+mod audit;
+mod database;
+mod internal;
+mod passwords;
+mod sessions;
+mod users;
+mod web;
+
+use std::{env, io::IsTerminal, str::FromStr, sync::Arc, time::Duration};
+
+use axum::{Router, extract::State, http::StatusCode, routing::get};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use common::{
+    identity_token::{self, Signer},
+    server,
+    users::{self as user_rules, Role, valid_name},
+};
+use sqlx::{
+    PgPool,
+    postgres::{PgConnectOptions, PgPoolOptions},
+};
+use zeroize::Zeroizing;
+
+#[derive(Clone)]
+pub struct AppState {
+    pub db: PgPool,
+    pub signer: Arc<Signer>,
+    /// What a component must send (Bearer) to validate a session.
+    pub check_token: Arc<Zeroizing<String>>,
+    /// `BEHIND_PROXY=true`: only a proxy reaches Identity, so the browser's address is
+    /// the last `X-Forwarded-For` entry.
+    pub behind_proxy: bool,
+    /// Where sign-in may send a browser back to: paths starting with one of these.
+    pub return_prefixes: Arc<Vec<String>>,
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    server::init_tracing();
+    let command = env::args().nth(1);
+
+    if command.as_deref() == Some("keygen") {
+        return keygen();
+    }
+
+    let database_url =
+        env::var("DATABASE_URL").map_err(|_| anyhow::anyhow!("DATABASE_URL must be set"))?;
+    if !database_url
+        .to_ascii_lowercase()
+        .contains("sslmode=verify-full")
+    {
+        tracing::warn!(
+            "DATABASE_URL doesn't set sslmode=verify-full: the database's certificate isn't checked"
+        );
+    }
+    let options = PgConnectOptions::from_str(&database_url)?;
+
+    match command.as_deref() {
+        Some("migrate") => {
+            let password = env::var("IDENTITY_DB_PASSWORD").map_err(|_| {
+                anyhow::anyhow!("IDENTITY_DB_PASSWORD must be set: the identity role's password")
+            })?;
+            return database::migrate(options, password.trim()).await;
+        }
+        Some("add-admin") => {
+            let name = env::args()
+                .nth(2)
+                .ok_or_else(|| anyhow::anyhow!("usage: identity add-admin <name>"))?;
+            let db = PgPoolOptions::new()
+                .max_connections(1)
+                .connect_with(options)
+                .await?;
+            return add_admin(&db, &name).await;
+        }
+        Some(other) => anyhow::bail!("unknown command {other}: keygen, migrate or add-admin"),
+        None => {}
+    }
+
+    let signer = Signer::from_base64(&env::var("IDENTITY_SIGNING_KEY").map_err(|_| {
+        anyhow::anyhow!("IDENTITY_SIGNING_KEY must be set (generate keys with `identity keygen`)")
+    })?)?;
+    let check_token = Zeroizing::new(
+        env::var("SESSION_CHECK_TOKEN")
+            .map_err(|_| anyhow::anyhow!("SESSION_CHECK_TOKEN must be set"))?
+            .trim()
+            .to_string(),
+    );
+    if check_token.len() < 32 {
+        anyhow::bail!("SESSION_CHECK_TOKEN must be at least 32 characters");
+    }
+    let return_prefixes = env::var("RETURN_PREFIXES")
+        .unwrap_or_else(|_| "/".into())
+        .split(',')
+        .map(|p| p.trim().to_string())
+        .filter(|p| p.starts_with('/'))
+        .collect::<Vec<_>>();
+
+    // Lazy: connections open on first use, so Identity starts (and says the database is
+    // down) even while Postgres is unavailable.
+    let db = PgPoolOptions::new()
+        .max_connections(10)
+        .acquire_timeout(Duration::from_secs(3))
+        .connect_lazy_with(options);
+    database::check_runtime(&db).await?;
+    sessions::spawn_sweeper(db.clone());
+
+    let state = AppState {
+        db,
+        signer: Arc::new(signer),
+        check_token: Arc::new(check_token),
+        behind_proxy: env::var("BEHIND_PROXY").is_ok_and(|v| v == "true"),
+        return_prefixes: Arc::new(return_prefixes),
+    };
+    tracing::info!(
+        "Identity starting; its public key is {}",
+        state.signer.public_key_base64()
+    );
+
+    let router = Router::new()
+        .route("/health", get(|| async { "ok" }))
+        .route("/health/db", get(health_db))
+        .merge(internal::routes())
+        .merge(web::routes(state.clone()))
+        .with_state(state);
+    server::serve(
+        server::security_headers(router),
+        server::port_from_env(3000),
+    )
+    .await
+}
+
+async fn health_db(State(s): State<AppState>) -> StatusCode {
+    match sqlx::query("SELECT 1").execute(&s.db).await {
+        Ok(_) => StatusCode::OK,
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE,
+    }
+}
+
+/// 32 random bytes, base64url: safe in URLs and Postgres connection strings.
+fn random_secret() -> String {
+    let mut bytes = Zeroizing::new([0u8; 32]);
+    getrandom::fill(&mut *bytes).expect("the operating system's random numbers");
+    URL_SAFE_NO_PAD.encode(*bytes)
+}
+
+fn keygen() -> anyhow::Result<()> {
+    let (signing, public) = identity_token::generate_keys()?;
+    println!("# Identity's keys. IDENTITY_SIGNING_KEY stays with Identity alone;");
+    println!("# IDENTITY_PUBLIC_KEY goes to whoever checks identity tokens (the Broker);");
+    println!("# SESSION_CHECK_TOKEN to Identity and every component that checks sessions.");
+    println!("IDENTITY_SIGNING_KEY={}", *signing);
+    println!("IDENTITY_PUBLIC_KEY={public}");
+    println!("SESSION_CHECK_TOKEN={}", random_secret());
+    println!("IDENTITY_DB_PASSWORD={}", random_secret());
+    Ok(())
+}
+
+/// Create the admin `name`, with a password typed twice on the terminal (hidden), or one
+/// line from stdin when it isn't a terminal.
+async fn add_admin(db: &PgPool, name: &str) -> anyhow::Result<()> {
+    if !valid_name(name) {
+        anyhow::bail!("a name is 1-64 letters, digits, '.', '_', '-' or '@'");
+    }
+    let password = if std::io::stdin().is_terminal() {
+        let first = rpassword::prompt_password(format!("Password for {name}: "))?;
+        let again = rpassword::prompt_password("The same again: ")?;
+        if first != again {
+            anyhow::bail!("the two passwords don't match");
+        }
+        first
+    } else {
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line)?;
+        line.trim_end_matches(['\r', '\n']).to_string()
+    };
+    user_rules::check_new_password(name, &password).map_err(|e| anyhow::anyhow!(e))?;
+    let hash = tokio::task::spawn_blocking(move || user_rules::hash_password(&password)).await??;
+    let mut tx = db.begin().await?;
+    users::insert(&mut tx, name, &hash, Role::Admin)
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    audit::record(
+        &mut tx,
+        name,
+        "user.create",
+        &format!("user {name}"),
+        "role admin, by identity add-admin",
+    )
+    .await?;
+    tx.commit().await?;
+    eprintln!("{name} is an admin: sign in at /identity/sign-in to add everyone else.");
+    Ok(())
+}

@@ -49,11 +49,13 @@ macro_rules! string_enum {
 pub mod account_rules;
 pub mod accounts;
 pub mod broker;
+pub mod identity_token;
 pub mod instruction_pages;
 pub mod instructions;
 pub mod money;
 pub mod sensitive;
 pub mod server;
 pub mod settlement;
+pub mod throttle;
 pub mod users;
 pub mod webapp;

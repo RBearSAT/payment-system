@@ -18,7 +18,6 @@ mod error;
 mod instructions;
 mod settlement;
 mod summary;
-mod throttle;
 mod users;
 
 use std::{

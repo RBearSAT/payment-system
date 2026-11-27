@@ -3,7 +3,7 @@
 //! - `POST /auth/sign-in` (any caller): is this name and password right? Answers who they
 //!   are (name, role), or `null`. Disabled users and unknown names get `null` too, after
 //!   the same argon2 check, so the time taken doesn't tell them apart. Too many attempts
-//!   get 429 without a check (see [`crate::throttle`]): per name and per browser address,
+//!   get 429 without a check (see [`common::throttle`]): per name and per browser address,
 //!   which the web app passes on.
 //! - `POST /auth/password` (any caller): the signed-in person changes their own password,
 //!   giving the current one.
@@ -31,6 +31,7 @@ use axum::{
     routing::{get, post},
 };
 use chrono::{DateTime, Utc};
+use common::throttle::Throttle;
 use common::users::{
     self, MAX_PASSWORD_LEN, NewUser, PasswordChange, PasswordReset, Role, SignInRequest, SignedIn,
     User, UserChange, valid_name,
@@ -42,7 +43,6 @@ use crate::{
     AppState, audit,
     auth::{self, Actor},
     error::AppError,
-    throttle::Throttle,
 };
 
 pub fn routes(state: AppState) -> Router<AppState> {

@@ -12,6 +12,7 @@ members = [
     "services/money-app",
     "services/settlement-app",
     "services/users-app",
+    "services/identity",
 ]
 
 [workspace.package]

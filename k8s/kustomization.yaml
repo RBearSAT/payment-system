@@ -20,6 +20,7 @@ resources:
   - money-app.yaml
   - settlement-app.yaml
   - users-app.yaml
+  - identity.yaml
   - ingress.yaml
   - https-redirect.yaml
   - traefik-backend-tls.yaml
@@ -47,6 +48,10 @@ secretGenerator:
   - name: users-keys
     envs:
       - users-keys.env
+  # From `identity keygen` (identity-keys.env.example).
+  - name: identity-keys
+    envs:
+      - identity-keys.env
   # TLS certificates (certs/, git-ignored): `settlement-app certgen k8s/certs`.
   - name: broker-tls
     files:
@@ -85,6 +90,10 @@ secretGenerator:
     files:
       - certs/users-app.crt
       - certs/users-app.key
+  - name: identity-tls
+    files:
+      - certs/identity.crt
+      - certs/identity.key
 
 configMapGenerator:
   # The private CA's certificate (public): everyone that connects checks against it.

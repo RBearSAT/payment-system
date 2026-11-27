@@ -13,7 +13,7 @@ Postgres with verify-full, Postgres refusing plain connections), and checks that
 account numbers never appear outside the transaction files.
 
 Needs Python 3.9+ (standard library only), Docker and cargo. Exits 0 when every check
-passes. Ports: Postgres on $REGRESSION_DB_PORT (55433), the services on 18181 and 13100-13105.
+passes. Ports: Postgres on $REGRESSION_DB_PORT (55433), the services on 18181 and 13100-13111.
 """
 
 import argparse
@@ -21,6 +21,7 @@ import base64
 import secrets
 import csv
 import datetime
+import html
 import http.client
 import io
 import json
@@ -54,7 +55,8 @@ TODAY = datetime.datetime.now(datetime.timezone.utc).date()
 FAR = TODAY.year + 4
 LAST_MONTH = (TODAY.year, TODAY.month - 1) if TODAY.month > 1 else (TODAY.year - 1, 12)
 P = dict(broker=18181, money=13100, payments=13101, transfers=13102, accounts=13103,
-         settlement=13104, wrongkey=13105, othercak=13106, tlsapp=13107, tlshub=13108, users=13109)
+         settlement=13104, wrongkey=13105, othercak=13106, tlsapp=13107, tlshub=13108, users=13109,
+         identity=13110, identity2=13111)
 # Served over HTTPS (our CA), like every hop in Kubernetes: the Broker, and one web app.
 TLS_PORTS = (P["broker"], P["tlsapp"])
 
@@ -1553,6 +1555,287 @@ def web_tests(R):
     check("hub payment counts match the Broker", m and int(m.group(1)) == comp, f"{m and m.group(1)} vs {comp}")
 
 
+def ident(method, path, form=None, cookie=None, headers=None, port=None, body=None):
+    """A request to Identity: (status, headers (lower-cased), text). No Basic sign-in."""
+    h = dict(headers or {})
+    if cookie:
+        h["cookie"] = f"__Host-session={cookie}"
+    data = None
+    if form is not None:
+        data = urllib.parse.urlencode(form, encoding="utf-8").encode()
+        h["content-type"] = "application/x-www-form-urlencoded"
+    elif body is not None:
+        data = json.dumps(body).encode()
+        h["content-type"] = "application/json"
+    c = http.client.HTTPConnection("127.0.0.1", port or P["identity"], timeout=30)
+    c.request(method, path, body=data, headers=h)
+    r = c.getresponse()
+    # Pages are compared as text: undo the HTML escaping (don&#39;t -> don't).
+    out = r.status, {k.lower(): v for k, v in r.getheaders()}, html.unescape(r.read().decode("utf-8", "replace"))
+    c.close()
+    bodies.append(out[2])
+    return out
+
+
+def notice_in(page):
+    m = re.search(r'class="notice[^"]*"[^>]*>([^<]*)<', page)
+    return m.group(1) if m else ""
+
+
+def session_of(hdrs):
+    """The token in a Set-Cookie for the session, or None."""
+    m = re.match(r"__Host-session=([A-Za-z0-9_-]+);", hdrs.get("set-cookie", ""))
+    return m.group(1) if m else None
+
+
+def identity_cmd(args, env, stdin=None):
+    e = dict(os.environ, RUST_LOG="info", **env)
+    return subprocess.run([os.path.join(BIN, "identity" + EXE)] + args, env=e, input=stdin,
+                          capture_output=True, text=True, encoding="utf-8", timeout=120)
+
+
+def ipsql(sql):
+    """psql as the admin, in Identity's database."""
+    out = subprocess.run(["docker", "exec", DB_CONTAINER, "psql", "-U", "payments", "identity",
+                          "-tAc", sql], capture_output=True, text=True, encoding="utf-8")
+    if out.returncode != 0:
+        raise RuntimeError(out.stderr)
+    return out.stdout.strip()
+
+
+def identity_tests():
+    start("Identity: database and keys")
+    out = identity_cmd(["keygen"], {})
+    keys = {}
+    for line in out.stdout.splitlines():
+        if "=" in line and not line.startswith("#"):
+            k, v = line.split("=", 1)
+            keys[k] = v
+    check("`identity keygen` prints a signing key, public key, check token and DB password",
+          set(keys) == {"IDENTITY_SIGNING_KEY", "IDENTITY_PUBLIC_KEY", "SESSION_CHECK_TOKEN",
+                        "IDENTITY_DB_PASSWORD"}, str(sorted(keys)))
+    pw = keys["IDENTITY_DB_PASSWORD"]
+    out = identity_cmd(["migrate"], dict(DATABASE_URL=ADMIN_URL, IDENTITY_DB_PASSWORD=pw))
+    log = out.stdout + out.stderr
+    check("`identity migrate` creates its database and role", out.returncode == 0 and
+          "database identity created" in log and "role identity created" in log, log[-400:])
+    copied = int(ipsql("SELECT count(*) FROM users"))
+    in_broker = int(psql("SELECT count(*) FROM users"))
+    check("... and copies every user from the Broker's database", copied == in_broker and copied >= 3,
+          f"{copied} vs {in_broker}")
+    same = psql("SELECT string_agg(name || role || active || password_hash, ',' ORDER BY name) FROM users")
+    check("... with their roles, status and password hashes as they are",
+          same == ipsql("SELECT string_agg(name || role || active || password_hash, ',' ORDER BY name) FROM users"))
+    out = identity_cmd(["migrate"], dict(DATABASE_URL=ADMIN_URL, IDENTITY_DB_PASSWORD=pw))
+    log = out.stdout + out.stderr
+    check("running it again changes nothing", out.returncode == 0 and "role identity updated" in log
+          and f"0 added or updated, {copied} already current" in log, log[-300:])
+    id_url = (ADMIN_URL.replace("postgres://payments:regress@", f"postgres://identity:{pw}@")
+              .replace("/payments?", "/identity?"))
+    env = dict(DATABASE_URL=id_url, PORT=str(P["identity"]), IDENTITY_SIGNING_KEY=keys["IDENTITY_SIGNING_KEY"],
+               SESSION_CHECK_TOKEN=keys["SESSION_CHECK_TOKEN"], RETURN_PREFIXES="/identity/,/money/")
+
+    def as_role(user, password, db, sql):
+        return subprocess.run(["docker", "exec", "-e", f"PGPASSWORD={password}", DB_CONTAINER, "psql",
+                               f"host=127.0.0.1 user={user} dbname={db} sslmode=require", "-tAc", sql],
+                              capture_output=True, text=True, encoding="utf-8")
+    r = as_role("identity", pw, "identity", "DELETE FROM users")
+    check("the identity role can't delete users", r.returncode != 0 and "permission denied" in r.stderr, r.stderr[-120:])
+    r = as_role("identity", pw, "identity", "UPDATE audit_log SET actor = 'x'")
+    check("... or rewrite its audit log", r.returncode != 0 and "permission denied" in r.stderr, r.stderr[-120:])
+    r = as_role("identity", pw, "payments", "SELECT 1")
+    check("... or connect to the Broker's database", r.returncode != 0, r.stderr[-120:])
+    r = as_role("broker", BROKER_DB_PASSWORD, "identity", "SELECT 1")
+    check("the broker role can't connect to Identity's", r.returncode != 0, r.stderr[-120:])
+    out = identity_cmd(["add-admin", "ida"], dict(DATABASE_URL=id_url), stdin="identity-admin-pass-0123\n")
+    check("`identity add-admin` creates an admin", out.returncode == 0 and "ida is an admin" in out.stderr,
+          (out.stdout + out.stderr)[-200:])
+
+    launch("identity", "identity", env)
+    check("Identity starts as the identity role", wait_up(P["identity"]))
+
+    start("Identity: sign-in")
+    alice_pw = base64.b64decode(WEB_AUTH.split()[1]).decode().split(":", 1)[1]
+    s, h, _ = ident("GET", "/identity/account")
+    check("a page without a session sends the browser to sign in, and back after",
+          s in (302, 303, 307) and h.get("location") == "/identity/sign-in?return=/identity/account",
+          f"{s} {h.get('location')}")
+    s, _, page = ident("GET", "/identity/sign-in?return=/money/payments")
+    check("the sign-in page remembers where to go back to",
+          s == 200 and 'name="return" value="/money/payments"' in page, str(s))
+    s, h, page = ident("POST", "/identity/sign-in", form={"name": "alice", "password": "wrong-" + alice_pw,
+                                                          "return": "/money/payments"})
+    check("a wrong password: no session", s == 401 and "set-cookie" not in h and "don't match" in page, str(s))
+    s, h, page = ident("POST", "/identity/sign-in", form={"name": "nobody-at-all", "password": alice_pw})
+    check("an unknown name gets the same answer", s == 401 and "set-cookie" not in h and "don't match" in page)
+    s, h, _ = ident("POST", "/identity/sign-in", form={"name": "alice", "password": alice_pw,
+                                                       "return": "/money/payments?status=pending"},
+                    headers={"user-agent": "regression-browser", "sec-fetch-site": "same-origin"})
+    cookie = h.get("set-cookie", "")
+    alice = session_of(h)
+    check("a copied user signs in with their old password", s == 303 and alice is not None, f"{s} {cookie}")
+    check("... and goes back where they were", h.get("location") == "/money/payments?status=pending",
+          h.get("location"))
+    check("the cookie is __Host-, Secure, HttpOnly, SameSite=Strict, Path=/, no Domain or Max-Age",
+          all(p in cookie for p in ("Path=/", "Secure", "HttpOnly", "SameSite=Strict"))
+          and "Domain" not in cookie and "Max-Age" not in cookie, cookie)
+    check("the session table holds the token's SHA-256, not the token",
+          ipsql(f"SELECT count(*) FROM sessions WHERE token_hash = sha256(convert_to('{alice}', 'UTF8'))") == "1"
+          and ipsql(f"SELECT count(*) FROM sessions WHERE encode(token_hash, 'escape') LIKE '%{alice[:20]}%'") == "0")
+    check("the sign-in is in Identity's audit log",
+          ipsql("SELECT count(*) FROM audit_log WHERE actor = 'alice' AND action = 'session.start'") == "1")
+    for bad in ("https://evil.example/", "//evil.example/", "/\\evil.example", "/payments-elsewhere"):
+        s, h, _ = ident("POST", "/identity/sign-in", form={"name": "ida", "password": "identity-admin-pass-0123",
+                                                           "return": bad})
+        check(f"return={bad!r} is ignored: back to the account page",
+              s == 303 and h.get("location") == "/identity/account", f"{s} {h.get('location')}")
+    s, h, _ = ident("GET", "/identity/sign-in?return=/money/x", cookie=alice)
+    check("already signed in: the sign-in page carries straight on", s in (302, 303) and h.get("location") == "/money/x",
+          f"{s} {h.get('location')}")
+    s, _, page = ident("GET", "/identity/account", cookie=alice)
+    check("the account page knows who you are", s == 200 and "<strong>alice</strong>" in page
+          and "regression-browser" in page, str(s))
+    s, _, _ = ident("POST", "/identity/sign-in", form={"name": "alice", "password": alice_pw},
+                    headers={"sec-fetch-site": "cross-site"})
+    check("a sign-in form sent from another site is refused (403)", s == 403, str(s))
+    s, _, _ = ident("POST", "/identity/account/sign-out-everywhere", cookie=alice,
+                    headers={"sec-fetch-site": "same-site"})
+    check("... and so is any form from another app on the same site (403)", s == 403, str(s))
+
+    start("Identity: checking a session")
+    tok = keys["SESSION_CHECK_TOKEN"]
+    auth = {"authorization": f"Bearer {tok}"}
+    s, _, _ = ident("POST", "/internal/sessions/validate", body={"session": alice})
+    check("a check without SESSION_CHECK_TOKEN is refused (401)", s == 401, str(s))
+    s, _, _ = ident("POST", "/internal/sessions/validate", body={"session": alice},
+                    headers={"authorization": "Bearer " + "x" * 43})
+    check("... and with the wrong one (401)", s == 401, str(s))
+    s, _, text = ident("POST", "/internal/sessions/validate", body={"session": alice}, headers=auth)
+    js = json.loads(text) if s == 200 else {}
+    check("a good session: who, role, when it ends, and an identity token",
+          s == 200 and js.get("user") == "alice" and js.get("role") == "admin" and js.get("expires_at")
+          and js.get("token", "").startswith("v4.public."), f"{s} {text[:200]}")
+    for label, session in (("an unknown token", "A" * 43), ("garbage", "not-a-token"), ("nothing", "")):
+        s, _, _ = ident("POST", "/internal/sessions/validate", body={"session": session}, headers=auth)
+        check(f"{label} isn't a session (401)", s == 401, str(s))
+
+    start("Identity: 20 minutes since the last activity")
+    sid = ipsql(f"SELECT id FROM sessions WHERE token_hash = sha256(convert_to('{alice}', 'UTF8'))")
+    ipsql(f"UPDATE sessions SET last_seen_at = now() - interval '5 minutes', "
+          f"expires_at = now() + interval '15 minutes' WHERE id = {sid}")
+    ident("POST", "/internal/sessions/validate", body={"session": alice}, headers=auth)
+    left = float(ipsql(f"SELECT extract(epoch FROM expires_at - now()) FROM sessions WHERE id = {sid}"))
+    check("using a session moves its end to 20 minutes from now", 1180 < left <= 1200, str(left))
+    ipsql(f"UPDATE sessions SET last_seen_at = now() - interval '10 seconds', "
+          f"expires_at = now() + interval '5 minutes' WHERE id = {sid}")
+    ident("POST", "/internal/sessions/validate", body={"session": alice}, headers=auth)
+    left = float(ipsql(f"SELECT extract(epoch FROM expires_at - now()) FROM sessions WHERE id = {sid}"))
+    check("... but writes at most once a minute", left < 301, str(left))
+    ipsql(f"UPDATE sessions SET last_seen_at = now() - interval '21 minutes', "
+          f"expires_at = now() - interval '1 minute' WHERE id = {sid}")
+    s, _, _ = ident("POST", "/internal/sessions/validate", body={"session": alice}, headers=auth)
+    check("20 minutes idle: the session is over (401)", s == 401, str(s))
+    s, h, _ = ident("GET", "/identity/users", cookie=alice)
+    check("... and its pages send the browser to sign in again",
+          s in (302, 303) and h.get("location", "").startswith("/identity/sign-in?return=/identity/users"),
+          f"{s} {h.get('location')}")
+    s, h, _ = ident("POST", "/identity/account/password", cookie=alice,
+                    form={"current_password": alice_pw, "new_password": "x" * 20, "confirm_password": "x" * 20})
+    check("a form sent after it ended isn't carried out: back to its page, once signed in",
+          s in (302, 303) and h.get("location") == "/identity/sign-in?return=/identity/account&expired=1",
+          f"{s} {h.get('location')}")
+    s, _, page = ident("GET", "/identity/sign-in?return=/identity/account&expired=1")
+    check("... with a notice saying so", "wasn't done" in page)
+
+    start("Identity: signing out, roles, disabled users")
+
+    def sign_in(name, password):
+        s, h, _ = ident("POST", "/identity/sign-in", form={"name": name, "password": password})
+        return session_of(h)
+
+    def good(session):
+        return ident("POST", "/internal/sessions/validate", body={"session": session}, headers=auth)[0] == 200
+
+    alice = sign_in("alice", alice_pw)
+    s, h, _ = ident("POST", "/identity/sign-out", cookie=alice)
+    check("sign out: back to sign-in, cookie cleared",
+          s == 303 and "signed_out=1" in h.get("location", "") and "Max-Age=0" in h.get("set-cookie", ""),
+          f"{s} {h}")
+    check("... and the session is over", not good(alice))
+    bob = sign_in("bob", BOB_PW)
+    check("bob (role user) signs in", bob is not None and good(bob))
+    s, _, _ = ident("GET", "/identity/users", cookie=bob)
+    check("... but isn't let in to the users page (403)", s == 403, str(s))
+    alice = sign_in("alice", alice_pw)
+    s, _, page = ident("GET", "/identity/users", cookie=alice)
+    check("an admin sees every user", s == 200 and ">bob<" in page and ">ida<" in page, str(s))
+    bob_id = ipsql("SELECT id FROM users WHERE name = 'bob'")
+    s, h, _ = ident("POST", f"/identity/users/{bob_id}", cookie=alice, form={"to": "disable"})
+    check("an admin disables bob", s == 303 and "done=changed" in h.get("location", ""), f"{s} {h.get('location')}")
+    check("... and his session ends at once", not good(bob))
+    check("... and he can't sign in", sign_in("bob", BOB_PW) is None)
+    s, _, _ = ident("POST", f"/identity/users/{bob_id}", cookie=alice, form={"to": "enable"})
+    bob = sign_in("bob", BOB_PW)
+    check("re-enabled, he signs in again", s == 303 and bob is not None and good(bob))
+    alice_id = ipsql("SELECT id FROM users WHERE name = 'alice'")
+    s, _, page = ident("POST", f"/identity/users/{alice_id}", cookie=alice, form={"to": "disable"})
+    check("an admin can't disable themselves", s == 200 and "can't disable yourself" in page, str(s))
+    check("Identity logs each change",
+          ipsql("SELECT count(*) FROM audit_log WHERE actor = 'alice' AND action = 'user.change'") == "2")
+
+    start("Identity: changing your password ends your other sessions")
+    second = sign_in("bob", BOB_PW)
+    new_pw = secrets.token_urlsafe(18)
+    s, h, _ = ident("POST", "/identity/account/password", cookie=bob,
+                    form={"current_password": "wrong-" + BOB_PW, "new_password": new_pw, "confirm_password": new_pw})
+    check("the wrong current password changes nothing", s == 200 and good(bob) and good(second), str(s))
+    s, h, page = ident("POST", "/identity/account/password", cookie=bob,
+                       form={"current_password": BOB_PW, "new_password": new_pw, "confirm_password": new_pw})
+    fresh = session_of(h)
+    check("bob changes his password and this browser gets a fresh session",
+          s == 303 and fresh and fresh != bob and good(fresh), f"{s} {notice_in(page)!r}")
+    check("... his other session is over", not good(second))
+    check("... and so is the one he used to change it", not good(bob))
+    check("... the old password no longer works", sign_in("bob", BOB_PW) is None)
+    check("... the new one does", sign_in("bob", new_pw) is not None)
+    s, _, page = ident("GET", "/identity/account", cookie=fresh)
+    other = re.findall(r'/identity/account/sessions/(\d+)/end', page)
+    check("the account page lists his other sessions", s == 200 and len(other) == 1, str(other))
+    s, _, _ = ident("POST", f"/identity/account/sessions/{other[0]}/end", cookie=fresh) if other else (0, 0, 0)
+    check("... and ends one", s == 303 and ident("GET", "/identity/account", cookie=fresh)[2].count(
+        "/identity/account/sessions/") == 0, str(s))
+    s, _, _ = ident("POST", f"/identity/account/sessions/{sid}/end", cookie=fresh)
+    check("ending someone else's session does nothing", ipsql(f"SELECT revoked_at IS NULL FROM sessions WHERE id = {sid}")
+          in ("t", ""), str(s))
+    s, h, _ = ident("POST", "/identity/account/sign-out-everywhere", cookie=fresh)
+    check("sign out everywhere", s == 303 and not good(fresh) and "Max-Age=0" in h.get("set-cookie", ""), str(s))
+
+    start("Identity: the sweep")
+    live = sign_in("ida", "identity-admin-pass-0123")
+    before = int(ipsql("SELECT count(*) FROM sessions"))
+    stale = int(ipsql("SELECT count(*) FROM sessions s JOIN users u ON u.id = s.user_id WHERE "
+                      "s.expires_at <= now() OR s.revoked_at IS NOT NULL OR NOT u.active "
+                      "OR s.created_at < u.password_changed_at"))
+    env2 = dict(env, PORT=str(P["identity2"]))
+    launch("identity2", "identity", env2)  # a second replica: it sweeps at start-up
+    check("a second Identity starts", wait_up(P["identity2"]))
+    after = int(ipsql("SELECT count(*) FROM sessions"))
+    check("it sweeps expired and stale sessions away at start-up",
+          stale > 0 and after == before - stale, f"{before} - {stale} -> {after}")
+    check("... and keeps the good ones", good(live))
+    log = re.sub(r"\[[0-9;]*m", "", open(os.path.join(WORK, "identity2.log"), encoding="utf-8", errors="replace").read())
+    check("... and logs how many", f"removed={stale}" in log, log[-300:])
+    s, _, _ = ident("POST", "/internal/sessions/validate", body={"session": live}, headers=auth, port=P["identity2"])
+    check("either replica checks the same sessions", s == 200, str(s))
+
+    start("Identity: sign-in limits")
+    for _ in range(5):
+        ident("POST", "/identity/sign-in", form={"name": "ida", "password": "not-it-at-all-0123"})
+    s, _, page = ident("POST", "/identity/sign-in", form={"name": "ida", "password": "identity-admin-pass-0123"})
+    check("five wrong passwords: the sixth try waits, even if right (429)",
+          s == 429 and "Too many sign-in attempts" in page, str(s))
+
+
 def leak_tests(outbox):
     start("No plain numbers outside the files")
     dump = subprocess.run(["docker", "exec", DB_CONTAINER, "pg_dump", "-U", "payments", "payments"],
@@ -1623,6 +1906,7 @@ def main():
         database_tests(keys)
         audit_tests(R)
         web_tests(R)
+        identity_tests()
         leak_tests(outbox)
     except Exception as e:  # report and stop, don't hang
         import traceback

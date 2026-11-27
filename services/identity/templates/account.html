@@ -1,0 +1,64 @@
+{% extends "layout.html" %}
+
+{% block title %}Your account{% endblock %}
+
+{% block nav %}{% include "signed_in_nav.html" %}{% endblock %}
+
+{% block content %}
+<h1>Your account</h1>
+<p class="muted">Signed in as <strong>{{ me }}</strong> ({{ role }}). This session ends at {{ expires }} UTC unless you keep using it: 20 minutes after your last click.</p>
+
+{% if let Some(n) = notice %}
+  <p class="notice{% if n.is_error %} error{% endif %}" role="status">{{ n.text }}</p>
+{% endif %}
+
+<section class="card flush">
+  <h2 class="card-title">Where you're signed in</h2>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr><th>Started (UTC)</th><th>Last used (UTC)</th><th>From</th><th>Browser</th><th><span class="sr-only">Actions</span></th></tr>
+      </thead>
+      <tbody>
+        {% for s in sessions %}
+          <tr>
+            <td class="nowrap">{{ s.started }}</td>
+            <td class="nowrap">{{ s.last_seen }}</td>
+            <td>{{ s.from }}</td>
+            <td class="muted">{{ s.browser }}</td>
+            <td>
+              {% if s.current %}
+                <span class="muted">this browser</span>
+              {% else %}
+                <form method="post" action="/identity/account/sessions/{{ s.id }}/end" class="inline-form">
+                  <button class="small danger">End</button>
+                </form>
+              {% endif %}
+            </td>
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  <form method="post" action="/identity/account/sign-out-everywhere" class="inline-form">
+    <button class="small danger">Sign out everywhere</button>
+  </form>
+</section>
+
+<section class="card">
+  <h2 class="card-title">Change your password</h2>
+  <p class="muted">Your other sessions end when it changes.</p>
+  <form method="post" action="/identity/account/password" class="form-grid" autocomplete="off">
+    <label>Current password
+      <input type="password" name="current_password" required autocomplete="current-password">
+    </label>
+    <label>New password <span class="hint">at least {{ min_len }} characters; not a common password or your name</span>
+      <input type="password" name="new_password" minlength="{{ min_len }}" maxlength="256" required autocomplete="new-password">
+    </label>
+    <label>New password again
+      <input type="password" name="confirm_password" minlength="{{ min_len }}" maxlength="256" required autocomplete="new-password">
+    </label>
+    <div class="wide"><button type="submit">Change password</button></div>
+  </form>
+</section>
+{% endblock %}
