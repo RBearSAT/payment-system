@@ -6,6 +6,9 @@ on:
   push:
     branches: [main]
   pull_request:
+  # Mondays 06:00 UTC: catches new advisories (see `audit`) between changes.
+  schedule:
+    - cron: "0 6 * * 1"
 
 jobs:
   check:
@@ -32,8 +35,23 @@ jobs:
       - name: Tests
         run: cargo test --workspace --locked
 
+  # Known security advisories (RustSec) for every crate in Cargo.lock. Fails on a
+  # vulnerability; "unmaintained" notices (chrono, basic-toml today) are shown but don't
+  # fail. Runs on a schedule too, since new advisories appear without any change here.
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+
+      - name: cargo audit
+        run: cargo audit
+
   # The end-to-end regression test (tests/regression.py): a throwaway Postgres container,
-  # every service and fresh keys, about 220 checks. Runs alongside `check`.
+  # every service and fresh keys, about 300 checks. Runs alongside `check`.
   regression:
     runs-on: ubuntu-latest
     steps:
