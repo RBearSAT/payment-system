@@ -1,17 +1,19 @@
 //! Plumbing every service needs, so each `main` only has to describe its routes.
 
-use std::{env, net::SocketAddr};
+use std::{env, net::SocketAddr, time::Duration};
 
 use axum::{
     Router,
     http::{
-        HeaderName, HeaderValue,
+        HeaderName, HeaderValue, StatusCode,
         header::{
-            CONTENT_SECURITY_POLICY, REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
+            CONTENT_SECURITY_POLICY, REFERRER_POLICY, STRICT_TRANSPORT_SECURITY,
+            X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
         },
     },
 };
-use tower_http::{set_header::SetResponseHeaderLayer, trace::TraceLayer};
+use hyper_util::rt::TokioExecutor;
+use tower_http::{set_header::SetResponseHeaderLayer, timeout::TimeoutLayer, trace::TraceLayer};
 use tracing_subscriber::EnvFilter;
 
 /// The system's version (all crates share the workspace version).
@@ -45,6 +47,10 @@ pub fn port_from_env(default: u16) -> u16 {
 pub fn security_headers<S: Clone + Send + Sync + 'static>(router: Router<S>) -> Router<S> {
     router
         .layer(header(X_CONTENT_TYPE_OPTIONS, "nosniff"))
+        // Once a browser has seen an app over HTTPS, it uses only HTTPS for that host for a
+        // year, without first trying plain HTTP. Browsers ignore this header on plain HTTP
+        // (Compose), so it's safe to always send.
+        .layer(header(STRICT_TRANSPORT_SECURITY, "max-age=31536000"))
         .layer(header(X_FRAME_OPTIONS, "DENY"))
         .layer(header(REFERRER_POLICY, "same-origin"))
         .layer(header(
@@ -94,37 +100,55 @@ pub fn install_crypto() {
 /// serves HTTPS only; the Broker always runs this way outside `cargo run`.
 pub async fn serve(router: Router, port: u16) -> anyhow::Result<()> {
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
-    let app = router.layer(TraceLayer::new_for_http());
+    let app = router
+        // A request (headers and body) that isn't answered in time gets 408, so a slow or
+        // stalled client can't hold a handler open.
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            REQUEST_TIMEOUT,
+        ))
+        .layer(TraceLayer::new_for_http())
+        .into_make_service();
+    let handle = axum_server::Handle::<SocketAddr>::new();
+    tokio::spawn({
+        let handle = handle.clone();
+        async move {
+            shutdown_signal().await;
+            handle.graceful_shutdown(Some(Duration::from_secs(10)));
+        }
+    });
     match (env::var("TLS_CERT"), env::var("TLS_KEY")) {
         (Ok(cert), Ok(key)) => {
             install_crypto();
             let config = axum_server::tls_rustls::RustlsConfig::from_pem_file(&cert, &key)
                 .await
                 .map_err(|e| anyhow::anyhow!("can't load TLS_CERT {cert} / TLS_KEY {key}: {e}"))?;
-            let handle = axum_server::Handle::<SocketAddr>::new();
-            tokio::spawn({
-                let handle = handle.clone();
-                async move {
-                    shutdown_signal().await;
-                    handle.graceful_shutdown(Some(std::time::Duration::from_secs(10)));
-                }
-            });
+            // The TLS handshake has its own 10-second limit (axum-server's default).
+            let mut server = axum_server::bind_rustls(addr, config).handle(handle);
+            limit_slow_clients(server.http_builder());
             tracing::info!("listening on https://{addr}");
-            axum_server::bind_rustls(addr, config)
-                .handle(handle)
-                .serve(app.into_make_service())
-                .await?;
+            server.serve(app).await?;
         }
         (Err(_), Err(_)) => {
-            let listener = tokio::net::TcpListener::bind(addr).await?;
+            let mut server = axum_server::bind(addr).handle(handle);
+            limit_slow_clients(server.http_builder());
             tracing::info!("listening on http://{addr}");
-            axum::serve(listener, app)
-                .with_graceful_shutdown(shutdown_signal())
-                .await?;
+            server.serve(app).await?;
         }
         _ => anyhow::bail!("set both TLS_CERT and TLS_KEY, or neither"),
     }
     Ok(())
+}
+
+/// How long a client has to send its request headers. Without a limit, a client that
+/// trickles them in (a "slowloris") holds a connection open for as long as it likes.
+pub const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a whole request may take, body and handler included.
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn limit_slow_clients(builder: &mut hyper_util::server::conn::auto::Builder<TokioExecutor>) {
+    // axum-server installs the timer this needs, but turns the limit off by default.
+    builder.http1().header_read_timeout(Some(HEADER_TIMEOUT));
 }
 
 /// Ctrl+C locally, SIGTERM from `docker stop` or Kubernetes.
