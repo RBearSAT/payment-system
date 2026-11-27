@@ -105,12 +105,16 @@ fn build_client(https: bool) -> anyhow::Result<reqwest::Client> {
 /// A request for a host a function had before the Bank (payments.localhost, say): to its
 /// path on the Bank. Only the function's home page: its old paths were different.
 async fn old_hosts(State(s): State<AppState>, request: Request, next: Next) -> Response {
+    // HTTP/1.1 names the host in the Host header; HTTP/2 (what Traefik speaks to us over
+    // TLS) in the request's authority, with no Host header at all.
     let host = request
         .headers()
         .get(header::HOST)
         .and_then(|h| h.to_str().ok())
-        .unwrap_or_default();
-    if let (Some(public), Some(f)) = (&s.public_url, s.functions.moved_from(host)) {
+        .or_else(|| request.uri().host())
+        .unwrap_or_default()
+        .to_string();
+    if let (Some(public), Some(f)) = (&s.public_url, s.functions.moved_from(&host)) {
         return Redirect::permanent(&format!("{public}{}", f.prefix)).into_response();
     }
     next.run(request).await
