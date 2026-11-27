@@ -14,7 +14,7 @@ static APP: AppInfo = AppInfo {
         label: "Accounts",
         href: "/",
     }],
-    uses_app_token: true,
+    broker_token: "APP_TOKEN",
 };
 
 #[tokio::main]

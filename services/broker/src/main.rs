@@ -129,7 +129,11 @@ async fn main() -> anyhow::Result<()> {
     let router = Router::new()
         .route("/health", get(|| async { "ok" }))
         .route("/health/db", get(health_db))
-        .route("/status", get(status))
+        // Identity and database details: for callers with a token, not anyone who can
+        // reach the port.
+        .merge(Router::new().route("/status", get(status)).route_layer(
+            axum::middleware::from_fn_with_state(state.clone(), auth::any_caller),
+        ))
         .merge(instructions::routes(state.clone()))
         .merge(accounts::routes(state.clone()))
         .merge(summary::routes(state.clone()))
@@ -150,6 +154,16 @@ async fn health_db(State(s): State<AppState>) -> StatusCode {
     }
 }
 
+/// A short, safe description of why the database check failed.
+fn database_problem(e: &sqlx::Error) -> &'static str {
+    match e {
+        sqlx::Error::PoolTimedOut | sqlx::Error::Io(_) => "the database isn't answering",
+        sqlx::Error::Tls(_) => "the database's TLS connection failed",
+        sqlx::Error::Database(_) => "the database refused the check",
+        _ => "the database check failed",
+    }
+}
+
 /// The Broker's identity and a live database check. Always 200: a database problem
 /// is reported in the body, so callers can tell "Broker down" from "database down".
 async fn status(State(s): State<AppState>) -> Json<BrokerStatus> {
@@ -167,13 +181,15 @@ async fn status(State(s): State<AppState>) -> Json<BrokerStatus> {
             error: None,
         },
         Err(e) => {
+            // The full error (it can name hosts, users and certificate problems) goes to
+            // the log only; callers get its kind.
             tracing::warn!("database check failed: {e}");
             DatabaseStatus {
                 connected: false,
                 target: s.db_target.to_string(),
                 latency_ms: None,
                 server_version: None,
-                error: Some(e.to_string()),
+                error: Some(database_problem(&e).into()),
             }
         }
     };

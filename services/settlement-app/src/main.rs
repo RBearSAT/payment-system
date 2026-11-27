@@ -31,7 +31,7 @@ static APP: AppInfo = AppInfo {
         label: "Settlement",
         href: "/",
     }],
-    uses_app_token: false,
+    broker_token: "SETTLEMENT_TOKEN",
 };
 
 #[tokio::main]

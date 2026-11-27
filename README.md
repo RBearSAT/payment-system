@@ -208,7 +208,8 @@ private key means the stored numbers can't be decrypted again: keep a copy safe.
   can mark an instruction completed or failed, and it can't open accounts or create or
   cancel instructions.
 - Anything else that can reach the Broker gets 401; only `/health`, `/health/db` and
-  `/status` answer without a token. Rules: `services/broker/src/auth.rs`.
+  answer without a token (`/status`, with the Broker's version, host and database details,
+  needs one of the two). Rules: `services/broker/src/auth.rs`.
 
 ### TLS
 
@@ -344,7 +345,7 @@ BROKER_URL=https://localhost:8080 BROKER_CA=certs/ca.crt PORT=3001 cargo run -p 
 
 ```bash
 cargo test --workspace         # unit tests (CI runs these, plus fmt and clippy)
-python tests/regression.py     # end-to-end regression: about 280 checks, a few minutes (CI runs it too)
+python tests/regression.py     # end-to-end regression: about 300 checks, a few minutes (CI runs it too)
 ```
 
 The regression test needs Docker, cargo and Python 3.9+ (no packages). It builds the
@@ -405,7 +406,7 @@ Without the right one: 401 (none or unknown) or 403 (the other token).
 |---|---|---|---|
 | GET | `/health` | none | Process is up (liveness and readiness probes) |
 | GET | `/health/db` | none | 200 if the database answers, 503 if not |
-| GET | `/status` | none | Broker identity plus a live database check (JSON; always 200) |
+| GET | `/status` | either | Broker identity plus a live database check (JSON; always 200; the database error is only its kind, the details are in the Broker's log) |
 | POST | `/instructions` | app | Create an instruction (body above); 201 |
 | GET | `/instructions` | app, settlement | List, newest first. Optional `?kind=`, `?status=`, `?limit=` (1–200, default 50) |
 | GET | `/instructions/{id}` | app, settlement | Fetch one |
