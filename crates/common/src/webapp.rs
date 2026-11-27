@@ -5,9 +5,10 @@
 //! stylesheet, `/health`, error pages and security headers. Each app passes in its own
 //! pages as a [`Router<AppContext>`] when it calls [`run`].
 //!
-//! Every page needs a sign-in (HTTP Basic: `WEB_USERNAME`, default `admin`, and
-//! `WEB_PASSWORD`); only `/health` (for probes and the Money hub) and the stylesheet are
-//! open. Forms only work when sent from the app's own pages: a `POST` from another site
+//! Every page needs a personal sign-in (HTTP Basic, checked by the Broker against its
+//! `users` table, see [`crate::users`]); only `/health` (for probes and the Money hub) and
+//! the stylesheet are open. Who signed in goes to the Broker with each call, for its audit
+//! log, and everyone can change their own password at `/password`. Forms only work when sent from the app's own pages: a `POST` from another site
 //! is refused (see [`is_cross_origin`]), so a page elsewhere can't use a signed-in
 //! browser to create payments or write files.
 //!
@@ -26,7 +27,7 @@ use std::{
 use askama::Template;
 use axum::{
     Json, Router,
-    extract::{Request, State},
+    extract::{Form, Request, State},
     http::{
         HeaderMap, Method, StatusCode,
         header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, HOST, ORIGIN, WWW_AUTHENTICATE},
@@ -37,11 +38,13 @@ use axum::{
 };
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use serde::Serialize;
+use tracing::Instrument;
 use zeroize::Zeroizing;
 
 use crate::{
     broker::{BrokerClient, BrokerError, BrokerStatus},
-    server::{self, VERSION, secrets_match},
+    server::{self, VERSION},
+    users::{self, PasswordChange, Role, SignIns},
 };
 
 /// What makes each web app different.
@@ -54,8 +57,11 @@ pub struct AppInfo {
     /// The app's own header links ("Connectivity" is always added after them).
     pub nav: &'static [NavLink],
     /// The setting holding this app's Broker token, sent on every call (including the
-    /// connectivity check): `APP_TOKEN` for most apps, `SETTLEMENT_TOKEN` for Settlement.
+    /// connectivity check): `APP_TOKEN` for most apps, `SETTLEMENT_TOKEN` for Settlement,
+    /// `ADMIN_TOKEN` for Users.
     pub broker_token: &'static str,
+    /// Only admins may sign in (the Users app).
+    pub admins_only: bool,
 }
 
 pub struct NavLink {
@@ -69,6 +75,7 @@ pub struct AppContext {
     pub app: &'static AppInfo,
     pub broker: BrokerClient,
     hostname: Arc<str>,
+    sign_ins: Arc<SignIns>,
 }
 
 /// Set once in `run`, so error pages (which have no request state) can show the header.
@@ -84,15 +91,13 @@ pub fn hub_url() -> &'static str {
 }
 
 /// Start a web app with its own `pages` merged in. Reads BROKER_URL (default
-/// http://localhost:8080), PORT (default 3000), WEB_USERNAME / WEB_PASSWORD (the
-/// sign-in) and, if the app uses it, APP_TOKEN (for the Broker).
+/// http://localhost:8080), PORT (default 3000) and the app's Broker token.
 pub async fn run(app: &'static AppInfo, pages: Router<AppContext>) -> anyhow::Result<()> {
     server::init_tracing();
     CURRENT_APP.set(app).ok();
     if let Ok(url) = env::var("HUB_URL") {
         HUB_URL.set(url).ok();
     }
-    let login = Arc::new(Login::from_env()?);
     let token = env::var(app.broker_token).map_err(|_| {
         anyhow::anyhow!(
             "{} must be set (generate keys with `settlement-app keygen`)",
@@ -107,6 +112,7 @@ pub async fn run(app: &'static AppInfo, pages: Router<AppContext>) -> anyhow::Re
         app,
         broker: BrokerClient::new(&broker_url, token)?,
         hostname: server::hostname().into(),
+        sign_ins: Arc::new(SignIns::default()),
     };
     tracing::info!(
         "{} app starting, using the Broker at {broker_url}",
@@ -118,9 +124,10 @@ pub async fn run(app: &'static AppInfo, pages: Router<AppContext>) -> anyhow::Re
     let signed_in = pages
         .route("/connectivity", get(connectivity))
         .route("/status", get(status_json))
+        .route("/password", get(password_page).post(change_password))
         .fallback(|| async { PageError::NotFound })
         .layer(middleware::from_fn(same_origin_forms))
-        .layer(middleware::from_fn_with_state(login, require_login));
+        .layer(middleware::from_fn_with_state(ctx.clone(), require_login));
     let open = Router::new()
         .route("/health", get(|| async { "ok" }))
         .route("/static/style.css", get(stylesheet));
@@ -186,67 +193,74 @@ impl Notice {
 
 // ---- Sign-in ----
 
-/// The one web sign-in, shared by every app.
-struct Login {
-    username: String,
-    password: Zeroizing<String>,
+/// The name and password in `Authorization: Basic …`. `None` when there's no such header
+/// (a browser's first request, before it asks the user), `Some(None)` when it's garbled.
+#[allow(clippy::type_complexity)]
+fn basic_credentials(headers: &HeaderMap) -> Option<Option<(String, Zeroizing<Vec<u8>>)>> {
+    let encoded = headers
+        .get(AUTHORIZATION)?
+        .to_str()
+        .ok()?
+        .strip_prefix("Basic ")?;
+    let Ok(decoded) = BASE64.decode(encoded.trim()).map(Zeroizing::new) else {
+        return Some(None);
+    };
+    // Only the first colon separates: the password may contain more.
+    let Some(colon) = decoded.iter().position(|&b| b == b':') else {
+        return Some(None);
+    };
+    let Ok(name) = std::str::from_utf8(&decoded[..colon]) else {
+        return Some(None);
+    };
+    Some(Some((
+        name.to_string(),
+        Zeroizing::new(decoded[colon + 1..].to_vec()),
+    )))
 }
 
-/// Shortest `WEB_PASSWORD` accepted (`settlement-app keygen` makes 24 characters).
-const MIN_PASSWORD_LEN: usize = 16;
-
-impl Login {
-    fn from_env() -> anyhow::Result<Self> {
-        let username = env::var("WEB_USERNAME").unwrap_or_else(|_| "admin".into());
-        let password = Zeroizing::new(env::var("WEB_PASSWORD").map_err(|_| {
-            anyhow::anyhow!("WEB_PASSWORD must be set (generate one with `settlement-app keygen`)")
-        })?);
-        Self::new(username.trim(), password.trim())
-    }
-
-    fn new(username: &str, password: &str) -> anyhow::Result<Self> {
-        if username.is_empty() || username.contains(':') {
-            anyhow::bail!("WEB_USERNAME must not be empty or contain ':'");
+async fn require_login(State(ctx): State<AppContext>, request: Request, next: Next) -> Response {
+    let (name, password) = match basic_credentials(request.headers()) {
+        Some(Some(credentials)) => credentials,
+        Some(None) => {
+            tracing::warn!(path = %request.uri().path(), "sign-in refused: garbled");
+            return ask_to_sign_in();
         }
-        if password.chars().count() < MIN_PASSWORD_LEN {
-            anyhow::bail!("WEB_PASSWORD must be at least {MIN_PASSWORD_LEN} characters");
-        }
-        Ok(Self {
-            username: username.into(),
-            password: Zeroizing::new(password.into()),
-        })
+        None => return ask_to_sign_in(),
+    };
+    // A name that isn't valid can't be anyone's: refuse it without asking the Broker, and
+    // never log it as typed.
+    if !users::valid_name(&name) {
+        tracing::warn!(path = %request.uri().path(), "sign-in refused: not a valid name");
+        return ask_to_sign_in();
     }
-
-    /// Whether `Authorization: Basic …` holds the right name and password. `None` when
-    /// there's no such header (a browser's first request, before it asks the user).
-    fn check(&self, headers: &HeaderMap) -> Option<bool> {
-        let encoded = headers
-            .get(AUTHORIZATION)?
-            .to_str()
-            .ok()?
-            .strip_prefix("Basic ")?;
-        let Ok(decoded) = BASE64.decode(encoded.trim()).map(Zeroizing::new) else {
-            return Some(false);
-        };
-        let Some(colon) = decoded.iter().position(|&b| b == b':') else {
-            return Some(false);
-        };
-        let (user, pass) = (&decoded[..colon], &decoded[colon + 1..]);
-        // Check both, always, so the time taken doesn't say which one was wrong.
-        let user_ok = secrets_match(user, self.username.as_bytes());
-        let pass_ok = secrets_match(pass, self.password.as_bytes());
-        Some(user_ok & pass_ok)
+    let Ok(password_text) = std::str::from_utf8(&password) else {
+        return ask_to_sign_in();
+    };
+    let role = match ctx.sign_ins.recall(&name, &password) {
+        Some(role) => role,
+        None => match ctx.broker.sign_in(&name, password_text).await {
+            Ok(Some(who)) => {
+                ctx.sign_ins.remember(&name, &password, who.role);
+                who.role
+            }
+            Ok(None) => {
+                tracing::warn!(path = %request.uri().path(), user = %name, "sign-in refused");
+                return ask_to_sign_in();
+            }
+            // The Broker can't be asked: say so, rather than asking for the password again.
+            Err(e) => return PageError::from(e).into_response(),
+        },
+    };
+    if ctx.app.admins_only && role != Role::Admin {
+        tracing::warn!(user = %name, "refused: only admins may use {}", ctx.app.name);
+        return PageError::AdminsOnly.into_response();
     }
+    // Everything this request does (logs, Broker calls) is done as `name`.
+    let span = tracing::info_span!("signed_in", user = %name);
+    users::act_as(name.into(), next.run(request).instrument(span)).await
 }
 
-async fn require_login(State(login): State<Arc<Login>>, request: Request, next: Next) -> Response {
-    let given = login.check(request.headers());
-    if given == Some(true) {
-        return next.run(request).await;
-    }
-    if given == Some(false) {
-        tracing::warn!(path = %request.uri().path(), "sign-in refused: wrong name or password");
-    }
+fn ask_to_sign_in() -> Response {
     (
         StatusCode::UNAUTHORIZED,
         [(
@@ -256,6 +270,71 @@ async fn require_login(State(login): State<Arc<Login>>, request: Request, next: 
         "Sign in to use the Payment System.",
     )
         .into_response()
+}
+
+// ---- Changing your own password ----
+
+#[derive(Template)]
+#[template(path = "password.html")]
+struct PasswordPage {
+    app: &'static AppInfo,
+    user: String,
+    notice: Option<Notice>,
+    min_len: usize,
+}
+
+#[derive(serde::Deserialize)]
+struct PasswordForm {
+    current_password: String,
+    new_password: String,
+    confirm_password: String,
+}
+
+fn password_view(ctx: &AppContext, notice: Option<Notice>) -> Result<Html<String>, PageError> {
+    render(PasswordPage {
+        app: ctx.app,
+        user: users::acting_user()
+            .map(|u| u.to_string())
+            .unwrap_or_default(),
+        notice,
+        min_len: users::MIN_PASSWORD_LEN,
+    })
+}
+
+async fn password_page(State(ctx): State<AppContext>) -> Result<Html<String>, PageError> {
+    password_view(&ctx, None)
+}
+
+async fn change_password(
+    State(ctx): State<AppContext>,
+    Form(form): Form<PasswordForm>,
+) -> Result<Html<String>, PageError> {
+    let refuse = |msg: String| password_view(&ctx, Some(Notice::error(capitalize(&msg))));
+    if form.new_password != form.confirm_password {
+        return refuse("the new password and its confirmation don't match".into());
+    }
+    if let Err(msg) = users::check_new_password(&form.new_password) {
+        return refuse(msg);
+    }
+    let change = PasswordChange {
+        current_password: form.current_password,
+        new_password: form.new_password,
+    };
+    match ctx.broker.change_password(&change).await {
+        Ok(()) => {
+            if let Some(user) = users::acting_user() {
+                ctx.sign_ins.forget(&user);
+            }
+            password_view(
+                &ctx,
+                Some(Notice::info(
+                    "Password changed. Your browser will ask you to sign in again: use the new one.",
+                )),
+            )
+        }
+        Err(BrokerError::Rejected(msg)) => refuse(msg),
+        Err(e) => Err(e.into()),
+    }
 }
 
 // ---- Cross-site forms ----
@@ -313,6 +392,8 @@ pub enum PageError {
     BadRequest(String),
     /// A form sent from another site.
     Forbidden,
+    /// Signed in, but this app is for admins only.
+    AdminsOnly,
     /// The Broker couldn't be reached or failed.
     Unavailable(String),
     Internal,
@@ -346,6 +427,12 @@ impl IntoResponse for PageError {
                 "That page or record doesn't exist.".to_string(),
             ),
             PageError::BadRequest(msg) => (StatusCode::BAD_REQUEST, "Can't do that", msg),
+            PageError::AdminsOnly => (
+                StatusCode::FORBIDDEN,
+                "Admins only",
+                "Only admins may use this app. Ask an admin if you need a user changed."
+                    .to_string(),
+            ),
             PageError::Forbidden => (
                 StatusCode::FORBIDDEN,
                 "Not allowed",
@@ -509,40 +596,22 @@ mod tests {
     }
 
     #[test]
-    fn sign_in() {
-        let login = Login::new("admin", "correct horse battery").unwrap();
+    fn reads_basic_credentials() {
+        let (name, pass) = basic_credentials(&basic("alice:pass:word"))
+            .unwrap()
+            .unwrap();
         assert_eq!(
-            login.check(&basic("admin:correct horse battery")),
-            Some(true)
+            (name.as_str(), pass.as_slice()),
+            ("alice", &b"pass:word"[..])
         );
-        assert_eq!(login.check(&basic("admin:wrong password!!")), Some(false));
-        assert_eq!(
-            login.check(&basic("root:correct horse battery")),
-            Some(false)
+        assert!(basic_credentials(&basic("no colon")).unwrap().is_none());
+        assert!(
+            basic_credentials(&headers(&[("authorization", "Basic !!!")]))
+                .unwrap()
+                .is_none()
         );
-        assert_eq!(login.check(&basic("no colon")), Some(false));
-        assert_eq!(
-            login.check(&headers(&[("authorization", "Basic !!!")])),
-            Some(false)
-        );
-        assert_eq!(
-            login.check(&headers(&[("authorization", "Bearer x")])),
-            None
-        );
-        assert_eq!(login.check(&HeaderMap::new()), None);
-        // Only the first colon separates: the password may contain more.
-        let colons = Login::new("admin", "pass:word:with:colons").unwrap();
-        assert_eq!(
-            colons.check(&basic("admin:pass:word:with:colons")),
-            Some(true)
-        );
-    }
-
-    #[test]
-    fn sign_in_settings_are_checked() {
-        assert!(Login::new("admin", "short").is_err());
-        assert!(Login::new("", "long enough password").is_err());
-        assert!(Login::new("a:b", "long enough password").is_err());
+        assert!(basic_credentials(&headers(&[("authorization", "Bearer x")])).is_none());
+        assert!(basic_credentials(&HeaderMap::new()).is_none());
     }
 
     #[test]

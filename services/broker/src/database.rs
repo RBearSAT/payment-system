@@ -6,7 +6,7 @@
 //!   starts (a Kubernetes init container, a one-shot Compose service).
 //! - The Broker itself connects as **`broker`**: it may read, add and change rows in its
 //!   own tables and use their sequences, and nothing else. No deleting rows, no changing
-//!   the schema or the migration history, no other roles or databases, and none of the
+//!   the schema, the migration history or the audit log (it may only add to that), no other roles or databases, and none of the
 //!   superuser powers (reading server files, running programs with `COPY … PROGRAM`). It
 //!   won't start as a superuser, or against a database that's missing migrations.
 
@@ -36,7 +36,7 @@ pub async fn migrate(admin: &PgPool, password: &str) -> anyhow::Result<()> {
         .await?;
     let role = RUNTIME_ROLE;
     let verb = if exists { "ALTER" } else { "CREATE" };
-    let statements: [(&str, &[&str]); 10] = [
+    let statements: [(&str, &[&str]); 11] = [
         (
             "%s ROLE %I WITH LOGIN PASSWORD %L NOSUPERUSER NOCREATEDB NOCREATEROLE \
              NOREPLICATION NOBYPASSRLS NOINHERIT CONNECTION LIMIT 20",
@@ -60,6 +60,8 @@ pub async fn migrate(admin: &PgPool, password: &str) -> anyhow::Result<()> {
         ),
         // ...but only read the migration history, which it checks at start-up.
         ("REVOKE INSERT, UPDATE ON _sqlx_migrations FROM %I", &[role]),
+        // ...and only add to the audit log, never rewrite it.
+        ("REVOKE UPDATE ON audit_log FROM %I", &[role]),
         (
             "GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO %I",
             &[role],

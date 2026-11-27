@@ -26,12 +26,13 @@ const VALID_MONTHS: u32 = 24;
 
 /// The web apps, by Kubernetes Service name. Each gets its own certificate, so one app's
 /// key can't impersonate another.
-pub const APPS: [&str; 5] = [
+pub const APPS: [&str; 6] = [
     "payment-app",
     "transfer-app",
     "account-app",
     "money-app",
     "settlement-app",
+    "users-app",
 ];
 
 /// The names each server certificate answers to: Compose and Kubernetes service names,
@@ -48,9 +49,16 @@ fn servers() -> Vec<(&'static str, Vec<String>)> {
         names.extend(["localhost", "127.0.0.1", "::1"].map(String::from));
         names
     };
-    let web = ["money", "payments", "transfers", "accounts", "settlement"]
-        .map(|app| format!("{app}.localhost"))
-        .to_vec();
+    let web = [
+        "money",
+        "payments",
+        "transfers",
+        "accounts",
+        "settlement",
+        "users",
+    ]
+    .map(|app| format!("{app}.localhost"))
+    .to_vec();
     let mut servers = vec![
         ("broker", service("broker")),
         ("db", service("db")),

@@ -108,6 +108,9 @@ spec:
               valueFrom: { secretKeyRef: { name: broker-keys, key: SETTLEMENT_TOKEN } }
             - name: APP_TOKEN
               valueFrom: { secretKeyRef: { name: broker-keys, key: APP_TOKEN } }
+            # The Users app's token: user management, for signed-in admins only.
+            - name: ADMIN_TOKEN
+              valueFrom: { secretKeyRef: { name: broker-keys, key: ADMIN_TOKEN } }
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

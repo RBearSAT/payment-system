@@ -33,8 +33,6 @@ x-app: &web-app
     HUB_URL: http://localhost:${MONEY_PORT:-8000}
     RUST_LOG: ${RUST_LOG:-info}
     APP_TOKEN: ${APP_TOKEN}
-    WEB_USERNAME: ${WEB_USERNAME:-admin}
-    WEB_PASSWORD: ${WEB_PASSWORD}
   volumes:
     - *ca
   networks: [apps]
@@ -61,8 +59,6 @@ services:
       SETTLEMENT_INTERNAL_URL: http://settlement-app:3000
       RUST_LOG: ${RUST_LOG:-info}
       APP_TOKEN: ${APP_TOKEN}
-      WEB_USERNAME: ${WEB_USERNAME:-admin}
-      WEB_PASSWORD: ${WEB_PASSWORD}
     volumes:
       - *ca
     networks: [apps]
@@ -87,6 +83,25 @@ services:
     image: paysys-account-app:latest
     ports: ["127.0.0.1:${ACCOUNTS_PORT:-8003}:3000"]
 
+  # Admins only: who may sign in. Its own token (ADMIN_TOKEN) instead of APP_TOKEN.
+  users-app:
+    <<: *hardened
+    build: { context: ., args: { SERVICE: users-app } }
+    image: paysys-users-app:latest
+    restart: unless-stopped
+    ports: ["127.0.0.1:${USERS_PORT:-8005}:3000"]
+    environment:
+      BROKER_URL: https://broker:8080
+      BROKER_CA: /certs/ca.crt
+      HUB_URL: http://localhost:${MONEY_PORT:-8000}
+      RUST_LOG: ${RUST_LOG:-info}
+      ADMIN_TOKEN: ${ADMIN_TOKEN}
+    volumes:
+      - *ca
+    networks: [apps]
+    depends_on:
+      - broker
+
   # The only holder of the private key; writes transaction files to its own volume.
   settlement-app:
     <<: *hardened
@@ -102,9 +117,7 @@ services:
       OUTBOX_DIR: /outbox
       SEAL_PRIVATE_KEY: ${SEAL_PRIVATE_KEY}
       SETTLEMENT_TOKEN: ${SETTLEMENT_TOKEN}
-      # Its own token instead of APP_TOKEN; the same sign-in as the other apps.
-      WEB_USERNAME: ${WEB_USERNAME:-admin}
-      WEB_PASSWORD: ${WEB_PASSWORD}
+      # Its own token instead of APP_TOKEN.
     volumes:
       - outbox:/outbox
       - *ca
@@ -146,6 +159,7 @@ services:
       FINGERPRINT_KEY: ${FINGERPRINT_KEY}
       SETTLEMENT_TOKEN: ${SETTLEMENT_TOKEN}
       APP_TOKEN: ${APP_TOKEN}
+      ADMIN_TOKEN: ${ADMIN_TOKEN}
     volumes:
       - *ca
       - ./certs/broker.crt:/certs/broker.crt:ro

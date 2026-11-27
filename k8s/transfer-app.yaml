@@ -59,11 +59,9 @@ spec:
               value: /certs/transfer-app.key
             - name: RUST_LOG
               value: info
-            # The Broker token and the sign-in (web-keys).
+            # The Broker token (web-keys). Sign-ins are checked by the Broker.
             - name: APP_TOKEN
               valueFrom: { secretKeyRef: { name: web-keys, key: APP_TOKEN } }
-            - name: WEB_PASSWORD
-              valueFrom: { secretKeyRef: { name: web-keys, key: WEB_PASSWORD } }
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

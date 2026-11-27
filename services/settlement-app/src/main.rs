@@ -32,6 +32,7 @@ static APP: AppInfo = AppInfo {
         href: "/",
     }],
     broker_token: "SETTLEMENT_TOKEN",
+    admins_only: false,
 };
 
 #[tokio::main]
@@ -102,23 +103,25 @@ fn print_keys() {
         "# Payment System keys, generated {}.\n\
          # The Broker gets the public key, the Settlement app the private key. Never give\n\
          # SEAL_PRIVATE_KEY to the Broker or any other service. A value that appears in two\n\
-         # sections must be the same in both. Sign in to the web apps as `admin` (or\n\
-         # WEB_USERNAME) with WEB_PASSWORD.\n\
+         # sections must be the same in both. People sign in with their own name and\n\
+         # password: create the first admin with `broker add-admin <name>`.\n\
          \n\
          # Broker (k8s/broker-keys.env)\n\
          SEAL_PUBLIC_KEY={}\n\
          FINGERPRINT_KEY={}\n\
          SETTLEMENT_TOKEN={}\n\
          APP_TOKEN={}\n\
+         ADMIN_TOKEN={}\n\
          \n\
          # Payments, Transfers, Accounts and Money apps (k8s/web-keys.env)\n\
          APP_TOKEN={}\n\
-         WEB_PASSWORD={}\n\
+         \n\
+         # Users app (k8s/users-keys.env)\n\
+         ADMIN_TOKEN={}\n\
          \n\
          # Settlement app (k8s/settlement-keys.env)\n\
          SEAL_PRIVATE_KEY={}\n\
          SETTLEMENT_TOKEN={}\n\
-         WEB_PASSWORD={}\n\
          \n\
          # Postgres (k8s/secrets.env, or .env for Compose): the Broker's own login, which\n\
          # `broker migrate` sets up. Not the admin password (POSTGRES_PASSWORD).\n\
@@ -128,11 +131,11 @@ fn print_keys() {
         k.fingerprint_key.as_str(),
         k.settlement_token.as_str(),
         k.app_token.as_str(),
+        k.admin_token.as_str(),
         k.app_token.as_str(),
-        k.web_password.as_str(),
+        k.admin_token.as_str(),
         k.seal_private_key.as_str(),
         k.settlement_token.as_str(),
-        k.web_password.as_str(),
         k.broker_db_password.as_str(),
     );
 }

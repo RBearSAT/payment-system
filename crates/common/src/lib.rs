@@ -55,4 +55,5 @@ pub mod money;
 pub mod sensitive;
 pub mod server;
 pub mod settlement;
+pub mod users;
 pub mod webapp;

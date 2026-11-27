@@ -37,6 +37,8 @@ use sqlx::PgConnection;
 use crate::{
     AppState,
     account_checks::{self, Parties},
+    audit,
+    auth::Actor,
     auth::{self, Caller},
     error::AppError,
     settlement,
@@ -100,9 +102,11 @@ fn body<T>(payload: Result<Json<T>, JsonRejection>) -> Result<T, AppError> {
 async fn create(
     State(s): State<AppState>,
     Extension(caller): Extension<Caller>,
+    Extension(actor): Extension<Actor>,
     payload: Result<Json<NewInstruction>, JsonRejection>,
 ) -> Result<(StatusCode, Json<Instruction>), AppError> {
     caller.require(Caller::App, "create instructions")?;
+    actor.user()?;
     let new = body(payload)?.normalized().map_err(AppError::BadRequest)?;
 
     // Check the accounts and insert in one transaction, so the accounts can't change in between.
@@ -132,8 +136,23 @@ async fn create(
     .bind(rail.as_str())
     .fetch_one(&mut *tx)
     .await?;
-    tx.commit().await?;
     let instruction = row.into_instruction()?;
+    audit::record(
+        &mut tx,
+        &actor,
+        "instruction.create",
+        &format!("instruction {}", instruction.id),
+        &format!(
+            "{} of {} {} from {} to {}",
+            instruction.kind,
+            common::money::format_amount(instruction.amount_minor, &instruction.currency),
+            instruction.currency,
+            instruction.debtor_account,
+            instruction.creditor_account
+        ),
+    )
+    .await?;
+    tx.commit().await?;
     tracing::info!(
         id = instruction.id,
         kind = %instruction.kind,
@@ -199,10 +218,12 @@ async fn fetch(
 async fn change_status(
     State(s): State<AppState>,
     Extension(caller): Extension<Caller>,
+    Extension(actor): Extension<Actor>,
     Path(id): Path<i64>,
     payload: Result<Json<StatusChange>, JsonRejection>,
 ) -> Result<Json<Instruction>, AppError> {
     let next = body(payload)?.status;
+    actor.user()?;
     match next {
         InstructionStatus::Submitted | InstructionStatus::Pending => {
             return Err(AppError::BadRequest(
@@ -239,6 +260,14 @@ async fn change_status(
     .bind(next.as_str())
     .bind(id)
     .fetch_one(&mut *tx)
+    .await?;
+    audit::record(
+        &mut tx,
+        &actor,
+        "instruction.status",
+        &format!("instruction {id}"),
+        &format!("{} → {next}", current.status),
+    )
     .await?;
     tx.commit().await?;
 

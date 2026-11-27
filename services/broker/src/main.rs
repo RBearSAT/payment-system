@@ -11,12 +11,14 @@
 
 mod account_checks;
 mod accounts;
+mod audit;
 mod auth;
 mod database;
 mod error;
 mod instructions;
 mod settlement;
 mod summary;
+mod users;
 
 use std::{
     env,
@@ -44,6 +46,8 @@ pub struct Keys {
     pub fingerprints: Fingerprinter,
     pub settlement_token: Zeroizing<String>,
     pub app_token: Zeroizing<String>,
+    /// The Users app's token.
+    pub admin_token: Zeroizing<String>,
 }
 
 impl Keys {
@@ -62,14 +66,19 @@ impl Keys {
         };
         let settlement_token = token("SETTLEMENT_TOKEN")?;
         let app_token = token("APP_TOKEN")?;
-        if *settlement_token == *app_token {
-            anyhow::bail!("APP_TOKEN and SETTLEMENT_TOKEN must be different");
+        let admin_token = token("ADMIN_TOKEN")?;
+        if *settlement_token == *app_token
+            || *admin_token == *app_token
+            || *admin_token == *settlement_token
+        {
+            anyhow::bail!("APP_TOKEN, SETTLEMENT_TOKEN and ADMIN_TOKEN must all be different");
         }
         Ok(Self {
             sealing: SealingKey::from_base64(&var("SEAL_PUBLIC_KEY")?)?,
             fingerprints: Fingerprinter::from_base64(&var("FINGERPRINT_KEY")?)?,
             settlement_token,
             app_token,
+            admin_token,
         })
     }
 }
@@ -114,6 +123,19 @@ async fn main() -> anyhow::Result<()> {
         return database::migrate(&admin, password.trim()).await;
     }
 
+    // `broker add-admin <name>`: create an admin, with a password typed on the terminal
+    // (or given on stdin), then exit. For the first admin; the Users app does the rest.
+    if env::args().nth(1).as_deref() == Some("add-admin") {
+        let name = env::args()
+            .nth(2)
+            .ok_or_else(|| anyhow::anyhow!("usage: broker add-admin <name>"))?;
+        let db = PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await?;
+        return users::add_admin(&db, &name).await;
+    }
+
     let keys = Arc::new(Keys::from_env()?);
     let db_target = format!(
         "{}:{}/{}",
@@ -153,6 +175,8 @@ async fn main() -> anyhow::Result<()> {
         .merge(instructions::routes(state.clone()))
         .merge(accounts::routes(state.clone()))
         .merge(summary::routes(state.clone()))
+        .merge(audit::routes(state.clone()))
+        .merge(users::routes(state.clone()))
         .merge(settlement::routes(state.clone()))
         .with_state(state);
 

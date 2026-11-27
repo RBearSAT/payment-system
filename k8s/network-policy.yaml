@@ -42,7 +42,7 @@ spec:
             matchExpressions:
               - key: app.kubernetes.io/name
                 operator: In
-                values: [payment-app, transfer-app, account-app, money-app, settlement-app]
+                values: [payment-app, transfer-app, account-app, money-app, settlement-app, users-app]
       ports:
         - port: 8080
   egress:
@@ -74,9 +74,10 @@ spec:
   podSelector: {}
   policyTypes: ["Ingress", "Egress"]
 ---
-# Payments, Transfers, Accounts and Settlement: reached by Traefik (the browser's way
-# in) and by the Money hub's /health checks; they only call the Broker. The Settlement
-# app holds the private key, so it in particular can't send anything elsewhere.
+# Payments, Transfers, Accounts, Settlement and Users: reached by Traefik (the browser's
+# way in) and by the Money hub's /health checks; they only call the Broker. The
+# Settlement app holds the private key, so it in particular can't send anything
+# elsewhere.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -86,7 +87,7 @@ spec:
     matchExpressions:
       - key: app.kubernetes.io/name
         operator: In
-        values: [payment-app, transfer-app, account-app, settlement-app]
+        values: [payment-app, transfer-app, account-app, settlement-app, users-app]
   policyTypes: ["Ingress", "Egress"]
   ingress:
     - from:

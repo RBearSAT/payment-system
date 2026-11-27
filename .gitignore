@@ -4,6 +4,7 @@ k8s/secrets.env
 k8s/broker-keys.env
 k8s/settlement-keys.env
 k8s/web-keys.env
+k8s/users-keys.env
 .idea/
 certs/
 k8s/certs/

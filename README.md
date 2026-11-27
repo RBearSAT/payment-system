@@ -41,10 +41,13 @@ freezes, unfreezes or closes them. The **Payments** and **Transfers** apps creat
 instructions between accounts picked from a list; both are the same shared page
 (`crates/common/src/instruction_pages.rs`) set up for their kind. The **Settlement** app
 writes each rail's transaction file (NACHA, Bacs, SEPA, card batch) to its outbox, and then
-records the bank's answer for each instruction (Complete / Fail).
+records the bank's answer for each instruction (Complete / Fail). The **Users** app
+(https://users.localhost, admins only) manages who may sign in.
 
-**Sign in** to every web app as `admin` (or `WEB_USERNAME`) with `WEB_PASSWORD` from
-`keygen`; the browser asks once per app. See [Who may do what](#who-may-do-what).
+**Sign in** to every web app with your own name and password (see
+[Sign-ins and the audit log](#sign-ins-and-the-audit-log)); the browser asks once per
+app. Every change is recorded with who made it: the Money hub's **Activity** page lists
+them. See also [Who may do what](#who-may-do-what).
 
 Every app has a **Connectivity** page (`/connectivity`, linked in the header): the full path
 (app → Broker → database), checked live, hop by hop, with pod names, versions and timings
@@ -191,15 +194,15 @@ prints a fresh set:
 | `SEAL_PRIVATE_KEY` | **Settlement app only** | open numbers to write files |
 | `SETTLEMENT_TOKEN` | Broker, Settlement app | the Settlement app's calls: `/settlement`, bank results |
 | `APP_TOKEN` | Broker, Payments, Transfers, Accounts, Money | the other web apps' calls to the Broker |
-| `WEB_PASSWORD` | every web app | the sign-in (with `WEB_USERNAME`, default `admin`; at least 16 characters) |
+| `ADMIN_TOKEN` | Broker, Users | the Users app's calls: managing users |
 
 If the keys don't match, the Settlement page says so and won't write files. Losing the
 private key means the stored numbers can't be decrypted again: keep a copy safe.
 
 ### Who may do what
 
-- **People** sign in to each web app (HTTP Basic). Only `/health` (for probes and the
-  Money hub) and the stylesheet are open. A form sent from another site (another app
+- **People** sign in to each web app as themselves (HTTP Basic, see below). Only
+  `/health` (for probes and the Money hub) and the stylesheet are open. A form sent from another site (another app
   included) is refused with 403, so a page elsewhere can't use a signed-in browser.
 - **The web apps** call the Broker with `APP_TOKEN`: open and change accounts, create,
   list and cancel instructions, read `/summary`.
@@ -207,9 +210,60 @@ private key means the stored numbers can't be decrypted again: keep a copy safe.
   sealed numbers, read instructions, and record bank results. It's the only caller that
   can mark an instruction completed or failed, and it can't open accounts or create or
   cancel instructions.
+- **The Users app** calls it with `ADMIN_TOKEN`: list, add and change users. It's the
+  only caller that can, and only for a signed-in admin.
+- **Every app** may check a sign-in and change the signed-in person's own password.
 - Anything else that can reach the Broker gets 401; only `/health`, `/health/db` and
   answer without a token (`/status`, with the Broker's version, host and database details,
   needs one of the two). Rules: `services/broker/src/auth.rs`.
+
+### Sign-ins and the audit log
+
+Each person has their own name and password, in the database's `users` table: an
+argon2id hash of the password (never the password itself), a role, and whether they're
+active. The web apps never see the hashes. They pass the name and password a browser sends
+to the Broker (`POST /auth/sign-in`), which checks them, and they remember a correct
+answer for a minute so a browser doesn't cost a check on every request. Names are 1-64
+letters, digits, `.`, `_`, `-` or `@`; passwords are at least 16 characters.
+
+- **Admins** use the **Users** app to add people, choose their role (`admin` or
+  `user`), set a new password, and disable or re-enable them. Nobody is deleted (the
+  Broker's database role can't), so a name in the audit log always means the same
+  person. An admin can't disable or demote themselves, so there's always one admin left.
+  A user who isn't an admin gets 403 there, and the Broker checks the role again on
+  every user change.
+- **Everyone** can change their own password on the **Password** page, linked in every
+  app's header, by giving the current one.
+- A disabled user, or an old password, stops working within a minute in every app, and
+  at once for changes: the Broker checks that the person is active as part of each one.
+
+**The first admin** comes from the command line, with a password typed twice (hidden):
+
+```bash
+kubectl -n payment-system exec -it deploy/broker -c broker -- service add-admin <name>  # Kubernetes
+docker compose exec broker service add-admin <name>                                    # Compose
+```
+
+It runs inside the Broker's container with the Broker's own database login, so it needs
+nothing extra. It won't replace an existing user. Everyone else is then added in the
+Users app.
+
+Every change goes through the Broker with the signed-in person's name (`X-Acting-User`,
+trusted only next to an app's token), and the Broker refuses a change without one. It
+writes an `audit_log` row in the same transaction as the change: when, who, from which
+app, what, and to what. A change never happens without its row, and the row never
+contains account numbers. Its database role may add and read rows there but never change
+or delete them, so the log can't be rewritten from the Broker.
+
+| Logged | When |
+|---|---|
+| `account.open`, `account.status` | an account is opened, frozen, unfrozen or closed |
+| `instruction.create`, `instruction.status` | an instruction is created, cancelled, completed or failed |
+| `settlement.claim`, `settlement.written`, `settlement.release` | a batch is claimed for a file, its file written, or the claim given back |
+| `user.create`, `user.change`, `user.password` | a user is added, made admin or user, disabled or enabled, or their password set (by an admin, or by themselves) |
+
+The Money hub's **Activity** page (`/activity`, `?actor=<name>` for one person) shows the
+newest 200 changes; the Broker's `GET /audit` gives them to the web apps.
 
 ### TLS
 
@@ -275,13 +329,22 @@ cargo run -p settlement-app -- certgen k8s/certs
 cp k8s/broker-keys.env.example k8s/broker-keys.env          # paste the Broker section
 cp k8s/web-keys.env.example k8s/web-keys.env                # paste the web apps' section
 cp k8s/settlement-keys.env.example k8s/settlement-keys.env  # paste the Settlement section
+cp k8s/users-keys.env.example k8s/users-keys.env            # paste the Users section
 docker compose build                         # the cluster uses these locally built images
 kubectl apply -k k8s/                        # create / update everything
-kubectl -n payment-system get pods           # all seven should be Running
+kubectl -n payment-system get pods           # all eight should be Running
+# First time only: the first admin (see Sign-ins and the audit log)
+kubectl -n payment-system exec -it deploy/broker -c broker -- service add-admin <your-name>
 ```
 
-> **Upgrading an existing cluster:** the Broker and web apps now need `APP_TOKEN` and
-> `WEB_PASSWORD`, and won't start without them. Run `keygen`, copy just those two values
+> **Upgrading from the shared sign-in:** the web apps no longer read `WEB_PASSWORD`;
+> delete it from `k8s/web-keys.env` and `k8s/settlement-keys.env`. Add an `ADMIN_TOKEN`
+> (from `keygen`, the same value) to `k8s/broker-keys.env` and a new
+> `k8s/users-keys.env`, and re-run `certgen k8s/certs` for the Users app's certificate (a
+> new CA: trust it again). After re-applying, create the first admin with `add-admin`.
+>
+> **Upgrading an older cluster:** the Broker and web apps need `APP_TOKEN`, and won't
+> start without it. Run `keygen`, copy just that value
 > into the three files above (keep your existing keys), run
 > `certgen k8s/certs`, then rebuild and re-apply. The web apps move to `https://`.
 >
@@ -325,9 +388,9 @@ and `k8s/network-policy.yaml` narrows that further:
 
 | Pod | May be reached by | May connect to |
 |---|---|---|
-| Payments, Transfers, Accounts, Settlement | Traefik, and the Money hub's `/health` checks, on 3000 | the Broker (8080), DNS |
+| Payments, Transfers, Accounts, Settlement, Users | Traefik, and the Money hub's `/health` checks, on 3000 | the Broker (8080), DNS |
 | Money hub | Traefik, on 3000 | the Broker, the four apps (3000), DNS |
-| Broker | the five web apps, on 8080 | Postgres (5432), DNS |
+| Broker | the six web apps, on 8080 | Postgres (5432), DNS |
 | Postgres | the Broker, on 5432 | nothing |
 
 Everything else is refused by a default-deny, both ways and for any pod added later. So
@@ -356,10 +419,11 @@ kubectl delete -k k8s/                                     # remove it all, INCL
 cp .env.example .env    # then set a password, and paste the keys from `keygen`
 cargo run -p settlement-app -- certgen certs   # first time only (see TLS above)
 docker compose up -d --build
+docker compose exec broker service add-admin <your-name>   # first time only
 ```
 
 The apps are then at http://localhost:8000 (Money hub), :8001 (payments), :8002 (transfers),
-:8003 (accounts) and :8004 (settlement), from this machine only (127.0.0.1). Compose gives
+:8003 (accounts), :8004 (settlement) and :8005 (users), from this machine only (127.0.0.1). Compose gives
 the Broker only the public key and the Settlement app only the private key, and keeps
 Postgres on a network of its own that only the Broker joins (`data`, with no way out).
 
@@ -372,19 +436,21 @@ Postgres on a network of its own that only the Broker joins (`data`, with no way
 
 ```bash
 # Broker (needs a reachable Postgres, and SEAL_PUBLIC_KEY, FINGERPRINT_KEY,
-# SETTLEMENT_TOKEN, APP_TOKEN; TLS_CERT / TLS_KEY for HTTPS)
+# SETTLEMENT_TOKEN, APP_TOKEN, ADMIN_TOKEN; TLS_CERT / TLS_KEY for HTTPS)
 # First, as the admin: apply the migrations and set up the broker role.
 DATABASE_URL='postgres://payments:PASSWORD@localhost:5432/payments?sslmode=verify-full&sslrootcert=certs/ca.crt' \
   BROKER_DB_PASSWORD=... cargo run -p broker -- migrate
 # Then run it as that role.
 DATABASE_URL='postgres://broker:BROKER_DB_PASSWORD@localhost:5432/payments?sslmode=verify-full&sslrootcert=certs/ca.crt' \
   TLS_CERT=certs/broker.crt TLS_KEY=certs/broker.key cargo run -p broker
+# The first admin (same DATABASE_URL as the Broker's): asks for a password.
+cargo run -p broker -- add-admin <your-name>
 
-# Settlement app (needs SEAL_PRIVATE_KEY, SETTLEMENT_TOKEN, WEB_PASSWORD; writes to OUTBOX_DIR)
+# Settlement app (needs SEAL_PRIVATE_KEY, SETTLEMENT_TOKEN; writes to OUTBOX_DIR)
 BROKER_URL=https://localhost:8080 BROKER_CA=certs/ca.crt OUTBOX_DIR=./outbox PORT=3004 \
   cargo run -p settlement-app
 
-# A web app (needs APP_TOKEN and WEB_PASSWORD; Broker defaults to http://localhost:8080)
+# A web app (needs APP_TOKEN, or ADMIN_TOKEN for the Users app; Broker defaults to http://localhost:8080)
 BROKER_URL=https://localhost:8080 BROKER_CA=certs/ca.crt PORT=3001 cargo run -p payment-app
 ```
 

@@ -106,6 +106,8 @@ impl SettlementClient {
             AUTHORIZATION,
             format!("{AUTH_SCHEME} {}", self.token.as_str()),
         );
+        // Who asked, for the Broker's audit log.
+        let request = common::users::with_acting_user(request);
         let unavailable = |e: reqwest::Error| {
             BrokerError::Unavailable(format!("settlement call to the Broker failed: {e}"))
         };
