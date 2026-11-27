@@ -12,6 +12,7 @@
 mod account_checks;
 mod accounts;
 mod auth;
+mod database;
 mod error;
 mod instructions;
 mod settlement;
@@ -98,8 +99,22 @@ async fn main() -> anyhow::Result<()> {
             "DATABASE_URL doesn't set sslmode=verify-full: the database's certificate isn't checked"
         );
     }
-    let keys = Arc::new(Keys::from_env()?);
     let options = PgConnectOptions::from_str(&database_url)?;
+
+    // `broker migrate`: as the admin, apply the migrations and set up the `broker` role,
+    // then exit (see database.rs).
+    if env::args().nth(1).as_deref() == Some("migrate") {
+        let password = env::var("BROKER_DB_PASSWORD").map_err(|_| {
+            anyhow::anyhow!("BROKER_DB_PASSWORD must be set: the password for the broker role")
+        })?;
+        let admin = PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await?;
+        return database::migrate(&admin, password.trim()).await;
+    }
+
+    let keys = Arc::new(Keys::from_env()?);
     let db_target = format!(
         "{}:{}/{}",
         options.get_host(),
@@ -115,10 +130,10 @@ async fn main() -> anyhow::Result<()> {
         .connect_lazy_with(options);
     tracing::info!("Broker starting, database at {db_target}");
 
-    // Apply any new files in ./migrations (embedded at compile time). If the database
-    // isn't reachable this fails and the Broker exits; Kubernetes restarts it.
-    sqlx::migrate!("./migrations").run(&db).await?;
-    tracing::info!("database migrations applied");
+    // `broker migrate` has applied the migrations; check it did, and that this login can't
+    // administer the database. If the database isn't reachable this fails and the Broker
+    // exits; Kubernetes restarts it.
+    database::check_runtime(&db).await?;
 
     let state = AppState {
         db,

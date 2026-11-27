@@ -236,16 +236,27 @@ pub struct GeneratedKeys {
     pub app_token: Zeroizing<String>,
     /// The web apps' sign-in password (24 characters).
     pub web_password: Zeroizing<String>,
+    /// The Broker's own Postgres password (48 hex characters: safe inside a URL).
+    pub broker_db_password: Zeroizing<String>,
 }
 
 pub fn generate_keys() -> GeneratedKeys {
     let (private, public) = Kem::gen_keypair();
-    let random = |n: usize| {
+    let bytes = |n: usize| {
         let mut bytes = Zeroizing::new(vec![0u8; n]);
         // `keygen` only. Without the OS random number generator there are no safe keys to
         // print, so stopping is the right answer.
         getrandom::fill(&mut bytes).expect("the OS random number generator failed");
-        Zeroizing::new(BASE64.encode(&*bytes))
+        bytes
+    };
+    let random = |n: usize| Zeroizing::new(BASE64.encode(&*bytes(n)));
+    let hex = |n: usize| {
+        Zeroizing::new(
+            bytes(n)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>(),
+        )
     };
     GeneratedKeys {
         seal_public_key: BASE64.encode(public.to_bytes()),
@@ -254,6 +265,7 @@ pub fn generate_keys() -> GeneratedKeys {
         settlement_token: random(32),
         app_token: random(32),
         web_password: random(18),
+        broker_db_password: hex(24),
     }
 }
 

@@ -1,0 +1,148 @@
+//! The Broker's two database roles.
+//!
+//! - `broker migrate` connects as the database's **admin** (`POSTGRES_USER`, a superuser):
+//!   it applies the migrations, then makes sure the `broker` role exists with the password
+//!   in `BROKER_DB_PASSWORD` and exactly the rights below. It runs once, before the Broker
+//!   starts (a Kubernetes init container, a one-shot Compose service).
+//! - The Broker itself connects as **`broker`**: it may read, add and change rows in its
+//!   own tables and use their sequences, and nothing else. No deleting rows, no changing
+//!   the schema or the migration history, no other roles or databases, and none of the
+//!   superuser powers (reading server files, running programs with `COPY … PROGRAM`). It
+//!   won't start as a superuser, or against a database that's missing migrations.
+
+use sqlx::{AssertSqlSafe, PgPool, migrate::Migrator};
+
+/// The migrations in ./migrations, embedded at compile time.
+pub static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
+
+/// The role the Broker runs as.
+pub const RUNTIME_ROLE: &str = "broker";
+
+/// Apply the migrations and set up the runtime role. Safe to run again: it then only
+/// re-applies the rights (and the password, so changing `BROKER_DB_PASSWORD` rotates it).
+pub async fn migrate(admin: &PgPool, password: &str) -> anyhow::Result<()> {
+    check_password(password)?;
+    MIGRATOR.run(admin).await?;
+    tracing::info!("database migrations applied");
+
+    let mut tx = admin.begin().await?;
+    let exists: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = $1)")
+            .bind(RUNTIME_ROLE)
+            .fetch_one(&mut *tx)
+            .await?;
+    let database: String = sqlx::query_scalar("SELECT current_database()")
+        .fetch_one(&mut *tx)
+        .await?;
+    let role = RUNTIME_ROLE;
+    let verb = if exists { "ALTER" } else { "CREATE" };
+    let statements: [(&str, &[&str]); 10] = [
+        (
+            "%s ROLE %I WITH LOGIN PASSWORD %L NOSUPERUSER NOCREATEDB NOCREATEROLE \
+             NOREPLICATION NOBYPASSRLS NOINHERIT CONNECTION LIMIT 20",
+            &[verb, role, password],
+        ),
+        // Only the Broker may connect to this database (the admin always can).
+        ("REVOKE ALL ON DATABASE %I FROM PUBLIC", &[&database]),
+        ("GRANT CONNECT ON DATABASE %I TO %I", &[&database, role]),
+        ("REVOKE CREATE ON SCHEMA public FROM PUBLIC", &[]),
+        ("GRANT USAGE ON SCHEMA public TO %I", &[role]),
+        // Start from nothing each time, so a right removed here is removed from the role.
+        ("REVOKE ALL ON ALL TABLES IN SCHEMA public FROM %I", &[role]),
+        (
+            "REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM %I",
+            &[role],
+        ),
+        // Read, add and change rows (the Broker never deletes one)...
+        (
+            "GRANT SELECT, INSERT, UPDATE ON ALL TABLES IN SCHEMA public TO %I",
+            &[role],
+        ),
+        // ...but only read the migration history, which it checks at start-up.
+        ("REVOKE INSERT, UPDATE ON _sqlx_migrations FROM %I", &[role]),
+        (
+            "GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO %I",
+            &[role],
+        ),
+    ];
+    for (template, args) in statements {
+        // Statements like these can't take bound parameters, so Postgres itself fills in
+        // the template, quoting each name (%I) and value (%L): nothing is spliced in here.
+        let sql: String = sqlx::query_scalar("SELECT format($1, VARIADIC $2::text[])")
+            .bind(template)
+            .bind(args)
+            .fetch_one(&mut *tx)
+            .await?;
+        sqlx::query(AssertSqlSafe(sql)).execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
+    tracing::info!(
+        "role {RUNTIME_ROLE} {}: it may read, add and change rows, nothing more",
+        if exists { "updated" } else { "created" }
+    );
+    Ok(())
+}
+
+/// The Broker's own password goes into a connection URL, so keep it to characters that
+/// need no escaping there, and long enough to be a real secret.
+fn check_password(password: &str) -> anyhow::Result<()> {
+    let ok_chars = password
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if password.len() < 24 || !ok_chars {
+        anyhow::bail!(
+            "BROKER_DB_PASSWORD must be at least 24 letters, digits, - or _ \
+             (generate one with `settlement-app keygen`)"
+        );
+    }
+    Ok(())
+}
+
+/// Before serving: refuse to run with more rights than the Broker needs, or against a
+/// database that `broker migrate` hasn't brought up to date.
+pub async fn check_runtime(db: &PgPool) -> anyhow::Result<()> {
+    let (user, superuser, createrole): (String, bool, bool) = sqlx::query_as(
+        "SELECT rolname::text, rolsuper, rolcreaterole FROM pg_roles WHERE rolname = current_user",
+    )
+    .fetch_one(db)
+    .await?;
+    if superuser || createrole {
+        anyhow::bail!(
+            "the Broker is connected to Postgres as {user}, which can administer the \
+             database. Run `broker migrate` with the admin's DATABASE_URL, then start the \
+             Broker with the {RUNTIME_ROLE} role's (BROKER_DB_PASSWORD)"
+        );
+    }
+    let applied: Option<i64> =
+        sqlx::query_scalar("SELECT max(version) FROM _sqlx_migrations WHERE success")
+            .fetch_one(db)
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "can't read the migration history ({e}): run `broker migrate` first"
+                )
+            })?;
+    let expected = MIGRATOR.iter().map(|m| m.version).max();
+    if applied < expected {
+        anyhow::bail!(
+            "the database is missing migrations (at {}, this Broker needs {}): run `broker migrate` first",
+            applied.map_or("none".into(), |v| v.to_string()),
+            expected.map_or("none".into(), |v| v.to_string()),
+        );
+    }
+    tracing::info!("connected as {user}: no admin rights, migrations up to date");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn passwords() {
+        assert!(check_password(&"a1".repeat(24)).is_ok());
+        assert!(check_password("short").is_err());
+        assert!(check_password(&format!("{}/x", "a".repeat(30))).is_err());
+        assert!(check_password(&format!("{}'; DROP", "a".repeat(30))).is_err());
+    }
+}

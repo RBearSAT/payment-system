@@ -118,7 +118,11 @@ fn print_keys() {
          # Settlement app (k8s/settlement-keys.env)\n\
          SEAL_PRIVATE_KEY={}\n\
          SETTLEMENT_TOKEN={}\n\
-         WEB_PASSWORD={}",
+         WEB_PASSWORD={}\n\
+         \n\
+         # Postgres (k8s/secrets.env, or .env for Compose): the Broker's own login, which\n\
+         # `broker migrate` sets up. Not the admin password (POSTGRES_PASSWORD).\n\
+         BROKER_DB_PASSWORD={}",
         chrono::Utc::now().format("%Y-%m-%d"),
         k.seal_public_key,
         k.fingerprint_key.as_str(),
@@ -129,5 +133,6 @@ fn print_keys() {
         k.seal_private_key.as_str(),
         k.settlement_token.as_str(),
         k.web_password.as_str(),
+        k.broker_db_password.as_str(),
     );
 }

@@ -86,8 +86,8 @@ Every instruction moves money from a **debtor** account (money comes from) to a
   locked. Foreign keys back this up. Rules: `services/broker/src/account_checks.rs`.
 - Rules live in `crates/common/src/instructions.rs` (shared with the web apps); the
   database has matching CHECK constraints as a backstop.
-- The table is created by `services/broker/migrations/`, applied automatically when the
-  Broker starts.
+- The table is created by `services/broker/migrations/`, applied by `broker migrate`
+  before the Broker starts (see *Database roles*).
 
 ```bash
 # The Broker speaks HTTPS with a certificate from our own CA (see TLS below), and every
@@ -288,6 +288,28 @@ kubectl -n payment-system get pods           # all seven should be Running
 > The migration that adds bank and card accounts
 > **deletes all existing accounts and instructions** and starts again (they had no bank
 > details). It runs when the new Broker starts.
+>
+> The Broker now has its own database login: add `BROKER_DB_PASSWORD` (from `keygen`) to
+> `k8s/secrets.env`, or `.env` for Compose. Without it the Broker's `migrate` step fails
+> and the Broker doesn't start.
+
+### Database roles
+
+The Broker doesn't use the database's admin (`POSTGRES_USER`, a superuser). Before each
+start, a short-lived `broker migrate` step (a Kubernetes init container, the Compose
+service `broker-migrate`) connects as the admin, applies the migrations, and sets up the
+role `broker` with the password `BROKER_DB_PASSWORD`. Only that step gets the admin
+password. The Broker then connects as `broker`, which can:
+
+| May | May not |
+|---|---|
+| read, add and change rows in its tables, use their sequences | delete rows, or change, create or drop tables |
+| read the migration history | change the migration history |
+| connect to this database | create roles or databases, read server files, run programs (`COPY … PROGRAM`), see password hashes |
+
+The Broker refuses to start if its login can administer the database, or if migrations
+are missing. Running `migrate` again re-applies these rights and sets the password, so
+changing `BROKER_DB_PASSWORD` and restarting rotates it.
 
 Then open:
 
@@ -351,7 +373,11 @@ Postgres on a network of its own that only the Broker joins (`data`, with no way
 ```bash
 # Broker (needs a reachable Postgres, and SEAL_PUBLIC_KEY, FINGERPRINT_KEY,
 # SETTLEMENT_TOKEN, APP_TOKEN; TLS_CERT / TLS_KEY for HTTPS)
+# First, as the admin: apply the migrations and set up the broker role.
 DATABASE_URL='postgres://payments:PASSWORD@localhost:5432/payments?sslmode=verify-full&sslrootcert=certs/ca.crt' \
+  BROKER_DB_PASSWORD=... cargo run -p broker -- migrate
+# Then run it as that role.
+DATABASE_URL='postgres://broker:BROKER_DB_PASSWORD@localhost:5432/payments?sslmode=verify-full&sslrootcert=certs/ca.crt' \
   TLS_CERT=certs/broker.crt TLS_KEY=certs/broker.key cargo run -p broker
 
 # Settlement app (needs SEAL_PRIVATE_KEY, SETTLEMENT_TOKEN, WEB_PASSWORD; writes to OUTBOX_DIR)

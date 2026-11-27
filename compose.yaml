@@ -112,6 +112,23 @@ services:
     depends_on:
       - broker
 
+  # As the database admin: apply the migrations and set up the Broker's own role, then
+  # exit. Only this one-shot container gets the admin password.
+  broker-migrate:
+    <<: *hardened
+    image: paysys-broker:latest
+    command: ["service", "migrate"]
+    restart: "no"
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}?sslmode=verify-full&sslrootcert=/certs/ca.crt
+      BROKER_DB_PASSWORD: ${BROKER_DB_PASSWORD}
+    volumes:
+      - *ca
+    networks: [data]
+    depends_on:
+      db:
+        condition: service_healthy
+
   broker:
     <<: *hardened
     build: { context: ., args: { SERVICE: broker } }
@@ -119,7 +136,8 @@ services:
     restart: unless-stopped
     mem_limit: 256m
     environment:
-      DATABASE_URL: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}?sslmode=verify-full&sslrootcert=/certs/ca.crt
+      # Its own role, which can only read, add and change rows.
+      DATABASE_URL: postgres://broker:${BROKER_DB_PASSWORD}@db:5432/${POSTGRES_DB}?sslmode=verify-full&sslrootcert=/certs/ca.crt
       TLS_CERT: /certs/broker.crt
       TLS_KEY: /certs/broker.key
       RUST_LOG: ${RUST_LOG:-info}
@@ -134,8 +152,8 @@ services:
       - ./certs/broker.key:/certs/broker.key:ro
     networks: [apps, data]
     depends_on:
-      db:
-        condition: service_healthy
+      broker-migrate:
+        condition: service_completed_successfully
 
   db:
     # Pinned by digest (see k8s/db.yaml for how to upgrade).
