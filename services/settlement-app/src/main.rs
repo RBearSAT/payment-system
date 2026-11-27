@@ -5,7 +5,8 @@
 //!
 //! Like the other apps it talks only to the Broker, never to the database; its
 //! settlement calls carry `SETTLEMENT_TOKEN`. Its pages are in `pages.rs`, the file
-//! formats in `files/`, and finished files go to the outbox (`OUTBOX_DIR`).
+//! formats in `files/`, and finished files go to the outbox (`OUTBOX_DIR`), which keeps
+//! them for `OUTBOX_KEEP_DAYS` (14 by default) and then deletes them.
 //!
 //! `settlement-app keygen` prints a fresh set of keys for the Broker and this app, and
 //! `settlement-app certgen <dir>` writes the TLS certificates (see `certgen.rs`).
@@ -16,12 +17,17 @@ mod files;
 mod outbox;
 mod pages;
 
-use std::{env, sync::Arc};
+use std::{env, sync::Arc, time::Duration};
 
 use common::webapp::{self, AppInfo, NavLink};
 use zeroize::Zeroizing;
 
-use crate::{client::SettlementClient, files::Originator, outbox::Outbox, pages::Settlement};
+use crate::{
+    client::SettlementClient,
+    files::Originator,
+    outbox::{DEFAULT_KEEP_DAYS, Outbox},
+    pages::Settlement,
+};
 
 static APP: AppInfo = AppInfo {
     name: "Settlement",
@@ -50,6 +56,8 @@ async fn main() -> anyhow::Result<()> {
         }
         _ => {}
     }
+    // Before the outbox sweep below, so the files it deletes are logged.
+    common::server::init_tracing();
 
     let secret = |name: &str| {
         env::var(name).map(Zeroizing::new).map_err(|_| {
@@ -71,7 +79,28 @@ async fn main() -> anyhow::Result<()> {
         bacs_account: setting("BACS_ACCOUNT", "12345678"),
     };
     check_originator(&originator)?;
-    let outbox = Outbox::new(setting("OUTBOX_DIR", "/outbox"));
+    let keep_days: u64 = setting("OUTBOX_KEEP_DAYS", &DEFAULT_KEEP_DAYS.to_string())
+        .parse()
+        .ok()
+        .filter(|days| (1..=3650).contains(days))
+        .ok_or_else(|| {
+            anyhow::anyhow!("OUTBOX_KEEP_DAYS must be a whole number of days, 1-3650")
+        })?;
+    let outbox = Outbox::new(setting("OUTBOX_DIR", "/outbox"), keep_days);
+    outbox
+        .prepare()
+        .map_err(|e| anyhow::anyhow!("can't set up the outbox {}: {e}", outbox.root().display()))?;
+    tidy(&outbox).await;
+    tracing::info!(dir = %outbox.root().display(), keep_days, "outbox ready");
+    let sweeper = outbox.clone();
+    tokio::spawn(async move {
+        let mut hourly = tokio::time::interval(Duration::from_secs(60 * 60));
+        hourly.tick().await; // the first tick is immediate, and start-up just tidied
+        loop {
+            hourly.tick().await;
+            tidy(&sweeper).await;
+        }
+    });
 
     let settlement = Arc::new(Settlement {
         client: SettlementClient::new(&broker_url, Zeroizing::new(token.trim().to_string()))?,
@@ -80,6 +109,21 @@ async fn main() -> anyhow::Result<()> {
         originator,
     });
     webapp::run(&APP, pages::routes(settlement)).await
+}
+
+/// Delete the outbox's expired files, logging each one; a failure is logged and retried
+/// at the next sweep.
+async fn tidy(outbox: &Outbox) {
+    let swept = outbox.clone();
+    match tokio::task::spawn_blocking(move || swept.tidy(std::time::SystemTime::now())).await {
+        Ok(Ok(removed)) => {
+            for file in removed {
+                tracing::info!(file, "outbox: deleted a file past its keep period");
+            }
+        }
+        Ok(Err(e)) => tracing::warn!(error = %e, "outbox: tidying failed"),
+        Err(e) => tracing::warn!(error = %e, "outbox: tidying stopped"),
+    }
 }
 
 /// Catch typos in the originator settings at startup rather than in the first file.

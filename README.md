@@ -167,6 +167,13 @@ on each rail. **Write … file** then:
 4. reports the file name and SHA-256 to the Broker, or releases the batch (its
    instructions go back to pending) if anything failed.
 
+The files hold the decrypted numbers, so they don't stay: the app deletes each one
+`OUTBOX_KEEP_DAYS` days after it was written (14 by default), checking at start-up and
+then hourly, and logs each file it deletes. The Broker keeps each file's name and
+SHA-256 for good. The same sweep makes the outbox folders 0700 and the files 0600
+again if anything loosened them. In Kubernetes the outbox is `/outbox/files`, a folder
+of the app's own: the volume's root belongs to root and is world-writable.
+
 | Rail | File | Notes |
 |---|---|---|
 | ACH | NACHA, 94-character records in blocks of 10 | a debit entry for the debtor and a credit for the creditor; PPD; entry hash and control totals |
@@ -337,6 +344,12 @@ kubectl -n payment-system get pods           # all eight should be Running
 kubectl -n payment-system exec -it deploy/broker -c broker -- service add-admin <your-name>
 ```
 
+> **Upgrading to the 14-day outbox:** the Settlement app now writes to `/outbox/files`.
+> Move the existing files there once, after re-applying, or they're kept for good:
+> `kubectl -n payment-system exec deploy/settlement-app -- sh -c 'mkdir -p /outbox/files && mv /outbox/ach /outbox/bacs /outbox/card /outbox/sepa /outbox/files/'`
+> (then restart it, `kubectl -n payment-system rollout restart deploy/settlement-app`, to
+> tidy them at once, or wait up to an hour).
+>
 > **Upgrading from the shared sign-in:** the web apps no longer read `WEB_PASSWORD`;
 > delete it from `k8s/web-keys.env` and `k8s/settlement-keys.env`. Add an `ADMIN_TOKEN`
 > (from `keygen`, the same value) to `k8s/broker-keys.env` and a new
@@ -446,7 +459,8 @@ DATABASE_URL='postgres://broker:BROKER_DB_PASSWORD@localhost:5432/payments?sslmo
 # The first admin (same DATABASE_URL as the Broker's): asks for a password.
 cargo run -p broker -- add-admin <your-name>
 
-# Settlement app (needs SEAL_PRIVATE_KEY, SETTLEMENT_TOKEN; writes to OUTBOX_DIR)
+# Settlement app (needs SEAL_PRIVATE_KEY, SETTLEMENT_TOKEN; writes to OUTBOX_DIR, kept
+# OUTBOX_KEEP_DAYS days, 14 by default)
 BROKER_URL=https://localhost:8080 BROKER_CA=certs/ca.crt OUTBOX_DIR=./outbox PORT=3004 \
   cargo run -p settlement-app
 

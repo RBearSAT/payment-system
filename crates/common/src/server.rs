@@ -19,11 +19,12 @@ use tracing_subscriber::EnvFilter;
 /// The system's version (all crates share the workspace version).
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Log to stdout. Control verbosity with RUST_LOG, e.g. RUST_LOG=debug,hyper=info
+/// Log to stdout. Control verbosity with RUST_LOG, e.g. RUST_LOG=debug,hyper=info.
+/// Safe to call again: an app that logs before `webapp::run` sets it up first.
 pub fn init_tracing() {
-    tracing_subscriber::fmt()
+    let _ = tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
-        .init();
+        .try_init();
 }
 
 /// The machine this process runs on. In Kubernetes HOSTNAME is the pod name,
