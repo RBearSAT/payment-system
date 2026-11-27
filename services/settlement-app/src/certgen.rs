@@ -7,6 +7,7 @@
 //! | `broker.crt`, `broker.key` | the Broker's HTTPS (`TLS_CERT`, `TLS_KEY`)                  |
 //! | `db.crt`, `db.key`       | Postgres                                                      |
 //! | `web.crt`, `web.key`     | the Kubernetes Ingress (`*.localhost`)                        |
+//! | `<app>.crt`, `<app>.key` | each web app's own HTTPS in Kubernetes (`payment-app`, `transfer-app`, `account-app`, `money-app`, `settlement-app`); Traefik and the Money hub connect to it |
 //!
 //! The CA's private key is never written: it signs these certificates and is gone. To
 //! renew (they last two years), or if a key leaks, run `certgen` again and replace every
@@ -22,6 +23,16 @@ use rcgen::{
 
 /// How long the certificates last.
 const VALID_MONTHS: u32 = 24;
+
+/// The web apps, by Kubernetes Service name. Each gets its own certificate, so one app's
+/// key can't impersonate another.
+pub const APPS: [&str; 5] = [
+    "payment-app",
+    "transfer-app",
+    "account-app",
+    "money-app",
+    "settlement-app",
+];
 
 /// The names each server certificate answers to: Compose and Kubernetes service names,
 /// and localhost for `cargo run` and the regression test.
@@ -40,11 +51,13 @@ fn servers() -> Vec<(&'static str, Vec<String>)> {
     let web = ["money", "payments", "transfers", "accounts", "settlement"]
         .map(|app| format!("{app}.localhost"))
         .to_vec();
-    vec![
+    let mut servers = vec![
         ("broker", service("broker")),
         ("db", service("db")),
         ("web", web),
-    ]
+    ];
+    servers.extend(APPS.map(|app| (app, service(app))));
+    servers
 }
 
 pub fn run(dir: &Path) -> anyhow::Result<()> {
@@ -111,7 +124,8 @@ pub fn run(dir: &Path) -> anyhow::Result<()> {
     }
 
     println!(
-        "Wrote ca.crt, broker.crt/.key, db.crt/.key and web.crt/.key to {} (valid until {until}).\n\
+        "Wrote ca.crt, and a .crt/.key pair for the Broker (broker), Postgres (db), the Ingress \
+         (web) and each web app, to {} (valid until {until}).\n\
          The .key files are secrets: keep them out of git (certs/ and k8s/certs/ are ignored).",
         dir.display()
     );
@@ -152,6 +166,10 @@ mod tests {
             "db.key",
             "web.crt",
             "web.key",
+            "payment-app.crt",
+            "payment-app.key",
+            "settlement-app.crt",
+            "settlement-app.key",
         ] {
             let text = fs::read_to_string(dir.join(f)).unwrap();
             assert!(text.starts_with("-----BEGIN "), "{f}");

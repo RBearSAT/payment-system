@@ -229,11 +229,19 @@ replace every file. Where each one is used:
 | Broker → Postgres | `sslmode=verify-full` against `ca.crt` (`db.crt`). Postgres refuses any network connection without TLS (`k8s/postgres/pg_hba.conf`) |
 | browser → Ingress (Kubernetes) | HTTPS (`web.crt`); `http://` is redirected to `https://` before reaching an app. Trust `ca.crt` in your browser, or accept the warning once per host |
 | browser → app (Compose) | plain HTTP, but the ports are published on 127.0.0.1 only: it never leaves your machine |
-| Ingress → app, Money hub → app `/health` (Kubernetes) | plain HTTP inside the cluster |
+| Ingress → app (Kubernetes) | HTTPS (each app's own `<app>.crt`). Traefik trusts only `ca.crt` and checks the app's name (`k8s/traefik-backend-tls.yaml`) |
+| Money hub → app `/health` (Kubernetes) | HTTPS: the hub trusts only `ca.crt` (`BROKER_CA`) when its `*_INTERNAL_URL` are `https://`, and won't start with a mix |
+| Compose, inside its networks | apps → Broker → Postgres as above; the hub's `/health` checks and browser → app are plain HTTP on the `apps` network and 127.0.0.1 |
 
-The Broker serves HTTPS whenever `TLS_CERT` and `TLS_KEY` are set; without them (only
-sensible for `cargo run`) it serves plain HTTP, and the apps log a warning when
-`BROKER_URL` isn't `https://`.
+In Kubernetes, then, nothing crosses the cluster network unencrypted. Every service
+(the Broker and each web app) serves HTTPS whenever `TLS_CERT` and `TLS_KEY` are set;
+without them (only sensible for `cargo run` and Compose's web apps) it serves plain
+HTTP, and its callers log a warning.
+
+> **Replacing the certificates** (to renew, or to add the web apps' certificates to a
+> folder made before they existed): `certgen` makes a new CA every time (the old CA's
+> key is gone), so generate a whole new folder, replace `k8s/certs/`, re-apply, and
+> trust the new `ca.crt` in your browser.
 
 > **On this laptop:** Norton's Web/Mail Shield intercepts TLS on `localhost` and re-signs
 > it with its own untrusted root, so **native** processes (`cargo run`,

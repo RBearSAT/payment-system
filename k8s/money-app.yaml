@@ -4,6 +4,11 @@ apiVersion: v1
 kind: Service
 metadata:
   name: money-app
+  annotations:
+    # The app serves HTTPS: Traefik connects with TLS, checking the certificate against
+    # the internal CA and the name money-app.payment-system.svc (traefik-backend-tls.yaml).
+    traefik.ingress.kubernetes.io/service.serversscheme: https
+    traefik.ingress.kubernetes.io/service.serverstransport: payment-system-money-app@kubernetescrd
 spec:
   selector:
     app.kubernetes.io/name: money-app
@@ -53,15 +58,22 @@ spec:
               value: https://accounts.localhost
             - name: SETTLEMENT_URL
               value: https://settlement.localhost
-            # ...and where the hub checks each app is up (inside the cluster).
+            # ...and where the hub checks each app is up (inside the cluster, over HTTPS,
+            # checked against BROKER_CA).
             - name: PAYMENTS_INTERNAL_URL
-              value: http://payment-app:3000
+              value: https://payment-app:3000
             - name: TRANSFERS_INTERNAL_URL
-              value: http://transfer-app:3000
+              value: https://transfer-app:3000
             - name: ACCOUNTS_INTERNAL_URL
-              value: http://account-app:3000
+              value: https://account-app:3000
             - name: SETTLEMENT_INTERNAL_URL
-              value: http://settlement-app:3000
+              value: https://settlement-app:3000
+            # Its own HTTPS certificate (from `certgen`): Traefik and the Money hub connect
+            # over TLS.
+            - name: TLS_CERT
+              value: /certs/money-app.crt
+            - name: TLS_KEY
+              value: /certs/money-app.key
             - name: RUST_LOG
               value: info
             # The Broker token and the sign-in (web-keys).
@@ -77,20 +89,22 @@ spec:
             - name: http
               containerPort: 3000
           volumeMounts:
-            # The private CA, to check the Broker's certificate.
-            - name: internal-ca
+            # Its own certificate and key, and the CA (to check the Broker's).
+            - name: certs
               mountPath: /certs
               readOnly: true
           readinessProbe:
-            httpGet: { path: /health, port: http }
+            httpGet: { path: /health, port: http, scheme: HTTPS }
             periodSeconds: 10
           livenessProbe:
-            httpGet: { path: /health, port: http }
+            httpGet: { path: /health, port: http, scheme: HTTPS }
             periodSeconds: 20
           resources:
             requests: { cpu: 50m, memory: 32Mi }
             limits: { memory: 128Mi }
       volumes:
-        - name: internal-ca
-          configMap:
-            name: internal-ca
+        - name: certs
+          projected:
+            sources:
+              - secret: { name: money-app-tls }
+              - configMap: { name: internal-ca }

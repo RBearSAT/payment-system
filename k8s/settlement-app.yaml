@@ -8,6 +8,11 @@ apiVersion: v1
 kind: Service
 metadata:
   name: settlement-app
+  annotations:
+    # The app serves HTTPS: Traefik connects with TLS, checking the certificate against
+    # the internal CA and the name settlement-app.payment-system.svc (traefik-backend-tls.yaml).
+    traefik.ingress.kubernetes.io/service.serversscheme: https
+    traefik.ingress.kubernetes.io/service.serverstransport: payment-system-settlement-app@kubernetescrd
 spec:
   selector:
     app.kubernetes.io/name: settlement-app
@@ -70,6 +75,12 @@ spec:
             # Our details at each scheme (test values; see services/settlement-app/src/main.rs).
             - name: ORIGINATOR_NAME
               value: Payment System Test
+            # Its own HTTPS certificate (from `certgen`): Traefik and the Money hub connect
+            # over TLS.
+            - name: TLS_CERT
+              value: /certs/settlement-app.crt
+            - name: TLS_KEY
+              value: /certs/settlement-app.key
             - name: RUST_LOG
               value: info
             - name: SEAL_PRIVATE_KEY
@@ -88,15 +99,15 @@ spec:
           volumeMounts:
             - name: outbox
               mountPath: /outbox
-            # The private CA, to check the Broker's certificate.
-            - name: internal-ca
+            # Its own certificate and key, and the CA (to check the Broker's).
+            - name: certs
               mountPath: /certs
               readOnly: true
           readinessProbe:
-            httpGet: { path: /health, port: http }
+            httpGet: { path: /health, port: http, scheme: HTTPS }
             periodSeconds: 10
           livenessProbe:
-            httpGet: { path: /health, port: http }
+            httpGet: { path: /health, port: http, scheme: HTTPS }
             periodSeconds: 20
           resources:
             requests: { cpu: 50m, memory: 32Mi }
@@ -105,6 +116,8 @@ spec:
         - name: outbox
           persistentVolumeClaim:
             claimName: settlement-outbox
-        - name: internal-ca
-          configMap:
-            name: internal-ca
+        - name: certs
+          projected:
+            sources:
+              - secret: { name: settlement-app-tls }
+              - configMap: { name: internal-ca }

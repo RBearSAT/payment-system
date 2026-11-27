@@ -3,6 +3,11 @@ apiVersion: v1
 kind: Service
 metadata:
   name: account-app
+  annotations:
+    # The app serves HTTPS: Traefik connects with TLS, checking the certificate against
+    # the internal CA and the name account-app.payment-system.svc (traefik-backend-tls.yaml).
+    traefik.ingress.kubernetes.io/service.serversscheme: https
+    traefik.ingress.kubernetes.io/service.serverstransport: payment-system-account-app@kubernetescrd
 spec:
   selector:
     app.kubernetes.io/name: account-app
@@ -46,6 +51,12 @@ spec:
             # The header's "Payment System" link goes to the Money hub.
             - name: HUB_URL
               value: https://money.localhost
+            # Its own HTTPS certificate (from `certgen`): Traefik and the Money hub connect
+            # over TLS.
+            - name: TLS_CERT
+              value: /certs/account-app.crt
+            - name: TLS_KEY
+              value: /certs/account-app.key
             - name: RUST_LOG
               value: info
             # The Broker token and the sign-in (web-keys).
@@ -61,20 +72,22 @@ spec:
             - name: http
               containerPort: 3000
           volumeMounts:
-            # The private CA, to check the Broker's certificate.
-            - name: internal-ca
+            # Its own certificate and key, and the CA (to check the Broker's).
+            - name: certs
               mountPath: /certs
               readOnly: true
           readinessProbe:
-            httpGet: { path: /health, port: http }
+            httpGet: { path: /health, port: http, scheme: HTTPS }
             periodSeconds: 10
           livenessProbe:
-            httpGet: { path: /health, port: http }
+            httpGet: { path: /health, port: http, scheme: HTTPS }
             periodSeconds: 20
           resources:
             requests: { cpu: 50m, memory: 32Mi }
             limits: { memory: 128Mi }
       volumes:
-        - name: internal-ca
-          configMap:
-            name: internal-ca
+        - name: certs
+          projected:
+            sources:
+              - secret: { name: account-app-tls }
+              - configMap: { name: internal-ca }
