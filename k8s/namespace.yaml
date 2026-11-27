@@ -2,3 +2,11 @@ apiVersion: v1
 kind: Namespace
 metadata:
   name: payment-system
+  labels:
+    # Refuse any pod that runs as root, can gain privileges, keeps Linux capabilities,
+    # skips seccomp or mounts host paths (Kubernetes' "restricted" Pod Security
+    # standard). Every pod here is written to pass.
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/audit: restricted

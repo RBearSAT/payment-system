@@ -2,14 +2,20 @@
 # Starts Postgres with TLS. The certificate and key (from `settlement-app certgen`) are
 # mounted read-only at /certs. Postgres refuses a key anyone but its owner can read,
 # and a mounted file's permissions can't be relied on (Windows bind mounts, Kubernetes
-# Secrets), so copy both somewhere Postgres owns first, then hand over to the image's
-# usual entrypoint.
+# Secrets), so copy both into a private folder of our own first, then hand over to the
+# image's usual entrypoint.
+#
+# Normally runs as the postgres user (999) with a read-only root filesystem: /tmp and
+# /var/run/postgresql must then be writable mounts. As root it works too (the files are
+# handed to postgres, and the entrypoint drops to it).
 set -eu
-tls=/var/lib/postgresql/tls
-install -d -m 700 -o postgres -g postgres "$tls"
-install -m 644 -o postgres -g postgres /certs/db.crt "$tls/server.crt"
-install -m 600 -o postgres -g postgres /certs/db.key "$tls/server.key"
-install -m 644 -o postgres -g postgres "$(dirname "$0")/pg_hba.conf" "$tls/pg_hba.conf"
+tls=$(mktemp -d /tmp/postgres-tls.XXXXXX) # mode 0700
+install -m 644 /certs/db.crt "$tls/server.crt"
+install -m 600 /certs/db.key "$tls/server.key"
+install -m 644 "$(dirname "$0")/pg_hba.conf" "$tls/pg_hba.conf"
+if [ "$(id -u)" = 0 ]; then
+  chown -R postgres:postgres "$tls"
+fi
 exec docker-entrypoint.sh postgres \
   -c ssl=on \
   -c ssl_cert_file="$tls/server.crt" \

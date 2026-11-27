@@ -24,6 +24,16 @@ spec:
       labels:
         app.kubernetes.io/name: transfer-app
     spec:
+      # Hardening (the namespace enforces the "restricted" Pod Security standard):
+      # no Kubernetes API token (nothing here calls the API), no service-link variables,
+      # never root, and the runtime's default seccomp filter.
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile: { type: RuntimeDefault }
       containers:
         - name: transfer-app
           image: paysys-transfer-app:latest
@@ -43,6 +53,10 @@ spec:
               valueFrom: { secretKeyRef: { name: web-keys, key: APP_TOKEN } }
             - name: WEB_PASSWORD
               valueFrom: { secretKeyRef: { name: web-keys, key: WEB_PASSWORD } }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
           ports:
             - name: http
               containerPort: 3000
@@ -59,6 +73,7 @@ spec:
             periodSeconds: 20
           resources:
             requests: { cpu: 50m, memory: 32Mi }
+            limits: { memory: 128Mi }
       volumes:
         - name: internal-ca
           configMap:

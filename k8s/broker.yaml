@@ -26,11 +26,28 @@ spec:
       labels:
         app.kubernetes.io/name: broker
     spec:
+      # Hardening (the namespace enforces the "restricted" Pod Security standard):
+      # no Kubernetes API token (nothing here calls the API), no service-link variables,
+      # never root, and the runtime's default seccomp filter.
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile: { type: RuntimeDefault }
       # Wait for Postgres before starting the first time.
       initContainers:
         - name: wait-for-db
-          image: postgres:17
+          image: postgres:17@sha256:223efeb196329b55b3b9a13db144956411dbc18e727e59f681c3e0aede6475cf
           command: ["sh", "-c", "until pg_isready -h db -p 5432; do echo waiting for db; sleep 2; done"]
+          # The image's postgres user, so pg_isready has a user name to give.
+          securityContext:
+            runAsUser: 999
+            runAsGroup: 999
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
       containers:
         - name: broker
           # Built locally by `docker compose build`; Never = don't try to pull it from a registry.
@@ -63,6 +80,10 @@ spec:
               valueFrom: { secretKeyRef: { name: broker-keys, key: SETTLEMENT_TOKEN } }
             - name: APP_TOKEN
               valueFrom: { secretKeyRef: { name: broker-keys, key: APP_TOKEN } }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
           ports:
             - name: http
               containerPort: 8080
@@ -82,6 +103,7 @@ spec:
             periodSeconds: 20
           resources:
             requests: { cpu: 50m, memory: 32Mi }
+            limits: { memory: 256Mi }
       volumes:
         # Its own certificate and key, and the CA (to check Postgres'), in one folder.
         - name: certs

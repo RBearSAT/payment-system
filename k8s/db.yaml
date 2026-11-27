@@ -30,9 +30,22 @@ spec:
       labels:
         app.kubernetes.io/name: db
     spec:
+      # Hardening (the namespace enforces the "restricted" Pod Security standard):
+      # no Kubernetes API token (nothing here calls the API), no service-link variables,
+      # never root, and the runtime's default seccomp filter.
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 999
+        seccompProfile: { type: RuntimeDefault }
       containers:
         - name: postgres
-          image: postgres:17
+          # Pinned by digest: the exact image tested. To upgrade, pull the new one, take its
+          # digest (docker image inspect --format '{{index .RepoDigests 0}}' postgres:17) and
+          # change it here, in broker.yaml, compose.yaml and tests/regression.py.
+          image: postgres:17@sha256:223efeb196329b55b3b9a13db144956411dbc18e727e59f681c3e0aede6475cf
           command: ["sh", "/etc/postgresql-custom/start-postgres.sh"]
           envFrom:
             - secretRef:
@@ -41,6 +54,10 @@ spec:
             # Keep data in a subfolder so Postgres never trips over files in the volume root.
             - name: PGDATA
               value: /var/lib/postgresql/data/pgdata
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
           ports:
             - name: postgres
               containerPort: 5432
@@ -50,6 +67,7 @@ spec:
             periodSeconds: 5
           resources:
             requests: { cpu: 50m, memory: 128Mi }
+            limits: { memory: 512Mi }
           volumeMounts:
             - name: pgdata
               mountPath: /var/lib/postgresql/data
@@ -59,6 +77,12 @@ spec:
             - name: config
               mountPath: /etc/postgresql-custom
               readOnly: true
+            # The root filesystem is read-only: start-postgres.sh's copies go to /tmp, and
+            # the server's socket and lock file to /var/run/postgresql.
+            - name: tmp
+              mountPath: /tmp
+            - name: run
+              mountPath: /var/run/postgresql
       volumes:
         - name: tls
           secret:
@@ -66,6 +90,10 @@ spec:
         - name: config
           configMap:
             name: postgres-config
+        - name: tmp
+          emptyDir: { medium: Memory, sizeLimit: 16Mi }
+        - name: run
+          emptyDir: { medium: Memory, sizeLimit: 16Mi }
   volumeClaimTemplates:
     - metadata:
         name: pgdata
