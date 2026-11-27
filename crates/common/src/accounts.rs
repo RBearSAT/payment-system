@@ -332,6 +332,8 @@ pub struct Account {
     pub status: AccountStatus,
     pub kind: AccountKind,
     pub details: AccountDetails,
+    /// Who it belongs to: an Identity user name.
+    pub owner: String,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -440,6 +442,10 @@ fn clean_name(name: &str) -> Result<String, String> {
 pub struct NewBankAccount {
     pub name: String,
     pub details: NewBankAccountDetails,
+    /// Who it's for: an Identity user name. Only an admin may name someone else; absent
+    /// means whoever is signed in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -501,6 +507,10 @@ pub struct NewExternalAccount {
     #[serde(default)]
     pub currency: String,
     pub details: NewAccountDetails,
+    /// Who it's for: an Identity user name. Only an admin may name someone else; absent
+    /// means whoever is signed in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
 }
 
 /// The kind-specific part of a new external account, tagged by `"kind"`. UK, EU and
@@ -707,6 +717,10 @@ pub struct NewBillingAccount {
     /// The customer's account number with the biller: it goes in the ACH entry so the
     /// biller knows whose bill is paid.
     pub customer_number: Sensitive,
+    /// Who it's for: an Identity user name. Only an admin may name someone else; absent
+    /// means whoever is signed in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
 }
 
 /// The longest customer number: the NACHA individual ID field.
@@ -757,6 +771,13 @@ impl NewBillingAccount {
     }
 }
 
+/// Body of `PUT /v1/{family}/{id}/owner` (admins only).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccountOwnerChange {
+    /// The Identity user name it now belongs to.
+    pub owner: String,
+}
+
 /// Body of `PATCH /v1/{family}/{id}`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AccountStatusChange {
@@ -777,6 +798,7 @@ mod tests {
 
     fn us() -> NewExternalAccount {
         NewExternalAccount {
+            owner: None,
             name: "  Jane   Doe ".into(),
             currency: "".into(),
             details: NewAccountDetails::UsBank {
@@ -843,6 +865,7 @@ mod tests {
         );
         let pan = bank().card_number(7);
         let card = NewExternalAccount {
+            owner: None,
             name: "Jane".into(),
             currency: "USD".into(),
             details: NewAccountDetails::Card {
@@ -874,6 +897,7 @@ mod tests {
     #[test]
     fn validates_foreign_and_card_accounts() {
         let uk = NewExternalAccount {
+            owner: None,
             name: "Sam Smith".into(),
             currency: "GBP".into(),
             details: NewAccountDetails::UkBank {
@@ -890,6 +914,7 @@ mod tests {
         assert_eq!(uk.identity.expose(), "uk_bank:123456:31415926");
 
         let eu = NewExternalAccount {
+            owner: None,
             name: "Max Mustermann".into(),
             currency: String::new(),
             details: NewAccountDetails::EuBank {
@@ -905,6 +930,7 @@ mod tests {
         assert_eq!(eu.details.bic.as_deref(), Some("COBADEFFXXX"));
 
         let wire = || NewExternalAccount {
+            owner: None,
             name: "Tanaka Taro".into(),
             currency: "jpy".into(),
             details: NewAccountDetails::OtherBank {
@@ -941,6 +967,7 @@ mod tests {
         assert!(bad.validate(today(), &bank()).unwrap_err().contains("SEPA"));
 
         let card = NewExternalAccount {
+            owner: None,
             name: "Jane Doe".into(),
             currency: "jpy".into(),
             details: NewAccountDetails::Card {
@@ -983,6 +1010,7 @@ mod tests {
     #[test]
     fn validates_bank_and_billing_accounts() {
         let ok = NewBankAccount {
+            owner: None,
             name: " Jane  Doe".into(),
             details: NewBankAccountDetails::CreditCard {
                 credit_limit_minor: 500_000,
@@ -994,6 +1022,7 @@ mod tests {
         assert_eq!(ok.kind(), AccountKind::CreditCard);
         for limit in [0, -1, MAX_CREDIT_LIMIT_MINOR + 1] {
             let bad = NewBankAccount {
+                owner: None,
                 name: "Jane".into(),
                 details: NewBankAccountDetails::CreditCard {
                     credit_limit_minor: limit,
@@ -1004,6 +1033,7 @@ mod tests {
         assert_eq!(issued_card_expiry(today()), (11, 2030));
 
         let bill = NewBillingAccount {
+            owner: None,
             name: "City Power".into(),
             linked_account: " EXT-00001001 ".into(),
             customer_number: Sensitive::new("98-7654 321"),
@@ -1020,6 +1050,7 @@ mod tests {
             ("EXT-00001001", "1234567890123456"),
         ] {
             let bad = NewBillingAccount {
+                owner: None,
                 name: "City Power".into(),
                 linked_account: linked.into(),
                 customer_number: Sensitive::new(number),
@@ -1039,6 +1070,7 @@ mod tests {
             status: AccountStatus::Active,
             kind: v.kind,
             details: v.details,
+            owner: "alice".into(),
             created_at: Utc::now(),
             updated_at: Utc::now(),
         };

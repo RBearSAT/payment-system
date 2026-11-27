@@ -194,6 +194,8 @@ services:
     environment:
       DATABASE_URL: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}?sslmode=verify-full&sslrootcert=/certs/ca.crt
       BROKER_DB_PASSWORD: ${BROKER_DB_PASSWORD}
+      # Who gets accounts and instructions from before owners (see .env.example).
+      EXISTING_DATA_OWNER: ${EXISTING_DATA_OWNER:-}
     volumes:
       - *ca
     networks: [data]

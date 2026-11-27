@@ -36,7 +36,7 @@ use sqlx::PgConnection;
 use crate::{
     AppState,
     account_checks::{self, Parties},
-    auth::{self, Actor, Caller},
+    auth::{self, Actor, Caller, Scope},
     error::AppError,
 };
 
@@ -141,6 +141,8 @@ async fn create_quote(
 ) -> Result<(StatusCode, Json<Quote>), AppError> {
     caller.require(Caller::App, "quote payments abroad")?;
     let person = actor.user()?.to_string();
+    // A user is quoted only between their own accounts, like the payment itself.
+    let scope = actor.scope()?;
     let q = payload
         .map(|Json(q)| q)
         .map_err(|e| AppError::BadRequest(e.body_text()))?;
@@ -170,14 +172,21 @@ async fn create_quote(
         let mut tx = s.db.begin().await?;
         let accounts = account_checks::load(&mut tx, &[debtor, creditor]).await?;
         tx.rollback().await?;
-        let currency = |r: &str| accounts.get(r).map(|a| a.currency.clone());
+        // To a user, someone else's account is as missing as one that doesn't exist.
+        let currency = |r: &str| {
+            accounts
+                .get(r)
+                .filter(|a| scope.owner().is_none_or(|o| a.owner == o))
+                .map(|a| a.currency.clone())
+        };
         let (Some(source), Some(target)) = (currency(debtor), currency(creditor)) else {
-            return Err(AppError::BadRequest(
-                "an account in the request doesn't exist".into(),
-            ));
+            return Err(AppError::BadRequest(match scope {
+                Scope::All => "an account in the request doesn't exist".into(),
+                Scope::Own(_) => "an account in the request isn't one of yours".into(),
+            }));
         };
         let rail = account_checks::evaluate(
-            &parties(debtor, creditor, &target, 1),
+            &parties(debtor, creditor, &target, 1, &scope),
             &accounts,
             Utc::now().date_naive(),
         )
@@ -229,7 +238,7 @@ async fn create_quote(
     let mut tx = s.db.begin().await?;
     let rail = account_checks::check(
         &mut tx,
-        &parties(debtor, creditor, &target_currency, target_minor),
+        &parties(debtor, creditor, &target_currency, target_minor, &scope),
         Utc::now().date_naive(),
     )
     .await?
@@ -283,13 +292,20 @@ async fn create_quote(
     ))
 }
 
-fn parties<'a>(debtor: &'a str, creditor: &'a str, currency: &'a str, amount: i64) -> Parties<'a> {
+fn parties<'a>(
+    debtor: &'a str,
+    creditor: &'a str,
+    currency: &'a str,
+    amount: i64,
+    scope: &'a Scope,
+) -> Parties<'a> {
     Parties {
         kind: InstructionKind::Payment,
         currency,
         amount_minor: amount,
         debtor,
         creditor,
+        only_owner: scope.owner(),
     }
 }
 

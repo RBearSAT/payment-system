@@ -53,13 +53,15 @@ numbers.
 with their numbers encrypted (see [Accounts](#accounts)): the Bank's own (`ACC-`: deposits
 and the credit cards it issues), external ones (`EXT-`: US, UK, EU and other foreign bank
 accounts, and test cards) and billers (`BIL-`). **Account Management** opens the Bank's
-own; **External accounts** (`/money/accounts`) adds outside accounts and billers. Both
-freeze, unfreeze and close them. **Payments**, **Transfers**, **Disbursements** and **Bill
+own; **External accounts** (`/money/accounts`) adds outside accounts and billers. Every
+account belongs to a person, and you see only your own; admins see everyone's, and alone
+freeze, unfreeze, close or give one to someone else (see [Owners](#owners)). **Payments**, **Transfers**, **Disbursements** and **Bill
 payments** create instructions between accounts picked from a list; all four are the same
 shared page (`crates/common/src/instruction_pages.rs`) set up for their kind. Between two of
 the Bank's own accounts money moves at once (a book transfer); everything else goes out in
 a file: **Settlement** writes each rail's transaction file (NACHA, Bacs, SEPA, card batch)
-to its outbox, and then records the bank's answer for each instruction (Complete / Fail). **Identity** (`/identity/users`,
+to its outbox, and then records the bank's answer for each instruction (Complete / Fail);
+it works for the whole Bank, so it's for admins only. **Identity** (`/identity/users`,
 admins only) manages who may sign in.
 
 **Sign in** once, at Identity, with your own name and password (see
@@ -235,6 +237,35 @@ number is never used twice (`ACC-00001001`, then `EXT-00001002`). References can
 | `card` | EXT | card number | brand, expiry | Luhn, **published test cards only**, not expired, not in the Bank's BIN | any |
 | `biller` | BIL | the customer's number with the biller (1–15 letters and digits; other characters are dropped) | the linked EXT- US bank account | | USD |
 
+### Owners
+
+Every account has an **owner**, the Identity user it belongs to, and every instruction
+records who **submitted** it (`submitted_by`), both taken from the signed-in person's
+identity token, never from what a page sends.
+
+| | user | admin |
+|---|---|---|
+| See accounts | their own (anyone else's is 404) | all, with their owners |
+| Open an account | for themselves | for anyone (`"owner"` in the body) |
+| Pay from and to | their own accounts only | any |
+| See instructions | ones they submitted, or that touch their accounts | all |
+| Cancel an instruction | ones they submitted | any |
+| Freeze, unfreeze, close, give to someone else | no (403) | yes |
+| Activity (audit log) | their own changes | everyone's |
+
+To a user, someone else's account reads exactly like one that doesn't exist ("isn't one
+of yours"), so references in use can't be found by trying them. An outside account or a
+bill can be open once **per person**: two people may each add the same landlord, and
+neither learns the other has. The Settlement app works for the whole Bank and sees
+everything. The rules are in `services/broker/src/auth.rs` (who sees what) and
+`account_checks.rs` (which accounts an instruction may use).
+
+**Accounts from before owners** belong to one person, named once when the migration
+runs: set `EXISTING_DATA_OWNER` (an Identity user name) for `broker migrate`
+(`k8s/secrets.env` or `.env`). On a database that already has accounts or instructions,
+the migration refuses to run without it. Instructions take their submitter from the audit
+log, or that same person when the log has no record (older ones predate it).
+
 The Bank's identity is `BANK_ROUTING_NUMBER` (default `091000019`) and `BANK_CARD_BIN`
 (default `92026110`): its deposits are numbered under the one, its cards under the other,
 and its ACH files are sent from that routing number. Issued numbers are random, not
@@ -375,14 +406,17 @@ private key means the stored numbers can't be decrypted again: keep a copy safe.
   only with Identity's token for them (`X-Identity-Token`, 60 seconds, PASETO v4.public).
   The Broker checks it against `IDENTITY_PUBLIC_KEY`: a bad one gets 401. It keeps no
   users of its own and takes no other word for who someone is: the old `X-Acting-User`
-  header is refused (400). They may open and change accounts, create, list and cancel
-  instructions, read `/summary`.
+  header is refused (400). They may open accounts, create, list and cancel instructions,
+  read `/summary`, always for that person: every account and instruction call names one,
+  reads included (400 without), and sees only what that person may (see [Owners](#owners)).
 - **The Settlement app** calls it with `SETTLEMENT_TOKEN`: claim batches and receive
   sealed numbers, read instructions, and record bank results. It's the only caller that
   can mark an instruction completed or failed, and it can't open accounts or create or
   cancel instructions.
 - **Admins** manage users at Identity (`/identity/users`); the Broker has no sign-in or
-  user endpoints.
+  user endpoints. The role in the identity token decides the rest: only an admin freezes,
+  closes or reassigns accounts, opens one for someone else, or sees other people's
+  accounts, instructions and audit entries.
 - Anything else that can reach the Broker gets 401; only `/health`, `/health/db` and
   answer without a token (`/status`, with the Broker's version, host and database details,
   needs one of the two). Rules: `services/broker/src/auth.rs`.
@@ -573,6 +607,11 @@ kubectl -n payment-system get pods           # all thirteen should be Running
 kubectl -n payment-system exec -it deploy/identity -c identity -- service add-admin <your-name>
 ```
 
+> **Owners (phase 8, step 1):** the cluster already has accounts and instructions, so add
+> `EXISTING_DATA_OWNER=<user name>` to `k8s/secrets.env` before re-applying: the
+> Broker's `migrate` step gives them all to that person (it refuses to run without it).
+> It's read once; it can stay or go afterwards.
+>
 > **The Broker without users (phase 6):** nothing to add. `ADMIN_TOKEN` can come out of
 > `k8s/broker-keys.env` (the Broker ignores it now), and `k8s/users-keys.env` can go. The
 > Broker's migration retires its users table (see *Users from before Identity*).
@@ -815,16 +854,17 @@ Without the right one: 401 (none or unknown) or 403 (the other token).
 | POST | `/v1/fx/quotes` | app | Quote a payment abroad (see *Payments abroad*); 201, 503 if the correspondent can't be reached |
 | GET | `/v1/{type}` | app, settlement | That type only, newest first. Optional `?status=`, `?limit=` (1–200, default 50) |
 | GET | `/v1/{type}/{id}` | app, settlement | Fetch one; 404 if it's another type |
-| POST | `/v1/{type}/{id}/cancel` | app | Cancel a pending one; 404 if it's another type |
+| POST | `/v1/{type}/{id}/cancel` | app | Cancel a pending one; 404 if it's another type; 403 for a user who didn't submit it |
 | GET | `/v1/transactions` | app, settlement | Every type, newest first. Optional `?kind=`, `?status=`, `?limit=` |
 | GET | `/v1/transactions/{id}` | app, settlement | Fetch one, whatever its type |
 | POST | `/v1/transactions/{id}/result` | settlement | `{"status": "completed"}` or `"failed"`, for a `submitted` one |
 | POST | `/v1/{family}` | app | Open an account (`bank-accounts`, `external-accounts` or `billing-accounts`; bodies above); 201, or 409 if it's already open |
 | GET | `/v1/{family}` | app | That family, newest first. Optional `?status=`, `?limit=` (1–200, default 50) |
 | GET | `/v1/{family}/{id}` | app | Fetch one (ids are per family) |
-| PATCH | `/v1/{family}/{id}` | app | `{"status": "active" \| "frozen" \| "closed"}`; follows the lifecycle above |
+| PATCH | `/v1/{family}/{id}` | app | `{"status": "active" \| "frozen" \| "closed"}`; follows the lifecycle above; admins only |
+| PUT | `/v1/{family}/{id}/owner` | app | `{"owner": "alice"}`: give it to someone else; admins only; 409 if they already have it open |
 | GET | `/v1/accounts` | app | Every family, newest first. Optional `?family=bank,external`, `?status=`, `?limit=` |
-| GET | `/summary` | app | Counts of instructions (by kind and status) and accounts (by family and status), completed volume per kind and currency, and files written; used by the hub |
+| GET | `/summary` | app | Counts of instructions (by kind and status) and accounts (by family and status), completed volume per kind and currency, and files written; a user's count only what they may see; used by the hub |
 | GET | `/settlement` | settlement | Pending per rail and the latest batches |
 | POST | `/settlement/batches` | settlement | `{"rail": "ach"}`: claim pending instructions; returns them with sealed numbers |
 | POST | `/settlement/batches/{id}/written` | settlement | `{"file_name", "file_sha256"}` |

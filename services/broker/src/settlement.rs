@@ -238,6 +238,9 @@ async fn claim(
             amount_minor: i.amount_minor,
             debtor: &i.debtor_account,
             creditor: &i.creditor_account,
+            // Checked again for the Bank, not for whoever submitted it: an account given
+            // to someone else since doesn't stop its file.
+            only_owner: None,
         };
         match account_checks::evaluate(&parties, &accounts, today) {
             Ok(rail) if rail == req.rail => ok.push(i),

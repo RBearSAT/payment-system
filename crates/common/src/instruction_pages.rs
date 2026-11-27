@@ -131,6 +131,8 @@ struct Party {
 struct Row {
     id: i64,
     created: String,
+    /// Who submitted it.
+    submitted_by: String,
     from: Party,
     to: Party,
     reference: String,
@@ -175,7 +177,11 @@ impl Row {
             to: party(i.creditor_account),
             reference: i.reference,
             rail: i.rail.label(),
-            can_cancel: i.status.can_become(InstructionStatus::Cancelled),
+            // Whoever submitted it may cancel it, and an admin any (the Broker checks).
+            can_cancel: i.status.can_become(InstructionStatus::Cancelled)
+                && (crate::users::acting_is_admin()
+                    || crate::users::acting_user().is_some_and(|me| *me == *i.submitted_by)),
+            submitted_by: i.submitted_by,
             awaiting_bank: i.status == InstructionStatus::Submitted,
             fx_note: i.fx.as_ref().map(|f| {
                 format!(

@@ -4,7 +4,12 @@
 //! |--------|--------------------------|-----------------------------------------------------|
 //! | GET    | `/`                      | Account list (`?status=` tabs) + open-account form (`?new=credit_card` picks the kind) |
 //! | POST   | `/accounts`              | Open an account, then back to the list              |
-//! | POST   | `/accounts/{id}/status`  | Freeze / unfreeze / close, then back to the list    |
+//! | POST   | `/accounts/{id}/status`  | Freeze / unfreeze / close, then back to the list (admins) |
+//! | POST   | `/accounts/{id}/owner`   | Give it to someone else, then back to the list (admins) |
+//!
+//! Everyone sees only their own accounts and opens them for themselves; an admin sees
+//! them all, with their owners, and may open one for someone else, freeze, close or give
+//! one away. The Broker enforces all of that; the page only offers what's allowed.
 //!
 //! The Bank issues each account's number (and a credit card's card number and expiry)
 //! itself, so the form only asks for the holder and the kind. Accounts at other banks
@@ -47,6 +52,7 @@ pub fn routes() -> Router<AppContext> {
         .route("/", get(list))
         .route("/accounts", post(create))
         .route("/accounts/{id}/status", post(change_status))
+        .route("/accounts/{id}/owner", post(change_owner))
         .route("/summary.json", get(summary_json))
 }
 
@@ -84,6 +90,8 @@ struct AccountsPage {
     form_error: Option<String>,
     /// Open the form section (after a rejected submit, or when a kind was picked).
     form_open: bool,
+    /// An admin: show owners, the owner field and the admin's actions.
+    admin: bool,
 }
 
 /// One account, formatted for display, with the actions its status allows.
@@ -102,6 +110,8 @@ struct Row {
     currency: String,
     status: AccountStatus,
     opened: String,
+    /// Who it belongs to (shown to admins).
+    owner: String,
     can_freeze: bool,
     can_unfreeze: bool,
     can_close: bool,
@@ -126,6 +136,7 @@ impl From<Account> for Row {
                 .map(|l| format_amount(l, &a.currency))
                 .unwrap_or_default(),
             opened: a.created_at.format("%Y-%m-%d").to_string(),
+            owner: a.owner,
             account_ref: a.account_ref,
             name: a.name,
             currency: a.currency,
@@ -196,6 +207,7 @@ fn parse_kind(raw: &str) -> Result<AccountKind, PageError> {
 enum Done {
     Opened(i64),
     Changed(i64, AccountStatus),
+    GivenTo(i64),
 }
 
 async fn list_page(
@@ -223,8 +235,16 @@ async fn list_page(
     let notice = error.or(match done {
         Some(Done::Opened(id)) => Some(Notice::info(format!("{} opened.", label(id)))),
         Some(Done::Changed(id, s)) => Some(Notice::info(format!("{} is now {s}.", label(id)))),
+        Some(Done::GivenTo(id)) => Some(Notice::info(
+            accounts
+                .iter()
+                .find(|a| a.id == id)
+                .map(|a| format!("Account {} now belongs to {}.", a.account_ref, a.owner))
+                .unwrap_or_else(|| format!("Account #{id} has a new owner.")),
+        )),
         None => None,
     });
+    let admin = common::users::acting_is_admin();
 
     let status = if form_error.is_some() || notice.as_ref().is_some_and(|n| n.is_error) {
         StatusCode::BAD_REQUEST
@@ -235,13 +255,26 @@ async fn list_page(
         app: ctx.app,
         tabs: tabs(filter),
         filter,
-        rows: accounts.into_iter().map(Row::from).collect(),
+        rows: accounts
+            .into_iter()
+            .map(Row::from)
+            .map(|mut r| {
+                // Only admins freeze or close: a user's page offers neither.
+                if !admin {
+                    r.can_freeze = false;
+                    r.can_unfreeze = false;
+                    r.can_close = false;
+                }
+                r
+            })
+            .collect(),
         limit: LIST_LIMIT,
         notice,
         kind_tabs: kind_tabs(form.kind),
         form_open: form_open || form_error.is_some(),
         form,
         form_error,
+        admin,
     })?;
     Ok((status, page).into_response())
 }
@@ -256,6 +289,7 @@ struct ListQuery {
     opened: Option<i64>,
     changed: Option<i64>,
     to: Option<String>,
+    given: Option<i64>,
 }
 
 async fn list(
@@ -267,9 +301,10 @@ async fn list(
         None | Some("") => (AccountKind::Deposit, false),
         Some(k) => (parse_kind(k)?, true),
     };
-    let done = match (q.opened, q.changed, q.to.as_deref().map(str::parse)) {
-        (Some(id), _, _) => Some(Done::Opened(id)),
-        (_, Some(id), Some(Ok(status))) => Some(Done::Changed(id, status)),
+    let done = match (q.opened, q.changed, q.to.as_deref().map(str::parse), q.given) {
+        (Some(id), _, _, _) => Some(Done::Opened(id)),
+        (_, Some(id), Some(Ok(status)), _) => Some(Done::Changed(id, status)),
+        (_, _, _, Some(id)) => Some(Done::GivenTo(id)),
         _ => None,
     };
     list_page(
@@ -298,6 +333,9 @@ pub struct OpenForm {
     account_type: String,
     #[serde(default)]
     credit_limit: String,
+    /// Admins only: whose account it is (blank: the admin's own).
+    #[serde(default)]
+    owner: String,
 }
 
 pub struct FormValues {
@@ -305,6 +343,7 @@ pub struct FormValues {
     name: String,
     account_type: String,
     credit_limit: String,
+    owner: String,
     currency: &'static str,
 }
 
@@ -315,6 +354,7 @@ impl FormValues {
             name: String::new(),
             account_type: UsAccountType::Checking.as_str().into(),
             credit_limit: String::new(),
+            owner: String::new(),
             currency: CURRENCY,
         }
     }
@@ -327,6 +367,7 @@ impl OpenForm {
             name: self.name.clone(),
             account_type: self.account_type.clone(),
             credit_limit: self.credit_limit.clone(),
+            owner: self.owner.clone(),
             currency: CURRENCY,
         }
     }
@@ -341,9 +382,11 @@ impl OpenForm {
                 account_type: self.account_type.parse()?,
             },
         };
+        let owner = self.owner.trim();
         Ok(NewBankAccount {
             name: self.name.clone(),
             details,
+            owner: (!owner.is_empty()).then(|| owner.to_string()),
         })
     }
 }
@@ -432,6 +475,49 @@ async fn change_status(
                 filter,
                 None,
                 Some(notice),
+                FormValues::new(AccountKind::Deposit),
+                None,
+                false,
+            )
+            .await
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+// ---- POST /accounts/{id}/owner ----
+
+#[derive(Deserialize)]
+struct OwnerForm {
+    #[serde(default)]
+    owner: String,
+    /// The list's current status tab, so we can return to it.
+    #[serde(default)]
+    filter: String,
+}
+
+async fn change_owner(
+    State(ctx): State<AppContext>,
+    Path(id): Path<i64>,
+    Form(form): Form<OwnerForm>,
+) -> Result<Response, PageError> {
+    let filter = parse_filter(Some(&form.filter))?;
+    match ctx
+        .broker
+        .change_account_owner(AccountFamily::Bank, id, form.owner.trim())
+        .await
+    {
+        Ok(_) => {
+            let back = list_url(filter);
+            let sep = if back.contains('?') { '&' } else { '?' };
+            Ok(Redirect::to(&format!("{back}{sep}given={id}")).into_response())
+        }
+        Err(BrokerError::Rejected(msg)) => {
+            list_page(
+                &ctx,
+                filter,
+                None,
+                Some(Notice::error(capitalize(&msg))),
                 FormValues::new(AccountKind::Deposit),
                 None,
                 false,

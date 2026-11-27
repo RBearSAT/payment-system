@@ -15,6 +15,11 @@
 //! lists, and records the bank's result. Nobody else. Unknown query parameters are
 //! refused (400), so `/v1/payments?kind=transfer` can't quietly mean something else.
 //!
+//! Every instruction records who submitted it (`submitted_by`, from their identity
+//! token). A user sees the ones they submitted and the ones that touch their own
+//! accounts (anyone else's is 404), uses only their own accounts, and cancels only what
+//! they submitted; an admin sees and cancels any. The Settlement app sees them all.
+//!
 //! There's deliberately no DELETE: financial records are cancelled, never removed.
 //!
 //! The accounts are checked when an instruction is created, which also decides its rail
@@ -43,8 +48,7 @@ use crate::{
     AppState,
     account_checks::{self, Parties},
     audit,
-    auth::Actor,
-    auth::{self, Caller},
+    auth::{self, Actor, Caller, Scope},
     error::AppError,
     settlement,
 };
@@ -99,8 +103,19 @@ pub struct Row {
     fx_rate_source: Option<String>,
     fx_quoted_at: Option<DateTime<Utc>>,
     failure_reason: Option<String>,
+    submitted_by: String,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
+}
+
+/// SQL: the instruction (in `payment_instructions`) may be seen by the person bound as
+/// `$n`, NULL meaning everyone: they submitted it, or it touches one of their accounts.
+pub fn visible_to(n: u8) -> String {
+    format!(
+        "(${n}::text IS NULL OR submitted_by = ${n} OR EXISTS (
+             SELECT 1 FROM account_directory d
+             WHERE d.owner = ${n} AND d.account_ref IN (debtor_account, creditor_account)))"
+    )
 }
 
 impl Row {
@@ -152,6 +167,7 @@ impl Row {
             batch_id: self.batch_id,
             fx,
             failure_reason: self.failure_reason,
+            submitted_by: self.submitted_by,
             created_at: self.created_at,
             updated_at: self.updated_at,
         })
@@ -174,7 +190,8 @@ async fn create(
     payload: Result<Json<NewTransaction>, JsonRejection>,
 ) -> Result<(StatusCode, Json<Instruction>), AppError> {
     caller.require(Caller::App, "create instructions")?;
-    actor.user()?;
+    let submitted_by = actor.user()?.to_string();
+    let scope = actor.scope()?;
     let new = body(payload)?
         .of_kind(kind)
         .normalized()
@@ -188,6 +205,7 @@ async fn create(
         amount_minor: new.amount_minor,
         debtor: &new.debtor_account,
         creditor: &new.creditor_account,
+        only_owner: scope.owner(),
     };
     let rail = account_checks::check(&mut tx, &parties, Utc::now().date_naive())
         .await?
@@ -221,9 +239,9 @@ async fn create(
         "INSERT INTO payment_instructions
              (kind, amount_minor, currency, debtor_account, creditor_account, reference, rail,
               status, source_amount_minor, source_currency, fx_rate, fx_mid_rate,
-              fx_margin_bps, fx_quote_id, fx_rate_source, fx_quoted_at)
+              fx_margin_bps, fx_quote_id, fx_rate_source, fx_quoted_at, submitted_by)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::numeric, $12::numeric, $13, $14,
-                 $15, $16)
+                 $15, $16, $17)
          RETURNING *",
     )
     .bind(new.kind.as_str())
@@ -242,6 +260,7 @@ async fn create(
     .bind(fx.as_ref().map(|f| f.quote_id.as_str()))
     .bind(fx.as_ref().map(|f| f.rate_source.as_str()))
     .bind(fx.as_ref().map(|f| f.quoted_at))
+    .bind(&submitted_by)
     .fetch_one(&mut *tx)
     .await?;
     let instruction = row.into_instruction()?;
@@ -301,22 +320,27 @@ struct KindListParams {
 async fn list_kind(
     State(s): State<AppState>,
     Extension(kind): Extension<InstructionKind>,
+    Extension(actor): Extension<Actor>,
     params: Result<Query<KindListParams>, QueryRejection>,
 ) -> Result<Json<Vec<Instruction>>, AppError> {
+    let scope = actor.scope()?;
     let Query(p) = params.map_err(|e| AppError::BadRequest(e.body_text()))?;
-    list(&s, Some(kind), p.status, p.limit).await
+    list(&s, &scope, Some(kind), p.status, p.limit).await
 }
 
 async fn list_all(
     State(s): State<AppState>,
+    Extension(actor): Extension<Actor>,
     params: Result<Query<ListParams>, QueryRejection>,
 ) -> Result<Json<Vec<Instruction>>, AppError> {
+    let scope = actor.scope()?;
     let Query(p) = params.map_err(|e| AppError::BadRequest(e.body_text()))?;
-    list(&s, p.kind, p.status, p.limit).await
+    list(&s, &scope, p.kind, p.status, p.limit).await
 }
 
 async fn list(
     s: &AppState,
+    scope: &Scope,
     kind: Option<InstructionKind>,
     status: Option<InstructionStatus>,
     limit: Option<i64>,
@@ -328,16 +352,19 @@ async fn list(
         )));
     }
     // NULL filter = "any", so one query covers every combination.
-    let rows = sqlx::query_as::<_, Row>(
+    let rows = sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(format!(
         "SELECT * FROM payment_instructions
          WHERE ($1::text IS NULL OR kind = $1)
            AND ($2::text IS NULL OR status = $2)
+           AND {}
          ORDER BY id DESC
          LIMIT $3",
-    )
+        visible_to(4)
+    )))
     .bind(kind.map(InstructionKind::as_str))
     .bind(status.map(InstructionStatus::as_str))
     .bind(limit)
+    .bind(scope.owner())
     .fetch_all(&s.db)
     .await?;
     let instructions = rows
@@ -350,25 +377,37 @@ async fn list(
 async fn fetch_kind(
     State(s): State<AppState>,
     Extension(kind): Extension<InstructionKind>,
+    Extension(actor): Extension<Actor>,
     Path(id): Path<i64>,
 ) -> Result<Json<Instruction>, AppError> {
-    let row =
-        sqlx::query_as::<_, Row>("SELECT * FROM payment_instructions WHERE id = $1 AND kind = $2")
-            .bind(id)
-            .bind(kind.as_str())
-            .fetch_one(&s.db)
-            .await?;
-    Ok(Json(row.into_instruction()?))
+    fetch(&s, &actor.scope()?, id, Some(kind)).await
 }
 
 async fn fetch_any(
     State(s): State<AppState>,
+    Extension(actor): Extension<Actor>,
     Path(id): Path<i64>,
 ) -> Result<Json<Instruction>, AppError> {
-    let row = sqlx::query_as::<_, Row>("SELECT * FROM payment_instructions WHERE id = $1")
-        .bind(id)
-        .fetch_one(&s.db)
-        .await?;
+    fetch(&s, &actor.scope()?, id, None).await
+}
+
+/// One instruction (of `kind`, when given), if `scope` may see it; 404 otherwise.
+async fn fetch(
+    s: &AppState,
+    scope: &Scope,
+    id: i64,
+    kind: Option<InstructionKind>,
+) -> Result<Json<Instruction>, AppError> {
+    let row = sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(format!(
+        "SELECT * FROM payment_instructions
+         WHERE id = $1 AND ($2::text IS NULL OR kind = $2) AND {}",
+        visible_to(3)
+    )))
+    .bind(id)
+    .bind(kind.map(InstructionKind::as_str))
+    .bind(scope.owner())
+    .fetch_one(&s.db)
+    .await?;
     Ok(Json(row.into_instruction()?))
 }
 
@@ -381,6 +420,17 @@ async fn cancel(
     Path(id): Path<i64>,
 ) -> Result<Json<Instruction>, AppError> {
     caller.require(Caller::App, "cancel instructions")?;
+    // A user cancels only what they submitted; one they can merely see (it touches their
+    // account) is 403, and one they can't see is 404.
+    let scope = actor.scope()?;
+    let Json(seen) = fetch(&s, &scope, id, Some(kind)).await?;
+    if let Scope::Own(me) = &scope
+        && seen.submitted_by != **me
+    {
+        return Err(AppError::Forbidden(
+            "only whoever submitted an instruction, or an admin, may cancel it".into(),
+        ));
+    }
     change_status(
         &s,
         &actor,

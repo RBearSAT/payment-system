@@ -255,6 +255,8 @@ pub struct Instruction {
     /// Failed: why, when the bank said.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_reason: Option<String>,
+    /// Who submitted it: an Identity user name, from their identity token.
+    pub submitted_by: String,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }

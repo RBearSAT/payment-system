@@ -7,10 +7,11 @@
 //! and read these rows: not change or delete them.
 //!
 //! `GET /audit?limit=&actor=` lists the newest first, for the web apps (the Money hub's
-//! Activity page).
+//! Activity page). An admin sees everyone's; a user only their own (asking for someone
+//! else's is 403).
 
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::{Query, State},
     middleware,
     routing::get,
@@ -22,7 +23,7 @@ use sqlx::PgConnection;
 
 use crate::{
     AppState,
-    auth::{self, Actor},
+    auth::{self, Actor, Scope},
     error::AppError,
 };
 
@@ -77,12 +78,23 @@ struct Row {
 
 async fn list(
     State(s): State<AppState>,
+    Extension(who): Extension<Actor>,
     Query(p): Query<ListParams>,
 ) -> Result<Json<Vec<AuditEntry>>, AppError> {
     let limit = p.limit.unwrap_or(100).clamp(1, 500);
-    let actor = p.actor.filter(|a| !a.is_empty());
+    let mut actor = p.actor.filter(|a| !a.is_empty());
     if actor.as_deref().is_some_and(|a| !valid_name(a)) {
         return Err(AppError::BadRequest("actor isn't a valid user name".into()));
+    }
+    if let Scope::Own(me) = who.scope()? {
+        match actor.as_deref() {
+            Some(a) if a != &*me => {
+                return Err(AppError::Forbidden(
+                    "only admins may see what someone else did".into(),
+                ));
+            }
+            _ => actor = Some(me.to_string()),
+        }
     }
     let rows = sqlx::query_as::<_, Row>(
         "SELECT id, at, actor, via, action, target, detail FROM audit_log

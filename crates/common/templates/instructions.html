@@ -65,7 +65,7 @@
           {% for p in rows %}
             <tr>
               <td class="muted">{{ p.id }}</td>
-              <td class="nowrap">{{ p.created }}</td>
+              <td class="nowrap">{{ p.created }}<div class="muted">by {{ p.submitted_by }}</div></td>
               <td>
                 <div><code>{{ p.from.account_ref }}</code>{% if !p.from.detail.is_empty() %} <span class="muted">{{ p.from.detail }}</span>{% endif %}</div>
                 <div>→ <code>{{ p.to.account_ref }}</code>{% if !p.to.detail.is_empty() %} <span class="muted">{{ p.to.detail }}</span>{% endif %}</div>

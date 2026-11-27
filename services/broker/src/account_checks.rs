@@ -16,6 +16,10 @@
 //! | EXT foreign → anything     | —    | refused: foreign accounts only receive |
 //! | EXT ↔ EXT, BIL as debtor   | —    | refused |
 //!
+//! For a user (not an admin, not the Settlement app) both accounts must be their own:
+//! anyone else's is refused as if it didn't exist, so a user can't learn which other
+//! references are in use.
+//!
 //! Both accounts must also exist and be active (a biller's bank account too), cards must
 //! not have expired, and the amount must be within the rail's limit. Book transfers and
 //! ACH are in USD; Bacs, SEPA and wires in the foreign account's currency (the quote
@@ -55,11 +59,14 @@ pub struct PartyAccount {
     pub scheme: Option<ForeignScheme>,
     /// Billers only: why their bank account can't be paid right now, if it can't.
     pub payee_problem: Option<String>,
+    /// Who it belongs to.
+    pub owner: String,
 }
 
 #[derive(sqlx::FromRow)]
 struct AccountRow {
     account_ref: String,
+    owner: String,
     kind: String,
     currency: String,
     status: String,
@@ -79,7 +86,7 @@ pub async fn load(
     // Always lock in the same order (billing, bank, external; by reference within each),
     // so concurrent requests can't deadlock.
     let billers = sqlx::query_as::<_, AccountRow>(
-        "SELECT account_ref, 'biller' AS kind, currency, status, NULL::smallint AS card_exp_month,
+        "SELECT account_ref, owner, 'biller' AS kind, currency, status, NULL::smallint AS card_exp_month,
                 NULL::smallint AS card_exp_year, NULL::text AS scheme, linked_account
          FROM billing_accounts
          WHERE account_ref = ANY($1)
@@ -90,7 +97,7 @@ pub async fn load(
     .fetch_all(&mut *conn)
     .await?;
     let bank = sqlx::query_as::<_, AccountRow>(
-        "SELECT account_ref, kind, currency, status, card_exp_month, card_exp_year,
+        "SELECT account_ref, owner, kind, currency, status, card_exp_month, card_exp_year,
                 NULL::text AS scheme, NULL::text AS linked_account
          FROM bank_accounts
          WHERE account_ref = ANY($1)
@@ -103,7 +110,7 @@ pub async fn load(
     let mut external_refs: Vec<&str> = refs.to_vec();
     external_refs.extend(billers.iter().filter_map(|b| b.linked_account.as_deref()));
     let external = sqlx::query_as::<_, AccountRow>(
-        "SELECT account_ref, kind, currency, status, card_exp_month, card_exp_year, scheme,
+        "SELECT account_ref, owner, kind, currency, status, card_exp_month, card_exp_year, scheme,
                 NULL::text AS linked_account
          FROM external_accounts
          WHERE account_ref = ANY($1)
@@ -165,6 +172,7 @@ fn party(r: AccountRow, payee_problem: Option<String>) -> Result<(String, PartyA
             card_expiry,
             scheme,
             payee_problem,
+            owner: r.owner,
         },
     ))
 }
@@ -176,6 +184,9 @@ pub struct Parties<'a> {
     pub amount_minor: i64,
     pub debtor: &'a str,
     pub creditor: &'a str,
+    /// A user's instruction: both accounts must be this person's. None for an admin or
+    /// the Settlement app (any accounts).
+    pub only_owner: Option<&'a str>,
 }
 
 /// Load the two accounts and check them. `Ok(Ok(rail))` if they're fine,
@@ -199,6 +210,13 @@ pub fn evaluate(
     let mut sides = Vec::with_capacity(2);
     for (side, account_ref) in [("from", p.debtor), ("to", p.creditor)] {
         let account = accounts.get(account_ref);
+        // Someone else's account is, to a user, one that isn't there: the same answer
+        // either way, before anything about it (its status) is said.
+        if let Some(owner) = p.only_owner
+            && account.is_none_or(|a| a.owner != owner)
+        {
+            return Err(format!("{side} account {account_ref} isn't one of yours"));
+        }
         if let Some(reason) = problem(side, account_ref, account, today) {
             return Err(reason);
         }
@@ -337,6 +355,7 @@ mod tests {
             card_expiry: kind.is_card().then_some((12, 2030)),
             scheme: None,
             payee_problem: None,
+            owner: "alice".into(),
         }
     }
 
@@ -365,6 +384,7 @@ mod tests {
             amount_minor,
             debtor: "A-1",
             creditor: "A-2",
+            only_owner: None,
         };
         evaluate(&p, &accounts, today())
     }
@@ -489,6 +509,41 @@ mod tests {
     }
 
     #[test]
+    fn users_only_use_their_own_accounts() {
+        let bobs = PartyAccount {
+            owner: "bob".into(),
+            ..account(Deposit, "USD", Frozen)
+        };
+        let accounts = HashMap::from([("A-1".to_string(), deposit()), ("A-2".to_string(), bobs)]);
+        let p = |only_owner, creditor| Parties {
+            kind: InstructionKind::Transfer,
+            currency: "USD",
+            amount_minor: 100,
+            debtor: "A-1",
+            creditor,
+            only_owner,
+        };
+        // Bob's account (frozen, but that isn't said) and one that doesn't exist read the same.
+        assert_eq!(
+            evaluate(&p(Some("alice"), "A-2"), &accounts, today()).unwrap_err(),
+            "to account A-2 isn't one of yours"
+        );
+        assert_eq!(
+            evaluate(&p(Some("alice"), "A-9"), &accounts, today()).unwrap_err(),
+            "to account A-9 isn't one of yours"
+        );
+        assert_eq!(
+            evaluate(&p(Some("bob"), "A-2"), &accounts, today()).unwrap_err(),
+            "from account A-1 isn't one of yours"
+        );
+        // An admin (no owner to keep to) gets the real reason.
+        assert_eq!(
+            evaluate(&p(None, "A-2"), &accounts, today()).unwrap_err(),
+            "to account A-2 is frozen"
+        );
+    }
+
+    #[test]
     fn explains_each_problem() {
         let accounts = HashMap::from([("A-1".to_string(), deposit())]);
         let p = Parties {
@@ -497,6 +552,7 @@ mod tests {
             amount_minor: 100,
             debtor: "A-1",
             creditor: "A-2",
+            only_owner: None,
         };
         assert_eq!(
             evaluate(&p, &accounts, today()).unwrap_err(),

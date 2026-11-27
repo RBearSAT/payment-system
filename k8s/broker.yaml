@@ -64,6 +64,10 @@ spec:
               valueFrom: { secretKeyRef: { name: db-credentials, key: POSTGRES_DB } }
             - name: BROKER_DB_PASSWORD
               valueFrom: { secretKeyRef: { name: db-credentials, key: BROKER_DB_PASSWORD } }
+            # Who gets the accounts and instructions from before owners (see
+            # k8s/secrets.env.example): optional, needed only on a database with some.
+            - name: EXISTING_DATA_OWNER
+              valueFrom: { secretKeyRef: { name: db-credentials, key: EXISTING_DATA_OWNER, optional: true } }
             # $(VAR) is filled in by Kubernetes from the variables above.
             - name: DATABASE_URL
               value: postgres://$(POSTGRES_USER):$(POSTGRES_PASSWORD)@db:5432/$(POSTGRES_DB)?sslmode=verify-full&sslrootcert=/certs/ca.crt

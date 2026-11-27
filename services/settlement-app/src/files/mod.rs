@@ -392,6 +392,7 @@ pub(crate) mod test_data {
                 batch_id: Some(7),
                 fx: None,
                 failure_reason: None,
+                submitted_by: "alice".into(),
                 created_at: now(),
                 updated_at: now(),
             },

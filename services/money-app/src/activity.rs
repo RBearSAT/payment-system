@@ -1,5 +1,6 @@
 //! The Activity page (`GET /activity`): the Broker's audit log, newest first. Who did
-//! what, from which app, and when; `?actor=<name>` shows one person's changes.
+//! what, from which app, and when; `?actor=<name>` shows one person's changes. An admin
+//! sees everyone's; a user only their own (the Broker keeps to that).
 
 use askama::Template;
 use axum::{
@@ -30,6 +31,7 @@ struct ActivityPage {
     app: &'static AppInfo,
     actor: Option<String>,
     rows: Vec<Row>,
+    admin: bool,
 }
 
 struct Row {
@@ -51,11 +53,15 @@ async fn page(
     if actor.as_deref().is_some_and(|a| !valid_name(a)) {
         return Err(PageError::BadRequest("That isn't a user name.".into()));
     }
+    let admin = common::users::acting_is_admin();
+    // A user's page is always their own: asking for someone else's isn't offered.
+    let actor = if admin { actor } else { None };
     let entries = ctx.broker.audit(actor.as_deref(), SHOWN).await?;
     render(ActivityPage {
         app: ctx.app,
         actor,
         rows: entries.into_iter().map(row).collect(),
+        admin,
     })
 }
 

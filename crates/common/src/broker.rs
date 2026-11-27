@@ -11,7 +11,8 @@ use zeroize::Zeroizing;
 
 use crate::{
     accounts::{
-        Account, AccountFamily, AccountStatus, AccountStatusChange, NewBankAccount,
+        Account, AccountFamily, AccountOwnerChange, AccountStatus, AccountStatusChange,
+        NewBankAccount,
         NewBillingAccount, NewExternalAccount,
     },
     instructions::{
@@ -376,6 +377,24 @@ impl BrokerClient {
         self.send(
             self.http
                 .patch(self.url(&format!("/v1/{}/{id}", family.path())))
+                .json(&body),
+        )
+        .await
+    }
+
+    /// Give an account to someone else (admins only; the Broker checks).
+    pub async fn change_account_owner(
+        &self,
+        family: AccountFamily,
+        id: i64,
+        owner: &str,
+    ) -> Result<Account, BrokerError> {
+        let body = AccountOwnerChange {
+            owner: owner.to_string(),
+        };
+        self.send(
+            self.http
+                .put(self.url(&format!("/v1/{}/{id}/owner", family.path())))
                 .json(&body),
         )
         .await

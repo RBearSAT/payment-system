@@ -4,7 +4,7 @@
 
 {% block content %}
 <h1>Funding accounts</h1>
-<p class="muted">Accounts at other banks, and cards issued elsewhere, that the Bank's own accounts pay and are paid by. The Bank's own accounts are in <a href="/accounts">Account Management</a>.</p>
+<p class="muted">{% if admin %}Everyone's accounts{% else %}Your accounts{% endif %} at other banks, and cards issued elsewhere, that the Bank's own accounts pay and are paid by. The Bank's own accounts are in <a href="/accounts">Account Management</a>.</p>
 
 {% if let Some(n) = notice %}
   <p class="notice{% if n.is_error %} error{% endif %}" role="status">{{ n.text }}</p>
@@ -92,6 +92,11 @@
     {% endif %}
 
     <p class="wide muted sensitive-note">The {{ form.number_label()|lower }} is encrypted as soon as it reaches the Broker and from then on only shown as Xs and its last 4 characters. It's only decrypted to write the transaction files sent to the banks.{% if form_error.is_some() %} For your safety it isn't filled in again: please re-type it.{% endif %}</p>
+    {% if admin %}
+      <label>Owner <span class="hint">blank: yours</span>
+        <input name="owner" value="{{ form.owner }}" maxlength="64" placeholder="an Identity user name" autocapitalize="off" spellcheck="false">
+      </label>
+    {% endif %}
     <div class="wide"><button type="submit">Add account</button></div>
   </form>
 </details>
@@ -113,7 +118,7 @@
         <thead>
           <tr>
             <th>Reference</th><th>Holder</th><th>Kind</th><th>Bank code</th><th>Number</th>
-            <th>Currency</th><th>Opened</th><th>Status</th><th><span class="sr-only">Actions</span></th>
+            <th>Currency</th><th>Opened</th>{% if admin %}<th>Owner</th>{% endif %}<th>Status</th><th><span class="sr-only">Actions</span></th>
           </tr>
         </thead>
         <tbody>
@@ -126,6 +131,7 @@
               <td><span class="masked">{{ a.number }}</span></td>
               <td>{{ a.currency }}</td>
               <td class="nowrap">{{ a.opened }}</td>
+              {% if admin %}<td>{{ a.owner }}</td>{% endif %}
               <td><span class="status status-{{ a.status }}">{{ a.status }}</span></td>
               <td class="row-actions">
                 {% if a.can_freeze || a.can_unfreeze || a.can_close %}
@@ -144,6 +150,16 @@
                       </details>
                     {% endif %}
                   </form>
+                {% endif %}
+                {% if admin && a.status != AccountStatus::Closed %}
+                  <details class="confirm">
+                    <summary class="small secondary">Give to…</summary>
+                    <form method="post" action="{{ app.base }}/accounts/{{ a.id }}/owner" class="confirm-box">
+                      <input type="hidden" name="filter" value="{% if let Some(s) = filter %}{{ s }}{% endif %}">
+                      <label>New owner <input name="owner" maxlength="64" required autocapitalize="off" spellcheck="false" placeholder="user name"></label>
+                      <button class="small">Give</button>
+                    </form>
+                  </details>
                 {% endif %}
               </td>
             </tr>

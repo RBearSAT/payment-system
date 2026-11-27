@@ -285,8 +285,9 @@ def acct_path(account):
     return f"{FAMILY_PATH[account['account_ref'][:3]]}/{account['id']}"
 
 
-def acct_status(account, status):
-    return broker("PATCH", acct_path(account), {"status": status})
+def acct_status(account, status, user="alice"):
+    """Freeze, unfreeze or close: an admin's job (alice), unless `user` says otherwise."""
+    return broker("PATCH", acct_path(account), {"status": status}, user=user)
 
 
 def psql(sql):
@@ -379,8 +380,12 @@ def basic(name, password):
     return "Basic " + base64.b64encode(f"{name}:{password}".encode()).decode()
 
 
-def broker_migrate(password, url=None):
+def broker_migrate(password, url=None, owner=None):
+    """`broker migrate`; `owner` = EXISTING_DATA_OWNER, who gets accounts from before owners."""
     e = dict(os.environ, DATABASE_URL=url or ADMIN_URL, BROKER_DB_PASSWORD=password, RUST_LOG="info")
+    e.pop("EXISTING_DATA_OWNER", None)
+    if owner is not None:
+        e["EXISTING_DATA_OWNER"] = owner
     return subprocess.run([os.path.join(BIN, "broker" + EXE), "migrate"], env=e, capture_output=True,
                           text=True, encoding="utf-8", timeout=120)
 
@@ -805,7 +810,8 @@ def accounts_tests():
                    contains="EXT-")
     biller_refused("a biller paid into a UK account", A["Oliver Smith"]["account_ref"], "G2", contains="US bank")
     biller_refused("a biller paid into a card", A["Maria Visa"]["account_ref"], "G3", contains="US bank")
-    biller_refused("a biller paid into an account that doesn't exist", "EXT-99999999", "G4", contains="exist")
+    biller_refused("a biller paid into an account that doesn't exist", "EXT-99999999", "G4",
+                   contains="isn't one of yours")
     biller_refused("a customer number of 16 characters", A["City Power Bank"]["account_ref"], "A" * 16)
     biller_refused("a customer number with no letters or digits", A["City Power Bank"]["account_ref"], "-#-")
     biller_refused("a biller without a name", A["City Power Bank"]["account_ref"], "G5", name=" ")
@@ -856,7 +862,7 @@ def accounts_tests():
         check(f"closed -> {st} refused (409)", s == 409)
     s, _, _, _ = acct_status(cm, "deleted")
     check("unknown status refused (400)", s == 400)
-    s, _, _, _ = broker("PATCH", "/v1/external-accounts/999999", {"status": "frozen"})
+    s, _, _, _ = broker("PATCH", "/v1/external-accounts/999999", {"status": "frozen"}, user="alice")
     check("unknown account id (404)", s == 404)
     s, js, _, _ = open_ext("Reopened UK", {"kind": "uk_bank", "sort_code": "404784", "account_number": "70123456"})
     check("a closed account's number can be opened again, with a new reference",
@@ -975,8 +981,8 @@ def instruction_tests(A):
     bad("zero amount", "payment", 0, "USD", R["Jane Doe"], R["Acme Supplies"], "greater than zero")
     bad("negative amount", "payment", -5, "USD", R["Jane Doe"], R["Acme Supplies"])
     bad("same account both sides", "payment", 100, "USD", R["Jane Doe"], R["Jane Doe"], "different")
-    bad("unknown external account", "payment", 100, "USD", R["Jane Doe"], "EXT-99999999", "doesn't exist")
-    bad("unknown Bank account", "payment", 100, "USD", "ACC-99999999", R["Acme Supplies"], "doesn't exist")
+    bad("unknown external account", "payment", 100, "USD", R["Jane Doe"], "EXT-99999999", "isn't one of yours")
+    bad("unknown Bank account", "payment", 100, "USD", "ACC-99999999", R["Acme Supplies"], "isn't one of yours")
     bad("a reference that isn't one", "payment", 100, "USD", R["Jane Doe"], "XYZ-00001001")
     bad("frozen debtor (external)", "transfer", 100, "USD", R["Frozen Fred"], R["Jane Doe"], "frozen")
     bad("frozen creditor (external)", "payment", 100, "USD", R["Jane Doe"], R["Frozen Fred"], "frozen")
@@ -1063,6 +1069,119 @@ def instruction_tests(A):
     return R, I
 
 
+def owner_tests():
+    """Every account belongs to someone and every instruction records who submitted it. A
+    user sees and uses only their own; an admin sees everything and alone freezes, closes
+    or gives an account away."""
+    start("Owners: accounts")
+    dep = {"kind": "deposit", "account_type": "checking"}
+    s, mine, text, _ = open_bank("Owner Olive", dep)
+    check("an account is opened for whoever is signed in (regress-bot)",
+          s == 201 and mine["owner"] == "regress-bot", f"{s} {text[:160]}")
+    s, bobs, text, _ = broker("POST", "/v1/bank-accounts", {"name": "Bob Builder", "details": dep}, user="bob")
+    check("... and bob's for bob", s == 201 and bobs["owner"] == "bob", f"{s} {text[:160]}")
+    s, bobs2, _, _ = broker("POST", "/v1/bank-accounts", {"name": "Bob Savings", "details": dep}, user="bob")
+    s, js, text, _ = broker("POST", "/v1/bank-accounts", {"name": "X", "details": dep, "owner": "regress-bot"},
+                            user="bob")
+    check("a user can't open an account for someone else (403)", s == 403 and "admin" in text, f"{s} {text[:160]}")
+    s, js, text, _ = broker("POST", "/v1/bank-accounts", {"name": "X", "details": dep, "owner": "bob"}, user="bob")
+    check("... but may name themselves", s == 201 and js["owner"] == "bob", f"{s} {text[:160]}")
+    s, for_bob, text, _ = broker("POST", "/v1/bank-accounts", {"name": "Bob Gift", "details": dep, "owner": "bob"},
+                                 user="alice")
+    check("an admin opens one for someone else", s == 201 and for_bob["owner"] == "bob", f"{s} {text[:160]}")
+    s, _, text, _ = broker("POST", "/v1/bank-accounts", {"name": "X", "details": dep, "owner": "no one!"},
+                           user="alice")
+    check("... named by a valid user name (400)", s == 400, f"{s} {text[:160]}")
+    s, js, _, _ = broker("GET", "/v1/accounts?limit=200")
+    refs = {a["account_ref"] for a in js} if s == 200 else set()
+    check("a user's list holds only their own accounts",
+          s == 200 and mine["account_ref"] in refs and bobs["account_ref"] not in refs
+          and all(a["owner"] == "regress-bot" for a in js), f"{s} {len(refs)}")
+    s, _, _, _ = broker("GET", acct_path(bobs))
+    check("... and someone else's is 404, as if it didn't exist", s == 404, str(s))
+    s, js, _, _ = broker("GET", "/v1/accounts?limit=200", user="alice")
+    owners = {a["owner"] for a in js} if s == 200 else set()
+    check("an admin's list holds everyone's, with owners", s == 200 and {"bob", "regress-bot"} <= owners, str(owners))
+    s, _, text, _ = broker("GET", "/v1/accounts", user=None)
+    check("a web app must say who it's asking for, even to read (400)", s == 400, f"{s} {text[:120]}")
+
+    start("Owners: what only admins do")
+    s, _, text, _ = acct_status(mine, "frozen", user="regress-bot")
+    check("a user can't freeze even their own account (403)", s == 403 and "admin" in text, f"{s} {text[:120]}")
+    s, _, text, _ = broker("PUT", acct_path(mine) + "/owner", {"owner": "bob"})
+    check("... nor give it away (403)", s == 403, f"{s} {text[:120]}")
+    s, js, _, _ = acct_status(mine, "frozen")
+    check("an admin freezes it", s == 200 and js["status"] == "frozen", str(s))
+    acct_status(mine, "active")
+    s, js, text, _ = broker("PUT", acct_path(bobs2) + "/owner", {"owner": "regress-bot"}, user="alice")
+    check("an admin gives bob's savings to regress-bot", s == 200 and js["owner"] == "regress-bot", f"{s} {text[:160]}")
+    row = psql("SELECT actor || '|' || detail FROM audit_log WHERE action = 'account.owner' ORDER BY id DESC LIMIT 1")
+    check("... logged with both names", row == "alice|from bob to regress-bot", row)
+    s, _, _, _ = broker("GET", acct_path(bobs2))
+    check("... so regress-bot now sees it", s == 200, str(s))
+    s, _, text, _ = broker("PUT", acct_path(bobs2) + "/owner", {"owner": "regress-bot"}, user="alice")
+    check("... and giving it to the same owner again is 409", s == 409, f"{s} {text[:120]}")
+    s, _, _, _ = broker("PUT", "/v1/bank-accounts/999999/owner", {"owner": "bob"}, user="alice")
+    check("... and an account that doesn't exist is 404", s == 404, str(s))
+
+    start("Owners: outside accounts, once per person")
+    us = {"kind": "us_bank", "routing_number": "021000021", "account_number": "77700077", "account_type": "checking"}
+    s, landlord, text, _ = open_ext("Landlord Larry", us)
+    check("regress-bot adds the landlord's bank account", s == 201, f"{s} {text[:160]}")
+    s, bl, text, _ = broker("POST", "/v1/external-accounts", {"name": "Landlord Larry", "details": us}, user="bob")
+    check("bob adds the same one: allowed, it's his own entry", s == 201 and bl["owner"] == "bob", f"{s} {text[:160]}")
+    s, _, text, _ = broker("POST", "/v1/external-accounts", {"name": "Again", "details": us}, user="bob")
+    check("... but not twice (409, naming only bob's own)", s == 409 and bl["account_ref"] in text
+          and landlord["account_ref"] not in text, f"{s} {text[:160]}")
+    s, _, text, _ = broker("PUT", acct_path(bl) + "/owner", {"owner": "regress-bot"}, user="alice")
+    check("... and an admin can't give it to someone who already has it open (409)", s == 409, f"{s} {text[:160]}")
+    s, _, text, _ = open_biller("Bob's Gas", bl["account_ref"], "5551234")
+    check("a biller is paid into one of your own bank accounts, not bob's", s == 400 and "isn't one of yours" in text,
+          f"{s} {text[:160]}")
+
+    start("Owners: instructions")
+    s, t, text, _ = instr("transfer", 500, "USD", bobs["account_ref"], for_bob["account_ref"], "bob's own", user="bob")
+    check("bob moves money between his own accounts; it records him as the submitter",
+          s == 201 and t["submitted_by"] == "bob", f"{s} {text[:160]}")
+    s, _, text, _ = instr("transfer", 500, "USD", bobs["account_ref"], mine["account_ref"], "not mine")
+    check("regress-bot can't pay from bob's account: it isn't one of theirs",
+          s == 400 and "from account" in text and "isn't one of yours" in text, f"{s} {text[:160]}")
+    s, _, text2, _ = instr("transfer", 500, "USD", "ACC-99999999", mine["account_ref"], "no such")
+    check("... the same words as for one that doesn't exist", s == 400 and text2.replace("ACC-99999999", "X")
+          == text.replace(bobs["account_ref"], "X"), f"{text2[:120]} | {text[:120]}")
+    s, _, text, _ = instr("transfer", 500, "USD", mine["account_ref"], bobs["account_ref"], "to bob")
+    check("... nor pay into it: someone else is paid through an outside account", s == 400
+          and "to account" in text and "isn't one of yours" in text, f"{s} {text[:160]}")
+    s, _, _, _ = broker("GET", f"/v1/transactions/{t['id']}")
+    check("bob's transfer is 404 to regress-bot", s == 404, str(s))
+    s, js, _, _ = broker("GET", "/v1/transactions?limit=200")
+    check("... and not in its list", s == 200 and t["id"] not in {i["id"] for i in js}, str(s))
+    s, js, _, _ = broker("GET", f"/v1/transactions/{t['id']}", user="alice")
+    check("an admin sees it, and who submitted it", s == 200 and js["submitted_by"] == "bob", str(s))
+    # An admin pays from bob's account into regress-bot's outside account: pending (ACH).
+    s, a, text, _ = instr("payment", 700, "USD", bobs["account_ref"], landlord["account_ref"], "by alice", user="alice")
+    check("an admin pays between anyone's accounts", s == 201 and a["submitted_by"] == "alice", f"{s} {text[:160]}")
+    s, _, _, _ = broker("GET", f"/v1/transactions/{a['id']}")
+    check("regress-bot sees it: it touches their account", s == 200, str(s))
+    s, _, text, _ = broker("POST", f"/v1/payments/{a['id']}/cancel")
+    check("... but only whoever submitted it, or an admin, may cancel it (403)", s == 403, f"{s} {text[:120]}")
+    s, _, _, _ = broker("POST", f"/v1/payments/{a['id']}/cancel", user="bob")
+    check("... not bob either, though it's from his account (403)", s == 403, str(s))
+    s, js, _, _ = broker("POST", f"/v1/payments/{a['id']}/cancel", user="alice")
+    check("... the admin cancels it", s == 200 and js["status"] == "cancelled", str(s))
+    s, js, _, _ = broker("GET", "/summary", user="bob")
+    bank_count = sum(c["count"] for c in js["accounts"] if c["family"] == "bank") if s == 200 else -1
+    check("bob's summary counts only his accounts", s == 200 and bank_count == int(
+        psql("SELECT count(*) FROM bank_accounts WHERE owner = 'bob'")), f"{s} {bank_count}")
+    s, js, _, _ = broker("GET", "/audit", user="bob")
+    check("bob's audit log is only his own changes", s == 200 and js and {e["actor"] for e in js} == {"bob"},
+          str({e["actor"] for e in js or []}))
+    s, _, _, _ = broker("GET", "/audit?actor=alice", user="bob")
+    check("... and he can't ask for someone else's (403)", s == 403, str(s))
+    s, js, _, _ = broker("GET", "/audit?actor=bob", user="alice")
+    check("an admin can", s == 200 and js and {e["actor"] for e in js} == {"bob"}, str(s))
+
+
 def fx_tests(R):
     """Quotes and payments abroad. The mock's rates are fixed: USD -> GBP 0.79,
     USD -> JPY 150.25; the Bank's markup is 1%, so customers get 0.7821 and 148.7475."""
@@ -1104,7 +1223,7 @@ def fx_tests(R):
     bad_quote("for nothing", 400, "amount", send=0)
     bad_quote("to an account at home", 400, "nothing to quote", c=R["Acme Supplies"])
     bad_quote("between two of the Bank's own accounts", 400, "nothing to quote", c=R["Sam Saver"])
-    bad_quote("to an account that isn't there", 400, "doesn't exist", c="EXT-99999999")
+    bad_quote("to an account that isn't there", 400, "isn't one of yours", c="EXT-99999999")
     bad_quote("from a frozen account", 400, "frozen", d=R["Frozen Fiona"])
     bad_quote("to a closed account", 400, "closed", c=R["Close Me UK"])
     bad_quote("over the Bacs limit", 400, "Bacs", receive=2_000_000_001, send=None)
@@ -1135,9 +1254,14 @@ def fx_tests(R):
         check("a quote can't be used twice (409)", s2 == 409 and "used" in text, f"{s2} {text[:160]}")
         set_status(w["id"], "cancelled")
     s, q, _, _ = quote(R["Jane Doe"], R["Thames Lettings"], send=10_000)
+    s2, _, text, _ = instr("payment", 7_821, "GBP", R["Jane Doe"], R["Thames Lettings"], "alice's", quote=q["id"],
+                           user="alice")
+    check("someone else's quote is refused, even for an admin who may use the accounts (403)",
+          s2 == 403 and "someone else" in text, f"{s2} {text[:160]}")
     s2, _, text, _ = instr("payment", 7_821, "GBP", R["Jane Doe"], R["Thames Lettings"], "bob's", quote=q["id"],
                            user="bob")
-    check("someone else's quote is refused (403)", s2 == 403 and "someone else" in text, f"{s2} {text[:160]}")
+    check("... and a user can't get as far as the quote with someone else's accounts (400)",
+          s2 == 400 and "isn't one of yours" in text, f"{s2} {text[:160]}")
     s2, _, text, _ = instr("payment", 7_822, "GBP", R["Jane Doe"], R["Thames Lettings"], "more", quote=q["id"])
     check("a payment for another amount than its quote is refused (400)", s2 == 400 and "78.21" in text,
           f"{s2} {text[:160]}")
@@ -1159,8 +1283,8 @@ def fx_tests(R):
     check("every wire has its quote", n == "0", n)
     try:
         psql("INSERT INTO payment_instructions (kind, amount_minor, currency, debtor_account, creditor_account, "
-             f"reference, rail, status, fx_rate) VALUES ('payment', 1, 'JPY', '{R['Jane Doe']}', "
-             f"'{R['Tokyo Trading']}', 'half', 'wire', 'pending', 1)")
+             f"reference, rail, status, fx_rate, submitted_by) VALUES ('payment', 1, 'JPY', '{R['Jane Doe']}', "
+             f"'{R['Tokyo Trading']}', 'half', 'wire', 'pending', 1, 'regress-bot')")
         check("the database refuses half the FX details", False, "inserted")
     except RuntimeError as e:
         check("the database refuses half the FX details", "fx_all_or_nothing" in str(e), str(e)[:200])
@@ -1759,11 +1883,23 @@ def migration_tests(keys, R):
     lou, liz = old["Legacy Lou"], old["Legacy Liz"]
     lpsql(f"INSERT INTO payment_instructions (kind, amount_minor, currency, debtor_account, creditor_account, "
           f"reference, rail) VALUES ('payment', 1234, 'USD', '{lou[0]}', '{liz[0]}', 'legacy pending', 'ach')")
-    out = broker_migrate(BROKER_DB_PASSWORD, url=ADMIN_URL.replace("/payments?", "/legacy?"))
-    check("`broker migrate` applies just the account families to an older database",
+    legacy_url = ADMIN_URL.replace("/payments?", "/legacy?")
+    out = broker_migrate(BROKER_DB_PASSWORD, url=legacy_url)
+    check("`broker migrate` on a database with accounts but no owner for them is refused, saying "
+          "EXISTING_DATA_OWNER is needed", out.returncode != 0 and "EXISTING_DATA_OWNER" in out.stderr + out.stdout,
+          (out.stdout + out.stderr)[-300:])
+    out = broker_migrate(BROKER_DB_PASSWORD, url=legacy_url, owner="not a name!")
+    check("... and an owner that isn't a user name is refused", out.returncode != 0
+          and "EXISTING_DATA_OWNER" in out.stderr + out.stdout, (out.stdout + out.stderr)[-300:])
+    out = broker_migrate(BROKER_DB_PASSWORD, url=legacy_url, owner="regress-bot")
+    check("`broker migrate` applies the account families and owners to an older database",
           out.returncode == 0, (out.stdout + out.stderr)[-400:])
     if out.returncode != 0:
         return
+    check("... every old account now belongs to EXISTING_DATA_OWNER (regress-bot)",
+          lpsql("SELECT string_agg(DISTINCT owner, ',') FROM external_accounts") == "regress-bot")
+    check("... and so does the old instruction, which the audit log has no record of",
+          lpsql("SELECT string_agg(DISTINCT submitted_by, ',') FROM payment_instructions") == "regress-bot")
     check("... the old accounts table is gone", lpsql("SELECT to_regclass('accounts') IS NULL") == "t")
     rows = lpsql("SELECT account_ref || '|' || kind || '|' || coalesce(scheme, '') || '|' || sealed_ref "
                  "FROM external_accounts ORDER BY id").splitlines()
@@ -2127,18 +2263,25 @@ def tls_tests():
 def audit_tests(R):
     start("Sign-ins and the audit log")
     # Changes made through the web apps are recorded with who made them.
-    def pay(auth, ref):
+    def pay(auth, ref, d=R["Jane Doe"], c=R["Acme Supplies"]):
         return req(P["payments"], "POST", "/payments", headers={"authorization": auth},
-                   form={"amount": "2.50", "currency": "USD", "debtor_account": R["Jane Doe"],
-                         "creditor_account": R["Acme Supplies"], "reference": ref})[0]
-    s1, s2 = pay(WEB_AUTH, "audit-alice"), pay(BOB_AUTH, "audit-bob")
+                   form={"amount": "2.50", "currency": "USD", "debtor_account": d,
+                         "creditor_account": c, "reference": ref})[0]
+    # bob pays only between his own accounts.
+    _, bob_acc, _, _ = broker("POST", "/v1/bank-accounts", {"name": "Bob Audit",
+                              "details": {"kind": "deposit", "account_type": "checking"}}, user="bob")
+    _, bob_ext, _, _ = broker("POST", "/v1/external-accounts", {"name": "Bob Elsewhere", "details": {
+        "kind": "us_bank", "routing_number": "021000021", "account_number": "5500550055",
+        "account_type": "checking"}}, user="bob")
+    s1 = pay(WEB_AUTH, "audit-alice")
+    s2 = pay(BOB_AUTH, "audit-bob", bob_acc["account_ref"], bob_ext["account_ref"])
     rows = psql("SELECT actor || '|' || via || '|' || action || '|' || target || '|' || detail FROM audit_log "
                 "WHERE action = 'instruction.create' ORDER BY id DESC LIMIT 2").splitlines()
     check("a payment made in the web app is logged with who made it",
           s1 == 303 and s2 == 303 and len(rows) == 2 and rows[1].startswith("alice|web apps|instruction.create|instruction ")
           and rows[0].startswith("bob|web apps|instruction.create|"), f"{s1} {s2} {rows}")
     check("... and what was done: kind, amount, and the accounts by reference",
-          "USD" in rows[0] and R["Jane Doe"] in rows[0], rows[0] if rows else "")
+          "USD" in rows[0] and bob_acc["account_ref"] in rows[0], rows[0] if rows else "")
     # Everything in the earlier tests was logged too: one row per change.
     for label, table, action in (("instruction", "payment_instructions", "instruction.create"),
                                  ("account", "account_refs", "account.open")):
@@ -2160,7 +2303,7 @@ def audit_tests(R):
     check("... and so is one naming someone the old way, garbled or not (400)", s == 400, str(s))
     check("... and neither was created", psql("SELECT count(*) FROM payment_instructions") == before)
     s, js, _, _ = broker("GET", "/v1/transactions?limit=1", user=None)
-    check("reading still works without a name", s == 200, str(s))
+    check("... and so is a read: what may be seen depends on who's asking (400)", s == 400, str(s))
 
     # The Money hub's Activity page.
     s, _, page, _ = req(P["money"], "GET", "/activity")
@@ -2181,18 +2324,34 @@ R_GLOBAL = {}
 
 def users_tests():
     start("Users across the Bank")
-    pay = {"amount": "3.00", "currency": "USD", "debtor_account": R_GLOBAL["Jane Doe"],
-           "creditor_account": R_GLOBAL["Acme Supplies"], "reference": "carol"}
     carol_pw = secrets.token_urlsafe(18)
     s, h, page = ident("POST", "/identity/users", cookie=SESSION,
                        form={"name": "carol", "role": "user", "password": carol_pw, "confirm_password": carol_pw})
     check("an admin adds carol at Identity", s == 303 and "done=added" in h.get("location", ""), f"{s} {notice_in(page)}")
     carol = session_for("carol", carol_pw)
+    # Her own accounts, opened for her by an admin: she pays only from and to her own.
+    _, c_acc, _, _ = broker("POST", "/v1/bank-accounts", {"name": "Carol Checking", "owner": "carol",
+                                                         "details": {"kind": "deposit", "account_type": "checking"}},
+                            user="alice")
+    _, c_ext, _, _ = broker("POST", "/v1/external-accounts", {"name": "Carol Elsewhere", "owner": "carol", "details": {
+        "kind": "us_bank", "routing_number": "021000021", "account_number": "4400440044", "account_type": "checking"}},
+        user="alice")
+    pay = {"amount": "3.00", "currency": "USD", "debtor_account": c_acc["account_ref"],
+           "creditor_account": c_ext["account_ref"], "reference": "carol"}
     bank = lambda method, path, who, **kw: req(P["bank"], method, path, headers={"cookie": f"__Host-session={who}"}, **kw)
     codes = {path: bank("GET", path, carol)[0] for path in
              ("/", "/money", "/money/payments", "/money/transfers", "/money/disbursements", "/money/bill-payments",
-              "/money/accounts", "/money/settlement", "/accounts", "/identity/account")}
+              "/money/accounts", "/accounts", "/identity/account")}
     check("carol signs in once and uses every function through the Bank", set(codes.values()) == {200}, str(codes))
+    s = bank("GET", "/money/settlement", carol)[0]
+    check("... except Settlement, which works for the whole Bank: admins only (403)", s == 403, str(s))
+    s, _, page, _ = bank("GET", "/accounts", carol)
+    check("... her Accounts page lists only hers, offering no freeze or close and no owners",
+          s == 200 and c_acc["account_ref"] in page and R_GLOBAL["Jane Doe"] not in page
+          and 'value="frozen"' not in page and "<th>Owner</th>" not in page, str(s))
+    s, _, page, _ = bank("GET", "/accounts", SESSION)
+    check("... while an admin's lists everyone's, with owners and the admin's actions",
+          s == 200 and c_acc["account_ref"] in page and "<th>Owner</th>" in page and "Give to" in page, str(s))
     check("... and the Broker keeps no users of its own", psql("SELECT to_regclass('public.users') IS NULL") == "t")
     s, _, _, loc = bank("POST", "/money/payments/payments", carol, form=pay)
     check("a payment carol makes is created: the Broker takes her name from Identity's token",
@@ -2208,8 +2367,8 @@ def users_tests():
     s, _, text = ident("POST", "/internal/sessions/validate", body={"session": carol},
                        headers={"authorization": f"Bearer {IKEYS['SESSION_CHECK_TOKEN']}"})
     token = json.loads(text)["token"] if s == 200 else ""
-    b = {"amount_minor": 100, "currency": "USD", "debtor_account": R_GLOBAL["Jane Doe"],
-         "creditor_account": R_GLOBAL["Acme Supplies"], "reference": "token"}
+    b = {"amount_minor": 100, "currency": "USD", "debtor_account": c_acc["account_ref"],
+         "creditor_account": c_ext["account_ref"], "reference": "token"}
     tampered = token[:-4] + ("AAAA" if not token.endswith("AAAA") else "BBBB")
     s, _, _, _ = broker("POST", "/v1/payments", b, user=None, headers={"x-identity-token": tampered})
     check("the Broker refuses a tampered identity token (401)", s == 401, str(s))
@@ -2388,16 +2547,16 @@ def web_tests(R):
                        form={"kind": "credit_card", "name": "Web Card", "credit_limit": "2,500.00"})
     check("issue a credit card via the form", s == 303 and "opened=" in loc, f"{s} {loc}")
     newid = int(loc.split("opened=")[1]) if "opened=" in loc else 0
-    s, js, _, _ = broker("GET", f"/v1/bank-accounts/{newid}")
+    s, js, _, _ = broker("GET", f"/v1/bank-accounts/{newid}", user="alice")
     check("... with its limit in cents", s == 200 and js["details"]["credit_limit_minor"] == 250000, str(js)[:160])
     s, _, _, loc = req(P["accounts"], "POST", "/accounts",
                        form={"kind": "deposit", "name": "Ångström Savings", "account_type": "savings"})
     check("open a deposit via the form (UTF-8 name)", s == 303 and "opened=" in loc, f"{s} {loc}")
     depid = int(loc.split("opened=")[1]) if "opened=" in loc else 0
-    s, js, _, _ = broker("GET", f"/v1/bank-accounts/{depid}")
+    s, js, _, _ = broker("GET", f"/v1/bank-accounts/{depid}", user="alice")
     check("form-opened name stored exactly", s == 200 and js["name"] == "Ångström Savings")
     s, _, _, loc = req(P["accounts"], "POST", f"/accounts/{depid}/status", form={"status": "frozen"})
-    check("freeze via the page", s == 303 and broker("GET", f"/v1/bank-accounts/{depid}")[1]["status"] == "frozen")
+    check("freeze via the page", s == 303 and broker("GET", f"/v1/bank-accounts/{depid}", user="alice")[1]["status"] == "frozen")
     req(P["accounts"], "POST", f"/accounts/{depid}/status", form={"status": "active"})
 
     start("Web apps: External accounts and billers")
@@ -2425,7 +2584,7 @@ def web_tests(R):
     check("open via the form (UTF-8 name)", s == 303 and "opened=" in loc, f"{s} {loc}")
     PLAIN.add("FI2112345600000785")
     newid = int(loc.split("opened=")[1])
-    s, js, _, _ = broker("GET", f"/v1/external-accounts/{newid}")
+    s, js, _, _ = broker("GET", f"/v1/external-accounts/{newid}", user="alice")
     check("form-opened name stored exactly", js["name"] == "Ångström AB")
     s, _, _, loc = req(P["external"], "POST", "/accounts",
                        form={"kind": "other_bank", "name": "Kiwi Wire", "currency": "AUD", "country": "AU",
@@ -2434,7 +2593,7 @@ def web_tests(R):
     PLAIN.add("0123456789")
     s, _, _, loc = req(P["external"], "POST", f"/accounts/{newid}/status", form={"status": "frozen"})
     check("freeze via the page",
-          s == 303 and broker("GET", f"/v1/external-accounts/{newid}")[1]["status"] == "frozen")
+          s == 303 and broker("GET", f"/v1/external-accounts/{newid}", user="alice")[1]["status"] == "frozen")
     req(P["external"], "POST", f"/accounts/{newid}/status", form={"status": "active"})
     s, _, page, _ = req(P["external"], "GET", "/billers")
     page = re.sub(r'placeholder="[^"]*"', "", page)
@@ -2448,14 +2607,20 @@ def web_tests(R):
                         form={"name": "Web Gas", "linked_account": R["Oliver Smith"], "customer_number": "WG777001"})
     check("a rejected biller doesn't echo the customer number", s == 400 and "WG777001" not in page
           and 'value="Web Gas"' in page and "form-error" in page, str(s))
+    s, _, page, _ = req(P["external"], "POST", "/billers",
+                        form={"name": "Web Gas", "linked_account": R["City Power Bank"], "customer_number": "WG777001"})
+    check("an admin's own biller can't be paid into someone else's bank account (regress-bot's)",
+          s == 400 and "t one of yours" in page, str(s))
     s, _, _, loc = req(P["external"], "POST", "/billers",
-                       form={"name": "Web Gas", "linked_account": R["City Power Bank"], "customer_number": "WG777001"})
-    check("add a biller via the form", s == 303 and "/billers?opened=" in loc, f"{s} {loc}")
+                       form={"name": "Web Gas", "linked_account": R["City Power Bank"], "customer_number": "WG777001",
+                             "owner": "regress-bot"})
+    check("add a biller via the form, for regress-bot (the admin's owner field)",
+          s == 303 and "/billers?opened=" in loc, f"{s} {loc}")
     PLAIN.add("WG777001")
     bid = int(loc.split("opened=")[1]) if "opened=" in loc else 0
     s, _, _, loc = req(P["external"], "POST", f"/billers/{bid}/status", form={"status": "frozen"})
     check("freeze a biller via the page",
-          s == 303 and broker("GET", f"/v1/billing-accounts/{bid}")[1]["status"] == "frozen", f"{s} {loc}")
+          s == 303 and broker("GET", f"/v1/billing-accounts/{bid}", user="alice")[1]["status"] == "frozen", f"{s} {loc}")
 
     start("Web apps: instructions")
     s, _, page, _ = req(P["payments"], "GET", "/")
@@ -2971,6 +3136,7 @@ def main():
         outbox, keys = boot()
         A = accounts_tests()
         R, I = instruction_tests(A)
+        owner_tests()
         fx_tests(R)
         settlement_file_tests(R, I, outbox)
         correspondent_tests(R, I, outbox)

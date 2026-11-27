@@ -232,10 +232,13 @@ async fn page(hub: Arc<Hub>, ctx: AppContext) -> Result<Html<String>, PageError>
         }
     };
 
+    // Settlement is for admins only, so only they get its card.
+    let admin = common::users::acting_is_admin();
     let cards = hub
         .components
         .iter()
         .zip([h1, h2, h3, h4, h5, h6, h7])
+        .filter(|(c, _)| admin || !matches!(c.shows, Shows::Settlement))
         .map(|(c, h)| card(c, h, summary.as_ref()))
         .collect();
 

@@ -4,10 +4,16 @@
 //! |--------|--------------------------|-----------------------------------------------------|
 //! | GET    | `/`                      | Funding tab: EXT- accounts (`?status=` tabs) + open-account form (`?new=card` etc. picks the kind) |
 //! | POST   | `/accounts`              | Open an external account, then back to the list     |
-//! | POST   | `/accounts/{id}/status`  | Freeze / unfreeze / close, then back to the list    |
+//! | POST   | `/accounts/{id}/status`  | Freeze / unfreeze / close, then back to the list (admins) |
+//! | POST   | `/accounts/{id}/owner`   | Give it to someone else (admins)                    |
 //! | GET    | `/billers`               | Billers tab: BIL- accounts + add-biller form        |
 //! | POST   | `/billers`               | Add a biller, then back to the list                 |
-//! | POST   | `/billers/{id}/status`   | Freeze / unfreeze / close a biller                  |
+//! | POST   | `/billers/{id}/status`   | Freeze / unfreeze / close a biller (admins)         |
+//! | POST   | `/billers/{id}/owner`    | Give a biller to someone else (admins)              |
+//!
+//! Everyone sees only their own accounts and billers, and adds them for themselves; an
+//! admin sees them all, with their owners, and may add one for someone else, freeze,
+//! close or give one away. The Broker enforces that; the page only offers what's allowed.
 //!
 //! Every write ends in a redirect (Post/Redirect/Get), so refreshing never resubmits a
 //! form. A rejected form is re-shown with the user's input and the reason, **except**
@@ -44,8 +50,10 @@ pub fn routes() -> Router<AppContext> {
         .route("/", get(list))
         .route("/accounts", post(create))
         .route("/accounts/{id}/status", post(change_status))
+        .route("/accounts/{id}/owner", post(change_owner))
         .route("/billers", get(list_billers).post(create_biller))
         .route("/billers/{id}/status", post(change_biller_status))
+        .route("/billers/{id}/owner", post(change_biller_owner))
 }
 
 /// The kinds the open-account form offers. UK, EU and other foreign accounts are all
@@ -140,6 +148,8 @@ struct FundingPage {
     /// Open the form section (after a rejected submit, or when a kind was picked).
     form_open: bool,
     wire_currencies: &'static [&'static str],
+    /// An admin: show owners, the owner field and the admin's actions.
+    admin: bool,
 }
 
 #[derive(Template)]
@@ -156,6 +166,7 @@ struct BillersPage {
     form_open: bool,
     /// Active US bank accounts a biller can be paid into.
     payees: Vec<(String, String)>,
+    admin: bool,
 }
 
 /// One account, formatted for display, with the actions its status allows.
@@ -172,6 +183,8 @@ struct Row {
     currency: String,
     status: AccountStatus,
     opened: String,
+    /// Who it belongs to (shown to admins).
+    owner: String,
     can_freeze: bool,
     can_unfreeze: bool,
     can_close: bool,
@@ -196,6 +209,7 @@ impl From<Account> for Row {
             },
             number: a.number_display(),
             opened: a.created_at.format("%Y-%m-%d").to_string(),
+            owner: a.owner,
             account_ref: a.account_ref,
             name: a.name,
             currency: a.currency,
@@ -262,6 +276,24 @@ fn parse_filter(raw: Option<&str>) -> Result<Option<AccountStatus>, PageError> {
 enum Done {
     Opened(i64),
     Changed(i64, AccountStatus),
+    GivenTo(i64),
+}
+
+/// The rows a person may act on: only admins freeze or close, so a user's page offers
+/// neither.
+fn rows(accounts: Vec<Account>, admin: bool) -> Vec<Row> {
+    accounts
+        .into_iter()
+        .map(Row::from)
+        .map(|mut r| {
+            if !admin {
+                r.can_freeze = false;
+                r.can_unfreeze = false;
+                r.can_close = false;
+            }
+            r
+        })
+        .collect()
 }
 
 fn notice_for(accounts: &[Account], done: Option<Done>, error: Option<Notice>) -> Option<Notice> {
@@ -276,6 +308,13 @@ fn notice_for(accounts: &[Account], done: Option<Done>, error: Option<Notice>) -
     error.or(match done {
         Some(Done::Opened(id)) => Some(Notice::info(format!("{} opened.", label(id)))),
         Some(Done::Changed(id, s)) => Some(Notice::info(format!("{} is now {s}.", label(id)))),
+        Some(Done::GivenTo(id)) => Some(Notice::info(
+            accounts
+                .iter()
+                .find(|a| a.id == id)
+                .map(|a| format!("Account {} now belongs to {}.", a.account_ref, a.owner))
+                .unwrap_or_else(|| format!("Account #{id} has a new owner.")),
+        )),
         None => None,
     })
 }
@@ -303,11 +342,12 @@ async fn funding_page(
         .await?;
     let notice = notice_for(&accounts, done, error);
     let status = page_status(&form_error, &notice);
+    let admin = common::users::acting_is_admin();
     let page = render(FundingPage {
         app: ctx.app,
         tabs: tabs(common::webapp::base(), filter),
         filter,
-        rows: accounts.into_iter().map(Row::from).collect(),
+        rows: rows(accounts, admin),
         limit: LIST_LIMIT,
         notice,
         kind_tabs: kind_tabs(form.kind),
@@ -315,6 +355,7 @@ async fn funding_page(
         form,
         form_error,
         wire_currencies: &WIRE_CURRENCIES,
+        admin,
     })?;
     Ok((status, page).into_response())
 }
@@ -329,12 +370,14 @@ struct ListQuery {
     opened: Option<i64>,
     changed: Option<i64>,
     to: Option<String>,
+    given: Option<i64>,
 }
 
 fn done_from(q: &ListQuery) -> Option<Done> {
-    match (q.opened, q.changed, q.to.as_deref().map(str::parse)) {
-        (Some(id), _, _) => Some(Done::Opened(id)),
-        (_, Some(id), Some(Ok(status))) => Some(Done::Changed(id, status)),
+    match (q.opened, q.changed, q.to.as_deref().map(str::parse), q.given) {
+        (Some(id), _, _, _) => Some(Done::Opened(id)),
+        (_, Some(id), Some(Ok(status)), _) => Some(Done::Changed(id, status)),
+        (_, _, _, Some(id)) => Some(Done::GivenTo(id)),
         _ => None,
     }
 }
@@ -394,6 +437,9 @@ pub struct OpenForm {
     iban: Sensitive,
     #[serde(default)]
     card_number: Sensitive,
+    /// Admins only: whose account it is (blank: the admin's own).
+    #[serde(default)]
+    owner: String,
 }
 
 /// What the form shows: never the account number, IBAN or card number.
@@ -408,6 +454,7 @@ pub struct FormValues {
     country: String,
     exp_month: String,
     exp_year: String,
+    owner: String,
 }
 
 impl FormValues {
@@ -430,6 +477,7 @@ impl FormValues {
             country: String::new(),
             exp_month: String::new(),
             exp_year: String::new(),
+            owner: String::new(),
         }
     }
 
@@ -459,6 +507,7 @@ impl OpenForm {
             country: self.country.clone(),
             exp_month: self.exp_month.clone(),
             exp_year: self.exp_year.clone(),
+            owner: self.owner.clone(),
         }
     }
 
@@ -500,6 +549,7 @@ impl OpenForm {
             name: self.name.clone(),
             currency: self.currency.clone(),
             details,
+            owner: owner_field(&self.owner),
         })
     }
 }
@@ -614,6 +664,9 @@ pub struct BillerForm {
     linked_account: String,
     #[serde(default)]
     customer_number: Sensitive,
+    /// Admins only: whose biller it is (blank: the admin's own).
+    #[serde(default)]
+    owner: String,
 }
 
 /// What the biller form shows again: never the customer number.
@@ -621,6 +674,13 @@ pub struct BillerForm {
 pub struct BillerValues {
     name: String,
     linked_account: String,
+    owner: String,
+}
+
+/// An owner typed into a form: blank means the person signed in.
+fn owner_field(raw: &str) -> Option<String> {
+    let owner = raw.trim();
+    (!owner.is_empty()).then(|| owner.to_string())
 }
 
 async fn billers_page(
@@ -646,17 +706,19 @@ async fn billers_page(
         .collect();
     let notice = notice_for(&billers, done, error);
     let status = page_status(&form_error, &notice);
+    let admin = common::users::acting_is_admin();
     let page = render(BillersPage {
         app: ctx.app,
         tabs: tabs(&billers_url(), filter),
         filter,
-        rows: billers.into_iter().map(Row::from).collect(),
+        rows: rows(billers, admin),
         limit: LIST_LIMIT,
         notice,
         form_open: form_open || form_error.is_some(),
         form,
         form_error,
         payees,
+        admin,
     })?;
     Ok((status, page).into_response())
 }
@@ -687,11 +749,13 @@ async fn create_biller(
     let values = BillerValues {
         name: form.name.clone(),
         linked_account: form.linked_account.clone(),
+        owner: form.owner.clone(),
     };
     let new = NewBillingAccount {
         name: form.name,
         linked_account: form.linked_account,
         customer_number: form.customer_number,
+        owner: owner_field(&form.owner),
     };
     if let Err(msg) = new.clone().validate() {
         return billers_page(&ctx, None, None, None, values, Some(capitalize(&msg)), true).await;
@@ -736,6 +800,80 @@ async fn change_biller_status(
                 false,
             )
             .await
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+// ---- POST /accounts/{id}/owner, /billers/{id}/owner ----
+
+#[derive(Deserialize)]
+struct OwnerForm {
+    #[serde(default)]
+    owner: String,
+    /// The list's current status tab, so we can return to it.
+    #[serde(default)]
+    filter: String,
+}
+
+async fn change_owner(
+    State(ctx): State<AppContext>,
+    Path(id): Path<i64>,
+    Form(form): Form<OwnerForm>,
+) -> Result<Response, PageError> {
+    give(&ctx, AccountFamily::External, id, form).await
+}
+
+async fn change_biller_owner(
+    State(ctx): State<AppContext>,
+    Path(id): Path<i64>,
+    Form(form): Form<OwnerForm>,
+) -> Result<Response, PageError> {
+    give(&ctx, AccountFamily::Billing, id, form).await
+}
+
+/// Give account `id` of `family` to the owner in the form, then back to its list.
+async fn give(
+    ctx: &AppContext,
+    family: AccountFamily,
+    id: i64,
+    form: OwnerForm,
+) -> Result<Response, PageError> {
+    let filter = parse_filter(Some(&form.filter))?;
+    let base = match family {
+        AccountFamily::Billing => billers_url(),
+        _ => funding_url(),
+    };
+    match ctx
+        .broker
+        .change_account_owner(family, id, form.owner.trim())
+        .await
+    {
+        Ok(_) => {
+            let back = with_filter(base, filter);
+            let sep = if back.contains('?') { '&' } else { '?' };
+            Ok(Redirect::to(&format!("{back}{sep}given={id}")).into_response())
+        }
+        Err(BrokerError::Rejected(msg)) => {
+            let notice = Some(Notice::error(capitalize(&msg)));
+            match family {
+                AccountFamily::Billing => {
+                    billers_page(ctx, filter, None, notice, BillerValues::default(), None, false)
+                        .await
+                }
+                _ => {
+                    funding_page(
+                        ctx,
+                        filter,
+                        None,
+                        notice,
+                        FormValues::new(FormKind::UsBank),
+                        None,
+                        false,
+                    )
+                    .await
+                }
+            }
         }
         Err(e) => Err(e.into()),
     }

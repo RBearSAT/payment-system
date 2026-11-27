@@ -122,6 +122,18 @@ async fn main() -> anyhow::Result<()> {
         let password = env::var("BROKER_DB_PASSWORD").map_err(|_| {
             anyhow::anyhow!("BROKER_DB_PASSWORD must be set: the password for the broker role")
         })?;
+        // Who owns the accounts and instructions from before owners (see the owners
+        // migration): only needed when there are some.
+        let options = match env::var("EXISTING_DATA_OWNER") {
+            Ok(owner) if !owner.trim().is_empty() => {
+                let owner = owner.trim();
+                if !common::users::valid_name(owner) {
+                    anyhow::bail!("EXISTING_DATA_OWNER isn't a valid user name");
+                }
+                options.options([("payments.existing_owner", owner)])
+            }
+            _ => options,
+        };
         let admin = PgPoolOptions::new()
             .max_connections(1)
             .connect_with(options)
