@@ -227,7 +227,7 @@ replace every file. Where each one is used:
 |---|---|
 | apps → Broker | HTTPS (`broker.crt`). The apps trust only `ca.crt` (`BROKER_CA`) and check the name, so they can't be pointed at an impostor; there's no plain-HTTP fallback. This hop carries the tokens, sealed numbers, and full numbers while an account is opened |
 | Broker → Postgres | `sslmode=verify-full` against `ca.crt` (`db.crt`). Postgres refuses any network connection without TLS (`k8s/postgres/pg_hba.conf`) |
-| browser → Ingress (Kubernetes) | HTTPS only (`web.crt`); plain HTTP isn't routed. Trust `ca.crt` in your browser, or accept the warning once per host |
+| browser → Ingress (Kubernetes) | HTTPS (`web.crt`); `http://` is redirected to `https://` before reaching an app. Trust `ca.crt` in your browser, or accept the warning once per host |
 | browser → app (Compose) | plain HTTP, but the ports are published on 127.0.0.1 only: it never leaves your machine |
 | Ingress → app, Money hub → app `/health` (Kubernetes) | plain HTTP inside the cluster |
 

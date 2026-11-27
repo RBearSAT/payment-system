@@ -1,0 +1,57 @@
+# Plain HTTP on port 80 for the five app hosts: a permanent redirect to the same URL over
+# HTTPS, so http://money.localhost still works (and the sign-in is only ever asked for,
+# and sent, over HTTPS: the redirect happens before any app sees the request).
+# Other hosts on port 80 are untouched: Traefik prefers these exact host names over a
+# catch-all Ingress elsewhere in the cluster.
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: https-redirect
+spec:
+  redirectScheme:
+    scheme: https
+    permanent: true
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: web-apps-redirect
+  annotations:
+    traefik.ingress.kubernetes.io/router.entrypoints: web
+    # <namespace>-<name>@kubernetescrd: the Middleware above.
+    traefik.ingress.kubernetes.io/router.middlewares: payment-system-https-redirect@kubernetescrd
+spec:
+  ingressClassName: traefik
+  # The backends are never reached (every request is redirected first), but an Ingress
+  # rule needs one.
+  rules:
+    - host: money.localhost
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend: { service: { name: money-app, port: { name: http } } }
+    - host: payments.localhost
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend: { service: { name: payment-app, port: { name: http } } }
+    - host: transfers.localhost
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend: { service: { name: transfer-app, port: { name: http } } }
+    - host: accounts.localhost
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend: { service: { name: account-app, port: { name: http } } }
+    - host: settlement.localhost
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend: { service: { name: settlement-app, port: { name: http } } }
