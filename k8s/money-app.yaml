@@ -49,6 +49,10 @@ spec:
               value: https://broker:8080
             - name: BROKER_CA
               value: /certs/ca.crt
+            # Only Traefik can reach this app (see network-policy.yaml), so the browser's
+            # address is the last X-Forwarded-For entry: the sign-in limits use it.
+            - name: BEHIND_PROXY
+              value: "true"
             # Links the browser follows (through the Ingress)...
             - name: PAYMENTS_URL
               value: https://payments.localhost

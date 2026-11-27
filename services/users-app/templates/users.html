@@ -23,7 +23,7 @@
         <option value="admin"{% if new_admin %} selected{% endif %}>admin</option>
       </select>
     </label>
-    <label>Password <span class="hint">at least {{ min_len }} characters</span>
+    <label>Password <span class="hint">at least {{ min_len }} characters; not a common password or the name</span>
       <input type="password" name="password" minlength="{{ min_len }}" maxlength="256" required autocomplete="new-password">
     </label>
     <label>Password again

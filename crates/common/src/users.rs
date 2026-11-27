@@ -12,7 +12,7 @@
 //! next to each change.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fmt,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -23,8 +23,9 @@ use argon2::{
     password_hash::{PasswordHasher, PasswordVerifier, phc::PasswordHash},
 };
 use chrono::{DateTime, Utc};
+use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use sha2::Sha256;
 
 /// The header the web apps use to tell the Broker who is signed in.
 pub const ACTING_USER_HEADER: &str = "x-acting-user";
@@ -67,8 +68,24 @@ pub fn valid_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._-@".contains(&b))
 }
 
-/// Why a new password isn't acceptable, if it isn't.
-pub fn check_new_password(password: &str) -> Result<(), String> {
+/// Fewest different characters a password may have (case aside).
+pub const MIN_DIFFERENT_CHARS: usize = 6;
+
+/// Passwords and keyboard runs people reach for when told "at least 16 characters". A
+/// new password may not contain any of them (case aside).
+const COMMON: &[&str] = &[
+    "password", "passw0rd", "qwerty", "asdfgh", "zxcvbn", "123456", "654321", "abcdef", "letmein",
+    "welcome", "iloveyou", "changeme", "trustno1", "sunshine", "princess", "football", "baseball",
+    "123123",
+];
+
+/// Why `password` isn't acceptable as a new password for `name`, if it isn't. `name` may
+/// be empty when it isn't known yet (the Broker checks again with it).
+///
+/// The rules: 16 to 256 characters, no space at either end, at least 6 different
+/// characters, not one piece repeated (`passwordpassword`), not containing the name, and
+/// not containing a very common password or keyboard run.
+pub fn check_new_password(name: &str, password: &str) -> Result<(), String> {
     let n = password.chars().count();
     if n < MIN_PASSWORD_LEN {
         return Err(format!(
@@ -83,7 +100,37 @@ pub fn check_new_password(password: &str) -> Result<(), String> {
     if password.trim() != password {
         return Err("a password can't start or end with a space".into());
     }
+    let lower = password.to_lowercase();
+    if lower.chars().collect::<HashSet<_>>().len() < MIN_DIFFERENT_CHARS {
+        return Err(format!(
+            "a password needs at least {MIN_DIFFERENT_CHARS} different characters"
+        ));
+    }
+    if repeated(&lower) {
+        return Err("a password can't be one piece repeated".into());
+    }
+    if name.len() >= 3 && lower.contains(&name.to_lowercase()) {
+        return Err("a password can't contain the user's name".into());
+    }
+    if let Some(common) = COMMON.iter().find(|c| lower.contains(*c)) {
+        return Err(format!(
+            "a password can't contain \"{common}\": it's one of the first things guessed"
+        ));
+    }
     Ok(())
+}
+
+/// Is `s` one shorter piece repeated (`abcabcabc`)?
+fn repeated(s: &str) -> bool {
+    let chars: Vec<char> = s.chars().collect();
+    let n = chars.len();
+    (1..=n / 2).any(|k| {
+        n.is_multiple_of(k) && {
+            let mut pieces = chars.chunks(k);
+            let first = pieces.next();
+            pieces.all(|piece| Some(piece) == first)
+        }
+    })
 }
 
 /// An argon2id hash of `password` (the crate's defaults: 19 MiB, 2 passes), as a PHC
@@ -152,6 +199,10 @@ pub struct User {
 pub struct SignInRequest {
     pub name: String,
     pub password: String,
+    /// The browser's address, as the web app saw it: the Broker limits attempts per
+    /// address. `None` when the app couldn't tell.
+    #[serde(default)]
+    pub client: Option<String>,
 }
 
 /// The Broker's answer to a correct sign-in.
@@ -197,27 +248,43 @@ pub const REMEMBER: Duration = Duration::from_secs(60);
 
 type Remembered = HashMap<[u8; 32], (Arc<str>, Role, Instant)>;
 
-/// A web app's memory of recent correct sign-ins, keyed by a hash of name and password.
-#[derive(Default)]
+/// A web app's memory of recent correct sign-ins, keyed by an HMAC of name and password
+/// under a random key made at start-up. The key never leaves the process, so the keys in
+/// memory can't be used to test password guesses without it.
 pub struct SignIns {
+    key: zeroize::Zeroizing<[u8; 32]>,
     remembered: Mutex<Remembered>,
 }
 
+impl Default for SignIns {
+    fn default() -> Self {
+        let mut key = zeroize::Zeroizing::new([0u8; 32]);
+        // Without randomness there's no safe key: better not to start.
+        #[allow(clippy::expect_used)]
+        getrandom::fill(&mut *key).expect("the OS random number generator failed");
+        Self {
+            key,
+            remembered: Mutex::default(),
+        }
+    }
+}
+
 impl SignIns {
-    fn key(name: &str, password: &[u8]) -> [u8; 32] {
-        Sha256::new()
-            .chain_update(name.as_bytes())
-            .chain_update([0])
-            .chain_update(password)
-            .finalize()
-            .into()
+    fn key(&self, name: &str, password: &[u8]) -> [u8; 32] {
+        #[allow(clippy::expect_used)]
+        let mut mac =
+            Hmac::<Sha256>::new_from_slice(&*self.key).expect("HMAC takes a key of any length");
+        mac.update(name.as_bytes());
+        mac.update(&[0]);
+        mac.update(password);
+        mac.finalize().into_bytes().into()
     }
 
     /// The role of `name` if this name and password were correct within [`REMEMBER`].
     pub fn recall(&self, name: &str, password: &[u8]) -> Option<Role> {
         let now = Instant::now();
         let remembered = self.remembered.lock().unwrap();
-        match remembered.get(&Self::key(name, password)) {
+        match remembered.get(&self.key(name, password)) {
             Some((_, role, until)) if *until > now => Some(*role),
             _ => None,
         }
@@ -230,7 +297,7 @@ impl SignIns {
             remembered.retain(|_, (_, _, until)| *until > now);
         }
         remembered.insert(
-            Self::key(name, password),
+            self.key(name, password),
             (name.into(), role, now + REMEMBER),
         );
     }
@@ -261,10 +328,21 @@ mod tests {
 
     #[test]
     fn new_passwords() {
-        assert!(check_new_password("correct horse battery").is_ok());
-        assert!(check_new_password("short").is_err());
-        assert!(check_new_password(" correct horse battery").is_err());
-        assert!(check_new_password(&"x".repeat(257)).is_err());
+        assert!(check_new_password("carol", "correct horse battery").is_ok());
+        assert!(check_new_password("", "correct horse battery").is_ok());
+        let refused = |name: &str, pw: &str| check_new_password(name, pw).unwrap_err();
+        assert!(refused("carol", "short").contains("16"));
+        assert!(refused("carol", " correct horse battery").contains("space"));
+        assert!(refused("carol", &"x".repeat(257)).contains("256"));
+        assert!(refused("carol", "aaaaaaaaaaaaaaaa").contains("different"));
+        assert!(refused("carol", "abababababcdcdcdcd").contains("different"));
+        assert!(refused("carol", "horsebatteryhorsebattery").contains("repeated"));
+        assert!(refused("carol", "Carol's long horse battery").contains("name"));
+        assert!(refused("carol", "MyPassword is long enough").contains("password"));
+        assert!(refused("carol", "qwertyuiop[]asdf").contains("qwerty"));
+        assert!(refused("carol", "my number 1234567890").contains("123456"));
+        // A two-letter name would rule out too much; it's not checked.
+        assert!(check_new_password("al", "correct horse battery al").is_ok());
     }
 
     #[test]
@@ -274,6 +352,27 @@ mod tests {
         assert!(verify_password(&h, "correct horse battery"));
         assert!(!verify_password(&h, "correct horse batterY"));
         assert!(!verify_password("not a hash", "correct horse battery"));
+    }
+
+    #[test]
+    fn remembered_sign_ins_are_keyed_per_process() {
+        let (a, b) = (SignIns::default(), SignIns::default());
+        assert_eq!(a.key("carol", b"pw"), a.key("carol", b"pw"));
+        assert_ne!(
+            a.key("carol", b"pw"),
+            b.key("carol", b"pw"),
+            "a random key each"
+        );
+        assert_ne!(
+            a.key("carol", b"pw"),
+            a.key("caro", b"lpw"),
+            "the name is separate"
+        );
+        a.remember("carol", b"pw", Role::User);
+        assert_eq!(a.recall("carol", b"pw"), Some(Role::User));
+        assert_eq!(a.recall("carol", b"wrong"), None);
+        a.forget("carol");
+        assert_eq!(a.recall("carol", b"pw"), None);
     }
 
     #[test]

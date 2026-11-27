@@ -48,6 +48,10 @@ spec:
               value: https://broker:8080
             - name: BROKER_CA
               value: /certs/ca.crt
+            # Only Traefik can reach this app (see network-policy.yaml), so the browser's
+            # address is the last X-Forwarded-For entry: the sign-in limits use it.
+            - name: BEHIND_PROXY
+              value: "true"
             # The header's "Payment System" link goes to the Money hub.
             - name: HUB_URL
               value: https://money.localhost

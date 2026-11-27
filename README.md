@@ -230,8 +230,32 @@ Each person has their own name and password, in the database's `users` table: an
 argon2id hash of the password (never the password itself), a role, and whether they're
 active. The web apps never see the hashes. They pass the name and password a browser sends
 to the Broker (`POST /auth/sign-in`), which checks them, and they remember a correct
-answer for a minute so a browser doesn't cost a check on every request. Names are 1-64
-letters, digits, `.`, `_`, `-` or `@`; passwords are at least 16 characters.
+answer for a minute so a browser doesn't cost a check on every request (keyed with a
+random secret each app makes at start-up, so that memory can't be used to test guesses).
+Names are 1-64 letters, digits, `.`, `_`, `-` or `@`.
+
+A new password must be 16 to 256 characters with no space at either end, have at least 6
+different characters, not be one piece repeated (`horsebatteryhorsebattery`), not contain
+the person's name, and not contain a very common password or keyboard run (`password`,
+`qwerty`, `123456`, `letmein`, …). Existing passwords keep working.
+
+The Broker limits sign-in attempts, so passwords can't be guessed quickly and a flood of
+guesses can't hold everyone else up (`services/broker/src/throttle.rs`):
+
+- **5 wrong passwords in a row** for a name, from one address: then one more try a
+  minute, even with the right password. A right one clears it. It's per address, so
+  someone guessing elsewhere can't lock a person out.
+- **30 attempts that aren't right a minute** from one address, whatever the names.
+- Either way the app shows **Too many sign-in attempts** (429) with how long to wait,
+  instead of asking for the password again.
+- At most two password checks run at once. One that can't start within 2 seconds gets
+  503 ("too many sign-ins at once") rather than waiting, so the apps never time out.
+
+The address is the browser's as the app sees it. In Kubernetes only Traefik reaches the
+apps, so they're told so (`BEHIND_PROXY=true`) and use the last `X-Forwarded-For`
+entry, the one Traefik added. Anywhere else that header is ignored, since a browser
+could send anything in it. The limits are kept in the Broker's memory: a restart clears
+them.
 
 - **Admins** use the **Users** app to add people, choose their role (`admin` or
   `user`), set a new password, and disable or re-enable them. Nobody is deleted (the
@@ -472,7 +496,7 @@ BROKER_URL=https://localhost:8080 BROKER_CA=certs/ca.crt PORT=3001 cargo run -p 
 
 ```bash
 cargo test --workspace         # unit tests (CI runs these, plus fmt and clippy)
-python tests/regression.py     # end-to-end regression: about 300 checks, a few minutes (CI runs it too)
+python tests/regression.py     # end-to-end regression: about 400 checks, a few minutes (CI runs it too)
 cargo audit                    # known vulnerabilities in dependencies (cargo install cargo-audit)
 ```
 

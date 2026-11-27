@@ -133,12 +133,16 @@ pub enum BrokerError {
     NotFound,
     /// Couldn't reach the Broker, or it (or its database) failed.
     Unavailable(String),
+    /// Too many sign-in attempts (429): the message says how long to wait.
+    TooManyAttempts(String),
 }
 
 impl fmt::Display for BrokerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Rejected(msg) | Self::Unavailable(msg) => f.write_str(msg),
+            Self::Rejected(msg) | Self::Unavailable(msg) | Self::TooManyAttempts(msg) => {
+                f.write_str(msg)
+            }
             Self::NotFound => f.write_str("not found"),
         }
     }
@@ -299,17 +303,18 @@ impl BrokerClient {
             .await
     }
 
-    /// Opens an account. Invalid details, or a bank account or card that's already open,
-    /// come back as `BrokerError::Rejected`.
-    /// Check a name and password: who they are if right, `None` if not.
+    /// Check a name and password: who they are if right, `None` if not. `client` is the
+    /// browser's address, for the Broker's limits on attempts.
     pub async fn sign_in(
         &self,
         name: &str,
         password: &str,
+        client: Option<std::net::IpAddr>,
     ) -> Result<Option<SignedIn>, BrokerError> {
         let body = SignInRequest {
             name: name.into(),
             password: password.into(),
+            client: client.map(|ip| ip.to_string()),
         };
         self.send(self.http.post(self.url("/auth/sign-in")).json(&body))
             .await
@@ -354,6 +359,8 @@ impl BrokerClient {
         .await
     }
 
+    /// Opens an account. Invalid details, or a bank account or card that's already open,
+    /// come back as `BrokerError::Rejected`.
     pub async fn create_account(&self, new: &NewAccount) -> Result<Account, BrokerError> {
         self.send(self.http.post(self.url("/accounts")).json(new))
             .await
@@ -412,6 +419,7 @@ impl BrokerClient {
                 BrokerError::Rejected(message)
             }
             StatusCode::NOT_FOUND => BrokerError::NotFound,
+            StatusCode::TOO_MANY_REQUESTS => BrokerError::TooManyAttempts(message),
             StatusCode::UNAUTHORIZED => BrokerError::Unavailable(
                 "the Broker refused this app's token: it must match the Broker's".into(),
             ),

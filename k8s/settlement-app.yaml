@@ -70,6 +70,10 @@ spec:
               value: https://broker:8080
             - name: BROKER_CA
               value: /certs/ca.crt
+            # Only Traefik can reach this app (see network-policy.yaml), so the browser's
+            # address is the last X-Forwarded-For entry: the sign-in limits use it.
+            - name: BEHIND_PROXY
+              value: "true"
             - name: HUB_URL
               value: https://money.localhost
             # A folder of its own on the volume: the volume's root is world-writable and

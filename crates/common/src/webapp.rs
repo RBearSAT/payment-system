@@ -20,6 +20,7 @@
 
 use std::{
     env,
+    net::{IpAddr, SocketAddr},
     sync::{Arc, OnceLock},
     time::Instant,
 };
@@ -27,10 +28,12 @@ use std::{
 use askama::Template;
 use axum::{
     Json, Router,
-    extract::{Form, Request, State},
+    extract::{ConnectInfo, Form, Request, State},
     http::{
-        HeaderMap, Method, StatusCode,
-        header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, HOST, ORIGIN, WWW_AUTHENTICATE},
+        HeaderMap, HeaderValue, Method, StatusCode,
+        header::{
+            AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, HOST, ORIGIN, RETRY_AFTER, WWW_AUTHENTICATE,
+        },
     },
     middleware::{self, Next},
     response::{Html, IntoResponse, Redirect, Response},
@@ -76,6 +79,9 @@ pub struct AppContext {
     pub broker: BrokerClient,
     hostname: Arc<str>,
     sign_ins: Arc<SignIns>,
+    /// `BEHIND_PROXY=true`: only a proxy (Traefik) can reach this app, so the browser's
+    /// address is the last one in `X-Forwarded-For`, which the proxy added.
+    behind_proxy: bool,
 }
 
 /// Set once in `run`, so error pages (which have no request state) can show the header.
@@ -113,6 +119,7 @@ pub async fn run(app: &'static AppInfo, pages: Router<AppContext>) -> anyhow::Re
         broker: BrokerClient::new(&broker_url, token)?,
         hostname: server::hostname().into(),
         sign_ins: Arc::new(SignIns::default()),
+        behind_proxy: env::var("BEHIND_PROXY").is_ok_and(|v| v == "true"),
     };
     tracing::info!(
         "{} app starting, using the Broker at {broker_url}",
@@ -218,6 +225,28 @@ fn basic_credentials(headers: &HeaderMap) -> Option<Option<(String, Zeroizing<Ve
     )))
 }
 
+/// The browser's address: the connection's, or with `behind_proxy` the last
+/// `X-Forwarded-For` entry (added by the proxy itself; any earlier ones came from the
+/// browser and could say anything).
+fn client_address(request: &Request, behind_proxy: bool) -> Option<IpAddr> {
+    let peer = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|c| c.0.ip());
+    if !behind_proxy {
+        return peer;
+    }
+    let forwarded = request
+        .headers()
+        .get_all("x-forwarded-for")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .next_back()
+        .and_then(|ip| ip.trim().parse().ok());
+    forwarded.or(peer)
+}
+
 async fn require_login(State(ctx): State<AppContext>, request: Request, next: Next) -> Response {
     let (name, password) = match basic_credentials(request.headers()) {
         Some(Some(credentials)) => credentials,
@@ -236,9 +265,10 @@ async fn require_login(State(ctx): State<AppContext>, request: Request, next: Ne
     let Ok(password_text) = std::str::from_utf8(&password) else {
         return ask_to_sign_in();
     };
+    let client = client_address(&request, ctx.behind_proxy);
     let role = match ctx.sign_ins.recall(&name, &password) {
         Some(role) => role,
-        None => match ctx.broker.sign_in(&name, password_text).await {
+        None => match ctx.broker.sign_in(&name, password_text, client).await {
             Ok(Some(who)) => {
                 ctx.sign_ins.remember(&name, &password, who.role);
                 who.role
@@ -246,6 +276,11 @@ async fn require_login(State(ctx): State<AppContext>, request: Request, next: Ne
             Ok(None) => {
                 tracing::warn!(path = %request.uri().path(), user = %name, "sign-in refused");
                 return ask_to_sign_in();
+            }
+            // Not a prompt: the browser would just send the next guess.
+            Err(BrokerError::TooManyAttempts(msg)) => {
+                tracing::warn!(user = %name, client = ?client, "sign-in refused: {msg}");
+                return PageError::TooManyAttempts(msg).into_response();
             }
             // The Broker can't be asked: say so, rather than asking for the password again.
             Err(e) => return PageError::from(e).into_response(),
@@ -313,7 +348,8 @@ async fn change_password(
     if form.new_password != form.confirm_password {
         return refuse("the new password and its confirmation don't match".into());
     }
-    if let Err(msg) = users::check_new_password(&form.new_password) {
+    let me = users::acting_user().unwrap_or_default();
+    if let Err(msg) = users::check_new_password(&me, &form.new_password) {
         return refuse(msg);
     }
     let change = PasswordChange {
@@ -396,6 +432,8 @@ pub enum PageError {
     AdminsOnly,
     /// The Broker couldn't be reached or failed.
     Unavailable(String),
+    /// Too many sign-in attempts; the message says how long to wait.
+    TooManyAttempts(String),
     Internal,
 }
 
@@ -405,6 +443,7 @@ impl From<BrokerError> for PageError {
             BrokerError::NotFound => PageError::NotFound,
             BrokerError::Rejected(msg) => PageError::BadRequest(msg),
             BrokerError::Unavailable(msg) => PageError::Unavailable(msg),
+            BrokerError::TooManyAttempts(msg) => PageError::TooManyAttempts(msg),
         }
     }
 }
@@ -451,6 +490,15 @@ impl IntoResponse for PageError {
                         .to_string(),
                 )
             }
+            PageError::TooManyAttempts(msg) => (
+                StatusCode::TOO_MANY_REQUESTS,
+                "Too many sign-in attempts",
+                format!(
+                    "{}. Then reload this page: your browser will ask for your name and \
+                     password again.",
+                    capitalize(&msg)
+                ),
+            ),
             PageError::Internal => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Something went wrong",
@@ -466,10 +514,16 @@ impl IntoResponse for PageError {
             title,
             message,
         };
-        match page.render() {
+        let mut response = match page.render() {
             Ok(html) => (status, Html(html)).into_response(),
             Err(_) => (status, "error").into_response(),
+        };
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            response
+                .headers_mut()
+                .insert(RETRY_AFTER, HeaderValue::from_static("60"));
         }
+        response
     }
 }
 
@@ -593,6 +647,37 @@ mod tests {
         let value = format!("Basic {}", BASE64.encode(user_pass));
         h.insert(AUTHORIZATION, HeaderValue::from_str(&value).unwrap());
         h
+    }
+
+    #[test]
+    fn finds_the_browsers_address() {
+        let request = |forwarded: &[&str]| {
+            let mut r = Request::builder().uri("/");
+            for f in forwarded {
+                r = r.header("x-forwarded-for", *f);
+            }
+            let mut r = r.body(axum::body::Body::empty()).unwrap();
+            r.extensions_mut()
+                .insert(ConnectInfo(SocketAddr::from(([10, 0, 0, 9], 4000))));
+            r
+        };
+        let ip = |s: &str| Some(s.parse::<IpAddr>().unwrap());
+        // Not behind a proxy: the header is the browser's to fake, so it's ignored.
+        assert_eq!(
+            client_address(&request(&["203.0.113.5"]), false),
+            ip("10.0.0.9")
+        );
+        // Behind one: the proxy's own (last) entry, not the ones the browser sent.
+        assert_eq!(
+            client_address(&request(&["1.2.3.4, 203.0.113.5"]), true),
+            ip("203.0.113.5")
+        );
+        assert_eq!(
+            client_address(&request(&["1.2.3.4", "203.0.113.5"]), true),
+            ip("203.0.113.5")
+        );
+        assert_eq!(client_address(&request(&[]), true), ip("10.0.0.9"));
+        assert_eq!(client_address(&request(&["junk"]), true), ip("10.0.0.9"));
     }
 
     #[test]

@@ -109,7 +109,8 @@ pub async fn serve(router: Router, port: u16) -> anyhow::Result<()> {
             REQUEST_TIMEOUT,
         ))
         .layer(TraceLayer::new_for_http())
-        .into_make_service();
+        // So handlers can see who connected (the sign-in limits are per address).
+        .into_make_service_with_connect_info::<SocketAddr>();
     let handle = axum_server::Handle::<SocketAddr>::new();
     tokio::spawn({
         let handle = handle.clone();
