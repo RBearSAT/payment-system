@@ -69,8 +69,18 @@ pub async fn load(
 
     rows.into_iter()
         .map(|r| {
+            // The table's CHECKs keep these in range (1-12, 2000-2100); a value outside
+            // it is refused here rather than wrapped into a different date.
             let card_expiry = match (r.card_exp_month, r.card_exp_year) {
-                (Some(m), Some(y)) => Some((m as u8, y as u16)),
+                (Some(m), Some(y)) => match (u8::try_from(m), u16::try_from(y)) {
+                    (Ok(m), Ok(y)) => Some((m, y)),
+                    _ => {
+                        return Err(AppError::Internal(format!(
+                            "account {}: card expiry {m}/{y} is out of range",
+                            r.account_ref
+                        )));
+                    }
+                },
                 _ => None,
             };
             Ok((
@@ -119,9 +129,14 @@ pub fn evaluate(
         if let Some(reason) = problem(side, account_ref, account, p, today) {
             return Err(reason);
         }
-        kinds.push(account.map(|a| a.kind).expect("checked above"));
+        // problem() already refused a missing account.
+        if let Some(a) = account {
+            kinds.push(a.kind);
+        }
     }
-    let (debtor, creditor) = (kinds[0], kinds[1]);
+    let [debtor, creditor] = kinds[..] else {
+        return Err("an account in the request doesn't exist".into());
+    };
     let rail = Rail::between(debtor, creditor).ok_or_else(|| {
         format!(
             "a {} account can't pay a {} account (no cross-border payments)",

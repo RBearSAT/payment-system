@@ -56,17 +56,13 @@ pub fn parse_amount(input: &str, currency: &str) -> Result<i64, String> {
 /// Format minor units for display: 123450 USD → "1,234.50", 5000 JPY → "5,000".
 pub fn format_amount(minor: i64, currency: &str) -> String {
     let places = decimals(currency);
-    let scale = 10_i64.pow(places);
+    let scale = 10_u64.pow(places);
     let sign = if minor < 0 { "-" } else { "" };
     let abs = minor.unsigned_abs();
-    let whole = group_thousands(abs / scale as u64);
+    let whole = group_thousands(abs / scale);
     match places {
         0 => format!("{sign}{whole}"),
-        n => format!(
-            "{sign}{whole}.{:0width$}",
-            abs % scale as u64,
-            width = n as usize
-        ),
+        n => format!("{sign}{whole}.{:0width$}", abs % scale, width = n as usize),
     }
 }
 

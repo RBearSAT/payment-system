@@ -127,7 +127,11 @@ pub fn build(
     let start = out.len();
     out.push('9');
     push_number(&mut out, 1, 6)?; // batch count
-    push_number(&mut out, blocks as i64, 6)?;
+    push_number(
+        &mut out,
+        i64::try_from(blocks).map_err(|_| "too many entries for one file")?,
+        6,
+    )?;
     push_number(&mut out, entry_count, 8)?;
     push_number(&mut out, entry_hash, 10)?;
     push_number(&mut out, debits, 12)?;

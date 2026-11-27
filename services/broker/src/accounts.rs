@@ -140,6 +140,12 @@ async fn create(
         .map_err(|e| AppError::Internal(e.to_string()))?;
 
     let d = &valid.details;
+    // Validation keeps the year within 2000–2100; checked anyway rather than wrapped.
+    let card_exp_year = d
+        .card_exp_year
+        .map(i16::try_from)
+        .transpose()
+        .map_err(|_| AppError::BadRequest("card expiry year is out of range".into()))?;
     let row = sqlx::query_as::<_, Row>(&format!(
         "INSERT INTO accounts (account_ref, name, currency, kind, routing_number, account_type,
              sort_code, bic, country, card_brand, card_exp_month, card_exp_year,
@@ -158,7 +164,7 @@ async fn create(
     .bind(&d.country)
     .bind(d.card_brand.map(|b| b.as_str()))
     .bind(d.card_exp_month.map(i16::from))
-    .bind(d.card_exp_year.map(|y| y as i16)) // 2000–2100: fits
+    .bind(card_exp_year)
     .bind(&sealed)
     .bind(&d.number_masked)
     .bind(&fingerprint)

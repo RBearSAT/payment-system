@@ -67,9 +67,18 @@ pub fn run(dir: &Path) -> anyhow::Result<()> {
     let until = today
         .checked_add_months(Months::new(VALID_MONTHS))
         .unwrap_or(today);
+    // Month and day always fit in a u8; checked rather than cast all the same.
+    let ymd = |d: chrono::NaiveDate| -> anyhow::Result<_> {
+        Ok(date_time_ymd(
+            d.year(),
+            u8::try_from(d.month())?,
+            u8::try_from(d.day())?,
+        ))
+    };
+    let (not_before, not_after) = (ymd(from)?, ymd(until)?);
     let dated = |mut p: CertificateParams| {
-        p.not_before = date_time_ymd(from.year(), from.month() as u8, from.day() as u8);
-        p.not_after = date_time_ymd(until.year(), until.month() as u8, until.day() as u8);
+        p.not_before = not_before;
+        p.not_after = not_after;
         p
     };
 

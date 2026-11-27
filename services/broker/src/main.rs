@@ -86,7 +86,8 @@ pub struct AppState {
 async fn main() -> anyhow::Result<()> {
     server::init_tracing();
 
-    let database_url = env::var("DATABASE_URL").expect("DATABASE_URL must be set");
+    let database_url =
+        env::var("DATABASE_URL").map_err(|_| anyhow::anyhow!("DATABASE_URL must be set"))?;
     // Postgres only takes TLS connections (see db/pg_hba.conf); verify-full also checks
     // it's really our database (the certificate from `settlement-app certgen`).
     if !database_url

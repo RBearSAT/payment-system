@@ -100,11 +100,11 @@ pub fn build(
 
 /// The next business day after `day` (weekends skipped; bank holidays aren't known).
 pub fn next_business_day(day: NaiveDate) -> NaiveDate {
-    let mut d = day.succ_opt().expect("date in range");
-    while matches!(d.weekday(), Weekday::Sat | Weekday::Sun) {
-        d = d.succ_opt().expect("date in range");
-    }
-    d
+    day.iter_days()
+        .skip(1)
+        .find(|d| !matches!(d.weekday(), Weekday::Sat | Weekday::Sun))
+        // Only at the end of the calendar (year 262143): stay on the day.
+        .unwrap_or(day)
 }
 
 /// Names and references for fixed-width bank formats: transliterated to ASCII
