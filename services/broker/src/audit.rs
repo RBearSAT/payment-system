@@ -35,22 +35,9 @@ pub async fn record(
     target: &str,
     detail: &str,
 ) -> Result<(), AppError> {
+    // Only an active user may change anything: Identity checked that when it signed
+    // their token (at most a minute ago; a component asks again every 10 s).
     let user = actor.user()?;
-    // Only an active user may change anything. With an identity token, Identity checked
-    // that when it signed it (at most a minute ago; a component asks again every 10 s).
-    // Without one, the Broker's own users table decides: FOR SHARE holds the row until the
-    // change commits, so they can't be disabled halfway through it.
-    if !actor.verified {
-        let active: Option<bool> =
-            sqlx::query_scalar("SELECT active FROM users WHERE name = $1 FOR SHARE")
-                .bind(user)
-                .fetch_optional(&mut *conn)
-                .await?;
-        if active != Some(true) {
-            tracing::warn!(user, action, "refused: not an active user");
-            return Err(AppError::Forbidden(format!("{user} isn't an active user")));
-        }
-    }
     sqlx::query(
         "INSERT INTO audit_log (actor, via, action, target, detail) VALUES ($1, $2, $3, $4, $5)",
     )

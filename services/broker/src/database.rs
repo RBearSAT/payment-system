@@ -77,6 +77,25 @@ pub async fn migrate(admin: &PgPool, password: &str) -> anyhow::Result<()> {
             .await?;
         sqlx::query(AssertSqlSafe(sql)).execute(&mut *tx).await?;
     }
+    // The old users table (renamed when users moved to Identity) holds password hashes:
+    // the Broker mustn't read it. Until an admin drops it.
+    let retired: bool =
+        sqlx::query_scalar("SELECT to_regclass('public.retired_users') IS NOT NULL")
+            .fetch_one(&mut *tx)
+            .await?;
+    if retired {
+        for template in [
+            "REVOKE ALL ON retired_users FROM %I",
+            "REVOKE ALL ON SEQUENCE retired_users_id_seq FROM %I",
+        ] {
+            let sql: String = sqlx::query_scalar("SELECT format($1, $2)")
+                .bind(template)
+                .bind(role)
+                .fetch_one(&mut *tx)
+                .await?;
+            sqlx::query(AssertSqlSafe(sql)).execute(&mut *tx).await?;
+        }
+    }
     tx.commit().await?;
     tracing::info!(
         "role {RUNTIME_ROLE} {}: it may read, add and change rows, nothing more",

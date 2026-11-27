@@ -20,9 +20,7 @@ pub enum AppError {
     Database(sqlx::Error),
     /// Something that should never happen (e.g. an unknown value read from the database).
     Internal(String),
-    /// Too many attempts (sign-ins): 429; the message says how long to wait.
-    TooManyRequests(String),
-    /// Too busy right now (all the password checks are taken): 503.
+    /// Can't be done right now (no correspondent bank to quote from): 503.
     Busy(String),
 }
 
@@ -43,7 +41,7 @@ impl From<sqlx::Error> for AppError {
     }
 }
 
-/// For command-line use (`broker add-admin`), where there's no response to send.
+/// The message, for logs.
 impl std::fmt::Display for AppError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -53,7 +51,6 @@ impl std::fmt::Display for AppError {
             | AppError::BadRequest(m)
             | AppError::Conflict(m)
             | AppError::Internal(m)
-            | AppError::TooManyRequests(m)
             | AppError::Busy(m) => f.write_str(m),
             AppError::Database(e) => write!(f, "database error: {e}"),
         }
@@ -76,7 +73,6 @@ impl IntoResponse for AppError {
             AppError::Forbidden(msg) => (StatusCode::FORBIDDEN, msg),
             AppError::BadRequest(msg) => (StatusCode::BAD_REQUEST, msg),
             AppError::Conflict(msg) => (StatusCode::CONFLICT, msg),
-            AppError::TooManyRequests(msg) => (StatusCode::TOO_MANY_REQUESTS, msg),
             AppError::Busy(msg) => (StatusCode::SERVICE_UNAVAILABLE, msg),
             AppError::Database(e) => {
                 // Log the real error; don't leak database details to callers.

@@ -3,12 +3,8 @@
 //!
 //! | Token              | Caller                                  | May                                     |
 //! |--------------------|-----------------------------------------|-----------------------------------------|
-//! | `APP_TOKEN`        | the web apps (Payments, Transfers, Accounts, Money) | accounts, instructions, cancel, `/summary` |
-//! | `SETTLEMENT_TOKEN` | the Settlement app                      | `/settlement/…`, read instructions, record bank results (completed / failed) |
-//! | `ADMIN_TOKEN`      | the Users app                           | `/users/…` (and only for a signed-in admin) |
-//!
-//! Every caller may check a sign-in (`/auth/sign-in`) and change the signed-in person's
-//! own password (`/auth/password`).
+//! | `APP_TOKEN`        | the web apps (Payments, Transfers, Accounts, Money ...) | accounts, instructions, quotes, cancel, `/summary`, `/audit` |
+//! | `SETTLEMENT_TOKEN` | the Settlement app                      | `/settlement/...`, read instructions, record bank results (completed / failed) |
 //!
 //! So a bank result can only come from the Settlement app, and nothing else that can
 //! reach the Broker can create, cancel or settle anything without a token.
@@ -17,9 +13,8 @@
 //! log (see `audit.rs`). The components send Identity's token for them
 //! (`X-Identity-Token`, checked with `IDENTITY_PUBLIC_KEY`): the name comes from the
 //! token, so a component can't act for anyone but who is signed in to it, and Identity has
-//! already checked they're active. `X-Acting-User` on its own (the old way, until the
-//! Broker's own users go) is trusted only with a caller's token, and the person must be an
-//! active user in the Broker's `users` table (and, for `/users`, an admin).
+//! already checked they're active. Nothing else names a person: the Broker keeps no users
+//! of its own, and the old `X-Acting-User` header is refused (400).
 
 use std::sync::Arc;
 
@@ -31,10 +26,13 @@ use axum::{
 use common::{
     identity_token,
     server::{bearer_token, secrets_match},
-    users::{ACTING_USER_HEADER, valid_name},
 };
 
 use crate::{AppState, Keys, error::AppError};
+
+/// The header the components sent before identity tokens: refused now, so a component
+/// still sending it is noticed rather than its changes going unattributed.
+const OLD_ACTING_USER_HEADER: &str = "x-acting-user";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Caller {
@@ -42,23 +40,17 @@ pub enum Caller {
     App,
     /// The Settlement app, with `SETTLEMENT_TOKEN`.
     Settlement,
-    /// The Users app, with `ADMIN_TOKEN`.
-    Admin,
-    /// `broker add-admin`, run by whoever operates the Broker (no token).
-    Setup,
 }
 
 impl Caller {
     /// Who holds `token`, if anyone.
     fn from_token(keys: &Keys, token: &str) -> Option<Self> {
-        // Check them all, always, so the time taken doesn't say which one it nearly was.
+        // Check both, always, so the time taken doesn't say which one it nearly was.
         let app = secrets_match(token.as_bytes(), keys.app_token.as_bytes());
         let settlement = secrets_match(token.as_bytes(), keys.settlement_token.as_bytes());
-        let admin = secrets_match(token.as_bytes(), keys.admin_token.as_bytes());
-        match (app, settlement, admin) {
-            (true, _, _) => Some(Self::App),
-            (_, true, _) => Some(Self::Settlement),
-            (_, _, true) => Some(Self::Admin),
+        match (app, settlement) {
+            (true, _) => Some(Self::App),
+            (_, true) => Some(Self::Settlement),
             _ => None,
         }
     }
@@ -68,8 +60,6 @@ impl Caller {
         match self {
             Self::App => "web apps",
             Self::Settlement => "settlement",
-            Self::Admin => "users app",
-            Self::Setup => "setup",
         }
     }
 
@@ -77,12 +67,10 @@ impl Caller {
         match self {
             Self::App => "the web apps",
             Self::Settlement => "the Settlement app",
-            Self::Admin => "the Users app",
-            Self::Setup => "broker add-admin",
         }
     }
 
-    /// 403 unless the caller is `wanted`; `what` finishes "only … may …".
+    /// 403 unless the caller is `wanted`; `what` finishes "only ... may ...".
     pub fn require(self, wanted: Caller, what: &str) -> Result<(), AppError> {
         if self == wanted {
             Ok(())
@@ -96,35 +84,22 @@ impl Caller {
     }
 }
 
-/// Who is behind a request: the caller (from its token) and the person signed in to it.
+/// Who is behind a request: the caller (from its token) and the person signed in to it
+/// (from Identity's token), or a service acting for no one in particular.
 #[derive(Debug, Clone)]
 pub struct Actor {
     pub caller: Caller,
     user: Option<Arc<str>>,
-    /// The name came from an identity token Identity signed (so Identity checked they're
-    /// an active user moments ago), not just from `X-Acting-User`.
-    pub verified: bool,
 }
 
 impl Actor {
-    /// `broker add-admin` creating `name`.
-    pub fn setup(name: &str) -> Self {
-        Self {
-            caller: Caller::Setup,
-            user: Some(name.into()),
-            verified: false,
-        }
-    }
-
-    /// The person, which every change needs (400 without one).
     /// A service acting on its own, for no one in particular (the Settlement app
-    /// re-sealing account numbers when it starts). Logged under `name`, with no check
-    /// against the users table.
+    /// re-sealing account numbers, or recording the correspondent's results). Logged
+    /// under `name`.
     pub fn service(caller: Caller, name: &str) -> Self {
         Self {
             caller,
             user: Some(name.into()),
-            verified: true,
         }
     }
 
@@ -133,10 +108,12 @@ impl Actor {
         self.user.is_some()
     }
 
+    /// The person, which every change needs (400 without one).
     pub fn user(&self) -> Result<&str, AppError> {
         self.user.as_deref().ok_or_else(|| {
             AppError::BadRequest(format!(
-                "a change needs the signed-in person's name ({ACTING_USER_HEADER})"
+                "a change needs the signed-in person's identity token ({})",
+                identity_token::HEADER
             ))
         })
     }
@@ -164,17 +141,6 @@ pub async fn apps_only(
     with_actor(&s.keys, caller, request, next).await
 }
 
-/// Only the Users app (`ADMIN_TOKEN`).
-pub async fn admin_only(
-    State(s): State<AppState>,
-    request: Request,
-    next: Next,
-) -> Result<Response, AppError> {
-    let caller = identify(&s.keys, &request)?;
-    caller.require(Caller::Admin, "manage users")?;
-    with_actor(&s.keys, caller, request, next).await
-}
-
 /// Only the Settlement app (`SETTLEMENT_TOKEN`).
 pub async fn settlement_only(
     State(s): State<AppState>,
@@ -192,20 +158,16 @@ async fn with_actor(
     mut request: Request,
     next: Next,
 ) -> Result<Response, AppError> {
-    let named = match request.headers().get(ACTING_USER_HEADER) {
+    if request.headers().contains_key(OLD_ACTING_USER_HEADER) {
+        tracing::warn!(path = %request.uri().path(), "refused: X-Acting-User sent");
+        return Err(AppError::BadRequest(format!(
+            "X-Acting-User is no longer accepted: send the signed-in person's identity token ({})",
+            identity_token::HEADER
+        )));
+    }
+    // Only Identity's word names a person.
+    let user = match request.headers().get(identity_token::HEADER) {
         None => None,
-        Some(v) => match v.to_str() {
-            Ok(name) if valid_name(name) => Some(Arc::from(name)),
-            _ => {
-                return Err(AppError::BadRequest(format!(
-                    "{ACTING_USER_HEADER} must be 1-64 letters, digits, '.', '_', '-' or '@'"
-                )));
-            }
-        },
-    };
-    // Identity's word, when there is one, settles who it is.
-    let (user, verified) = match request.headers().get(identity_token::HEADER) {
-        None => (named, false),
         Some(token) => {
             let who = token
                 .to_str()
@@ -215,20 +177,10 @@ async fn with_actor(
                     tracing::warn!(path = %request.uri().path(), "identity token refused: {e}");
                     AppError::Unauthorized
                 })?;
-            if named.as_deref().is_some_and(|n| n != who.user) {
-                tracing::warn!(user = %who.user, "refused: X-Acting-User names someone else");
-                return Err(AppError::BadRequest(format!(
-                    "{ACTING_USER_HEADER} doesn't match the identity token"
-                )));
-            }
-            (Some(Arc::from(who.user.as_str())), true)
+            Some(Arc::from(who.user.as_str()))
         }
     };
-    let actor = Actor {
-        caller,
-        user,
-        verified,
-    };
+    let actor = Actor { caller, user };
     request.extensions_mut().insert(caller);
     let span = tracing::info_span!("actor", user = actor.user.as_deref().unwrap_or("-"));
     request.extensions_mut().insert(actor);
@@ -254,7 +206,6 @@ mod tests {
             fingerprints: sealing::Fingerprinter::from_base64(&g.fingerprint_key).unwrap(),
             settlement_token: zeroize::Zeroizing::new("s".repeat(40)),
             app_token: zeroize::Zeroizing::new("a".repeat(40)),
-            admin_token: zeroize::Zeroizing::new("u".repeat(40)),
             identity: identity_token::Verifier::from_base64(
                 &identity_token::generate_keys().unwrap().1,
                 identity_token::BROKER,
@@ -271,7 +222,7 @@ mod tests {
             Caller::from_token(&k, &"s".repeat(40)),
             Some(Caller::Settlement)
         );
-        assert_eq!(Caller::from_token(&k, &"u".repeat(40)), Some(Caller::Admin));
+        assert_eq!(Caller::from_token(&k, &"u".repeat(40)), None);
         assert_eq!(Caller::from_token(&k, &"a".repeat(39)), None);
         assert_eq!(Caller::from_token(&k, ""), None);
     }
@@ -281,13 +232,11 @@ mod tests {
         let nobody = Actor {
             caller: Caller::App,
             user: None,
-            verified: false,
         };
         assert!(matches!(nobody.user(), Err(AppError::BadRequest(_))));
         let alice = Actor {
             caller: Caller::App,
             user: Some("alice".into()),
-            verified: true,
         };
         assert!(matches!(alice.user(), Ok("alice")));
     }

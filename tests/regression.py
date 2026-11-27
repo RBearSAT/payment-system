@@ -98,7 +98,8 @@ def start(name):
 WEB_AUTH = None  # "Basic alice:…": alice's name and password; set in boot()
 BOB_AUTH = None  # the same, for bob (role user)
 BOB_PW = None  # bob's password
-ADMIN_TOKEN = None  # the old Users app's token (the Broker's /users)
+USER_PW = {}  # name -> password, for signing the tests' people in at Identity
+_ID_TOKENS = {}  # name -> (session, identity token, when it was fetched)
 SESSION = None  # alice's session token, from signing in at Identity in boot()
 
 
@@ -172,16 +173,44 @@ APP_TOKEN = None  # the web apps' token
 CORRESPONDENT_TOKEN = ""  # the Broker's and Settlement's, for the mock: from keygen in boot()
 
 
+def identity_token(name):
+    """An identity token for `name`, as a component gets one: signed in at Identity (the
+    session is kept), then the session checked. Tokens last a minute: a fresh one every
+    30 s. None if they can't sign in."""
+    now = time.monotonic()
+    session, token, at = _ID_TOKENS.get(name, (None, None, 0.0))
+    if token and now - at < 30:
+        return token
+    for _ in range(2):
+        if session is None:
+            if name not in USER_PW:
+                return None
+            session = session_for(name, USER_PW[name])
+            if session is None:
+                return None
+        s, _, text = ident("POST", "/internal/sessions/validate", body={"session": session},
+                           headers={"authorization": f"Bearer {IKEYS['SESSION_CHECK_TOKEN']}"})
+        if s == 200:
+            token = json.loads(text)["token"]
+            _ID_TOKENS[name] = (session, token, now)
+            return token
+        session = None  # ended meanwhile: sign in again
+    return None
+
+
 def broker(method, path, body=None, raw=None, auth=False, token=None, anon=False, user="regress-bot",
            headers=None, port=None):
     """A Broker call with the web apps' token; `auth` = the Settlement token instead,
-    `token` = that exact token, `anon` = none. `user` is the person it's made for
-    (X-Acting-User), None for no one. `port` picks another Broker (the legacy one)."""
+    `token` = that exact token, `anon` = none. `user` is the person it's made for (their
+    identity token from Identity, as a component sends it), None for no one. `port` picks
+    another Broker (the legacy one)."""
     h = dict(headers or {})
     if not anon:
         h["authorization"] = f"Bearer {token or (TOKEN if auth else APP_TOKEN)}"
     if user is not None:
-        h["x-acting-user"] = user
+        t = identity_token(user)
+        if t:
+            h["x-identity-token"] = t
     return req(port or P["broker"], method, path, body=body, raw=raw, headers=h)
 
 
@@ -322,18 +351,18 @@ def wait_up(port):
     return False
 
 
-def add_admin(name, password, url=None):
-    """`broker add-admin`, with the password on stdin (as the Broker's own role)."""
-    e = dict(os.environ, DATABASE_URL=url or DB_URL, RUST_LOG="info")
-    return subprocess.run([os.path.join(BIN, "broker" + EXE), "add-admin", name], env=e,
-                          input=password + "\n", capture_output=True, text=True, encoding="utf-8",
-                          timeout=120)
+def add_user(name, password, role="user"):
+    """Add a user at Identity, as alice (an admin) on its users page; True if added."""
+    s, h, _ = ident("POST", "/identity/users", cookie=SESSION,
+                    form={"name": name, "role": role, "password": password, "confirm_password": password})
+    if s == 303 and "done=added" in h.get("location", ""):
+        USER_PW[name] = password
+        return True
+    return False
 
 
-def make_user(name, password, role="user"):
-    """Add a user through the Broker, as alice (an admin) with the Users app's token."""
-    return broker("POST", "/users", {"name": name, "password": password, "role": role},
-                  token=ADMIN_TOKEN, user="alice")
+# A user as an older Broker kept them, for Identity to copy (the hash is never checked).
+LEGACY_USER = ("dana", "$argon2id$v=19$m=19456,t=2,p=1$c2FsdHNhbHQ$aGFzaGhhc2hoYXNoaGFzaA")
 
 
 def http_get_raw(port, path, headers):
@@ -407,7 +436,7 @@ HUB_COMPONENTS = {"PAYMENTS": "payments", "TRANSFERS": "transfers", "DISBURSEMEN
 
 
 def boot():
-    global TOKEN, APP_TOKEN, ADMIN_TOKEN, WEB_AUTH, BOB_AUTH, BOB_PW, DB_URL, BROKER_DB_PASSWORD
+    global TOKEN, APP_TOKEN, WEB_AUTH, BOB_AUTH, BOB_PW, DB_URL, BROKER_DB_PASSWORD
     global IKEYS, SESSION, CORRESPONDENT_TOKEN
     keys, other = keygen(), keygen()
     CORRESPONDENT_TOKEN = keys.get("CORRESPONDENT_TOKEN", "")
@@ -422,18 +451,19 @@ def boot():
     DB_URL = ADMIN_URL.replace("postgres://payments:regress@", f"postgres://broker:{BROKER_DB_PASSWORD}@")
     TOKEN = keys["SETTLEMENT_TOKEN"]
     APP_TOKEN = keys["APP_TOKEN"]
-    ADMIN_TOKEN = keys["ADMIN_TOKEN"]
-    # The first admin, alice, from the command line; then bob and regress-bot (the tests'
-    # direct Broker calls) through the Broker, once it's up.
+    check("keygen no longer issues the old Users app's token", "ADMIN_TOKEN" not in keys, str(sorted(keys)))
+    # People are Identity's: the Broker's old users table is kept, renamed, for Identity to
+    # copy from (an older Broker's users, like this one), and the Broker keeps none.
+    check("the Broker's users table is retired (renamed, not dropped)",
+          psql("SELECT to_regclass('public.users') IS NULL AND to_regclass('public.retired_users') IS NOT NULL") == "t")
+    psql(f"INSERT INTO retired_users (name, password_hash, role) VALUES ('{LEGACY_USER[0]}', '{LEGACY_USER[1]}', 'user')")
+    out = subprocess.run([os.path.join(BIN, "broker" + EXE), "add-admin", "zed"], capture_output=True, text=True,
+                         encoding="utf-8", timeout=60, env=dict(os.environ, DATABASE_URL=DB_URL))
+    check("`broker add-admin` is gone: it points to `identity add-admin`",
+          out.returncode != 0 and "identity add-admin" in out.stderr, (out.stdout + out.stderr)[-200:])
+    # The first admin, alice, from Identity's command line; then bob and regress-bot (the
+    # tests' direct Broker calls) on Identity's users page, once it's up.
     alice_pw, bob_pw = secrets.token_urlsafe(18), secrets.token_urlsafe(18)
-    out = add_admin("alice", alice_pw)
-    check("`broker add-admin` creates the first admin", out.returncode == 0 and "alice is an admin" in out.stderr,
-          (out.stdout + out.stderr)[-300:])
-    out = add_admin("alice", secrets.token_urlsafe(18))
-    check("... and won't replace an existing user", out.returncode != 0 and "already" in out.stderr,
-          (out.stdout + out.stderr)[-200:])
-    out = add_admin("eve", "short")
-    check("... or take a short password", out.returncode != 0 and "16" in out.stderr, (out.stdout + out.stderr)[-200:])
     WEB_AUTH = basic("alice", alice_pw)
     BOB_AUTH = basic("bob", bob_pw)
     BOB_PW = bob_pw
@@ -463,17 +493,18 @@ def boot():
     launch("broker", "broker", dict(DATABASE_URL=DB_URL, PORT=str(P["broker"]), **tls,
                                     SEAL_PUBLIC_KEY=keys["SEAL_PUBLIC_KEY"],
                                     FINGERPRINT_KEY=keys["FINGERPRINT_KEY"], SETTLEMENT_TOKEN=TOKEN,
-                                    APP_TOKEN=APP_TOKEN, ADMIN_TOKEN=ADMIN_TOKEN,
+                                    APP_TOKEN=APP_TOKEN,
                                     IDENTITY_PUBLIC_KEY=IKEYS["IDENTITY_PUBLIC_KEY"],
                                     CORRESPONDENT_URL=f"https://127.0.0.1:{P['correspondent']}",
                                     CORRESPONDENT_TOKEN=CORRESPONDENT_TOKEN, **ca))
     check("Broker starts as the broker role", wait_up(P["broker"]))
-    made = [make_user("bob", bob_pw)[0], make_user("regress-bot", secrets.token_urlsafe(18))[0]]
-    check("an admin adds users through the Broker", made == [201, 201], str(made))
-    # Identity: its own database, with the Broker's users copied in. Everyone signs in there.
-    identity_setup()
+    # Identity: its own database (an older Broker's users copied in). Everyone signs in there.
+    identity_setup(alice_pw)
+    USER_PW["alice"] = alice_pw
     SESSION = session_for("alice", alice_pw)
-    check("alice signs in at Identity with the password she had at the Broker", SESSION is not None)
+    check("alice signs in at Identity", SESSION is not None)
+    made = [add_user("bob", bob_pw), add_user("regress-bot", secrets.token_urlsafe(18))]
+    check("an admin adds bob and regress-bot at Identity", made == [True, True], str(made))
     web = dict(IDENTITY_URL=f"http://127.0.0.1:{P['identity']}",
                SESSION_CHECK_TOKEN=IKEYS["SESSION_CHECK_TOKEN"])
     burl = f"https://127.0.0.1:{P['broker']}"
@@ -1750,7 +1781,7 @@ def migration_tests(keys, R):
     tls = dict(TLS_CERT=os.path.join(CERTS, "broker.crt"), TLS_KEY=os.path.join(CERTS, "broker.key"))
     launch("broker2", "broker", dict(DATABASE_URL=legacy_db, PORT=str(P["broker2"]), **tls,
                                      SEAL_PUBLIC_KEY=keys["SEAL_PUBLIC_KEY"], FINGERPRINT_KEY=keys["FINGERPRINT_KEY"],
-                                     SETTLEMENT_TOKEN=TOKEN, APP_TOKEN=APP_TOKEN, ADMIN_TOKEN=ADMIN_TOKEN,
+                                     SETTLEMENT_TOKEN=TOKEN, APP_TOKEN=APP_TOKEN,
                                      IDENTITY_PUBLIC_KEY=IKEYS["IDENTITY_PUBLIC_KEY"]))
     check("a Broker starts on the migrated database", wait_up(P["broker2"]))
     s, js, _, _ = broker("GET", "/settlement/reseal", auth=True, port=P["broker2"])
@@ -1787,8 +1818,6 @@ def migration_tests(keys, R):
           f"{s} {text[:160]}")
 
     # The new seal opens: pay the old account from a new ACC- account, and write the file.
-    out = add_admin("regress-bot", secrets.token_urlsafe(18), url=legacy_db)
-    check("(the tests' own user, on the migrated database)", out.returncode == 0, (out.stdout + out.stderr)[-200:])
     s, acc, text, _ = open_bank("Legacy Bank", {"kind": "deposit", "account_type": "checking"}, port=P["broker2"])
     check("a new Bank account opens on the migrated database, numbered after the old ones",
           s == 201 and int(acc["account_ref"][4:]) > 5000, f"{s} {text[:160]}")
@@ -2125,10 +2154,10 @@ def audit_tests(R):
          "creditor_account": R["Acme Supplies"], "reference": "nobody"}
     before = psql("SELECT count(*) FROM payment_instructions")
     s, js, _, _ = broker("POST", "/v1/payments", b, user=None)
-    check("a change without X-Acting-User is refused (400)", s == 400 and "X-Acting-User".lower() in str(js).lower(),
-          f"{s} {js}")
-    s, _, _, _ = broker("POST", "/v1/payments", b, user="not a name")
-    check("... and so is one with a garbled name (400)", s == 400, str(s))
+    check("a change without the person's identity token is refused (400)",
+          s == 400 and "identity token" in str(js), f"{s} {js}")
+    s, _, _, _ = broker("POST", "/v1/payments", b, user=None, headers={"x-acting-user": "not a name"})
+    check("... and so is one naming someone the old way, garbled or not (400)", s == 400, str(s))
     check("... and neither was created", psql("SELECT count(*) FROM payment_instructions") == before)
     s, js, _, _ = broker("GET", "/v1/transactions?limit=1", user=None)
     check("reading still works without a name", s == 200, str(s))
@@ -2164,8 +2193,7 @@ def users_tests():
              ("/", "/money", "/money/payments", "/money/transfers", "/money/disbursements", "/money/bill-payments",
               "/money/accounts", "/money/settlement", "/accounts", "/identity/account")}
     check("carol signs in once and uses every function through the Bank", set(codes.values()) == {200}, str(codes))
-    check("... though the Broker's own users table has never heard of her",
-          psql("SELECT count(*) FROM users WHERE name = 'carol'") == "0")
+    check("... and the Broker keeps no users of its own", psql("SELECT to_regclass('public.users') IS NULL") == "t")
     s, _, _, loc = bank("POST", "/money/payments/payments", carol, form=pay)
     check("a payment carol makes is created: the Broker takes her name from Identity's token",
           s == 303 and "created=" in loc, f"{s} {loc}")
@@ -2187,8 +2215,18 @@ def users_tests():
     check("the Broker refuses a tampered identity token (401)", s == 401, str(s))
     s, _, _, _ = broker("POST", "/v1/payments", b, user=None, headers={"x-identity-token": "v4.public.nonsense"})
     check("... and a made-up one (401)", s == 401, str(s))
-    s, js, _, _ = broker("POST", "/v1/payments", b, user="alice", headers={"x-identity-token": token})
-    check("... and a request naming someone other than the token does (400)", s == 400, f"{s} {js}")
+    s, js, _, _ = broker("POST", "/v1/payments", b, user=None, headers={"x-identity-token": token,
+                                                                         "x-acting-user": "carol"})
+    check("... and one that still sends the old X-Acting-User (400, saying so)",
+          s == 400 and "X-Acting-User" in str(js), f"{s} {js}")
+    s, js, _, _ = broker("POST", "/v1/payments", b, user=None, headers={"x-acting-user": "alice"})
+    check("X-Acting-User alone names no one any more (400)", s == 400, f"{s} {js}")
+    s, js, _, _ = broker("POST", "/v1/payments", b, user=None)
+    check("a change without an identity token is refused, saying what's missing (400)",
+          s == 400 and "identity token" in str(js), f"{s} {js}")
+    gone = [broker(m, path, {"name": "alice", "password": "x" * 20} if m == "POST" else None, user=None)[0]
+            for m, path in (("POST", "/auth/sign-in"), ("POST", "/auth/password"), ("GET", "/users"))]
+    check("the Broker's own sign-in and users endpoints are gone (404)", gone == [404] * 3, str(gone))
     s, js, _, _ = broker("POST", "/v1/payments", b, user=None, headers={"x-identity-token": token})
     check("Identity's own token is enough on its own", s == 201, f"{s} {js}")
     if s == 201:
@@ -2244,49 +2282,14 @@ def password_rule_tests():
         s, _, page = ident("POST", "/identity/users", cookie=SESSION,
                            form={"name": "frank", "role": "user", "password": pw, "confirm_password": pw})
         check(f"Identity refuses a password that's {why}", s == 200 and why in notice_in(page), f"{s} {notice_in(page)}")
-    s, js, _, _ = broker("POST", "/users", {"name": "frank", "password": "frank horse battery staple", "role": "user"},
-                         token=ADMIN_TOKEN, user="alice")
-    check("the Broker's own /users refuses a password with the user's own name in it too",
-          s == 400 and "name" in str(js), f"{s} {js}")
-    out = add_admin("grace", "letmein letmein letmein")
-    check("`broker add-admin` refuses a common password", out.returncode != 0 and "letmein" in out.stderr,
-          (out.stdout + out.stderr)[-200:])
     out = identity_cmd(["add-admin", "grace"], dict(DATABASE_URL=IDENT_URL), stdin="letmein letmein letmein\n")
-    check("... and so does `identity add-admin`", out.returncode != 0 and "letmein" in out.stderr,
+    check("`identity add-admin` refuses a common password", out.returncode != 0 and "letmein" in out.stderr,
           (out.stdout + out.stderr)[-200:])
-    check("none of them was added",
-          psql("SELECT count(*) FROM users WHERE name IN ('frank', 'grace')") == "0"
-          and ipsql("SELECT count(*) FROM users WHERE name IN ('frank', 'grace')") == "0")
+    check("none of them was added", ipsql("SELECT count(*) FROM users WHERE name IN ('frank', 'grace')") == "0")
 
 
 def sign_in_limit_tests():
     start("Sign-in limits")
-
-    def attempt(name, password, client):
-        return broker("POST", "/auth/sign-in", {"name": name, "password": password, "client": client}, user=None)
-
-    # One name from one address: five wrong passwords, then a pause, even for the right one.
-    wrong = [attempt("bob", f"not bob's password {i}", "203.0.113.7") for i in range(5)]
-    check("five wrong passwords for a name are just wrong (no one signed in)",
-          all(s == 200 and js is None for s, js, _, _ in wrong), str([w[0] for w in wrong]))
-    s, js, _, _ = attempt("bob", "not bob's password 6", "203.0.113.7")
-    check("the sixth from that address gets 429, saying how long to wait",
-          s == 429 and "try again in" in str(js), f"{s} {js}")
-    s, js, _, _ = attempt("bob", BOB_PW, "203.0.113.7")
-    check("... even with the right password (so guessing gains nothing)", s == 429, f"{s} {js}")
-    s, js, _, _ = attempt("bob", BOB_PW, "203.0.113.8")
-    check("bob still signs in from another address (a guesser can't lock him out)",
-          s == 200 and js and js["name"] == "bob", f"{s} {js}")
-
-    # One address, any names: thirty attempts that aren't right in a minute.
-    results = [attempt(f"nobody{i}", "not a real password", "203.0.113.9")[0] for i in range(30)]
-    check("an address gets thirty wrong sign-ins a minute, across names", results == [200] * 30, str(results))
-    s, _, _, _ = attempt("nobody-else", "not a real password", "203.0.113.9")
-    check("... then 429 for any name", s == 429, str(s))
-    s, _, _, _ = attempt("nobody-else", "not a real password", "203.0.113.10")
-    check("... while other addresses carry on", s == 200, str(s))
-    s, js, _, _ = attempt("bob", BOB_PW, "203.0.113.9")
-    check("... the right password from that address waits too", s == 429, f"{s} {js}")
 
     # Through the Bank: it says who the browser is. A made-up X-Forwarded-For is replaced,
     # so it can't be used to get around Identity's limits.
@@ -2304,8 +2307,6 @@ def sign_in_limit_tests():
           s == 429 and "Too many sign-in attempts" in page, str(s))
     ilog = open(os.path.join(WORK, "identity.log"), encoding="utf-8", errors="replace").read()
     check("... Identity saw the Bank's address for them, not the made-up ones", "198.51.100" not in ilog)
-    logs = open(os.path.join(WORK, "broker.log"), encoding="utf-8", errors="replace").read()
-    check("the Broker logs refused attempts with the address", "too many attempts" in logs and "203.0.113.7" in logs)
 
 
 def database_tests(keys):
@@ -2336,7 +2337,7 @@ def database_tests(keys):
             ("rewrite the migration history", "UPDATE _sqlx_migrations SET success = success WHERE false"),
             ("rewrite the audit log", "UPDATE audit_log SET actor = 'mallory' WHERE false"),
             ("delete from the audit log", "DELETE FROM audit_log WHERE false"),
-            ("delete a user", "DELETE FROM users WHERE false"),
+            ("read the retired users' password hashes", "SELECT password_hash FROM retired_users"),
             ("run a program on the server (COPY ... PROGRAM)", "COPY (SELECT 1) TO PROGRAM 'true'"),
             ("read a server file", "SELECT pg_read_file('/etc/passwd')"),
             ("read the password hashes", "SELECT rolpassword FROM pg_authid"),
@@ -2348,7 +2349,7 @@ def database_tests(keys):
     # The Broker won't run with more rights than it needs.
     e = dict(os.environ, DATABASE_URL=ADMIN_URL, PORT="13197", SEAL_PUBLIC_KEY=keys["SEAL_PUBLIC_KEY"],
              FINGERPRINT_KEY=keys["FINGERPRINT_KEY"], SETTLEMENT_TOKEN=TOKEN, APP_TOKEN=APP_TOKEN,
-             ADMIN_TOKEN=ADMIN_TOKEN, IDENTITY_PUBLIC_KEY=IKEYS["IDENTITY_PUBLIC_KEY"])
+             IDENTITY_PUBLIC_KEY=IKEYS["IDENTITY_PUBLIC_KEY"])
     out = subprocess.run([os.path.join(BIN, "broker" + EXE)], env=e, capture_output=True, text=True,
                          encoding="utf-8", timeout=60)
     check("the Broker refuses to start as the database admin",
@@ -2661,7 +2662,7 @@ IDENT_ENV = {}   # how Identity was started
 IDENT_URL = ""   # Identity's database, as its own role
 
 
-def identity_setup():
+def identity_setup(alice_pw):
     global IDENT_ENV, IDENT_URL
     start("Identity: database and keys")
     keys = IKEYS
@@ -2674,10 +2675,10 @@ def identity_setup():
     check("`identity migrate` creates its database and role", out.returncode == 0 and
           "database identity created" in log and "role identity created" in log, log[-400:])
     copied = int(ipsql("SELECT count(*) FROM users"))
-    in_broker = int(psql("SELECT count(*) FROM users"))
-    check("... and copies every user from the Broker's database", copied == in_broker and copied >= 3,
-          f"{copied} vs {in_broker}")
-    same = psql("SELECT string_agg(name || role || active || password_hash, ',' ORDER BY name) FROM users")
+    in_broker = int(psql("SELECT count(*) FROM retired_users"))
+    check("... and copies every user an older Broker had (from its retired users table)",
+          copied == in_broker == 1, f"{copied} vs {in_broker}")
+    same = psql("SELECT string_agg(name || role || active || password_hash, ',' ORDER BY name) FROM retired_users")
     check("... with their roles, status and password hashes as they are",
           same == ipsql("SELECT string_agg(name || role || active || password_hash, ',' ORDER BY name) FROM users"))
     out = identity_cmd(["migrate"], dict(DATABASE_URL=ADMIN_URL, IDENTITY_DB_PASSWORD=pw))
@@ -2706,6 +2707,13 @@ def identity_setup():
     out = identity_cmd(["add-admin", "ida"], dict(DATABASE_URL=id_url), stdin="identity-admin-pass-0123\n")
     check("`identity add-admin` creates an admin", out.returncode == 0 and "ida is an admin" in out.stderr,
           (out.stdout + out.stderr)[-200:])
+    out = identity_cmd(["add-admin", "alice"], dict(DATABASE_URL=id_url), stdin=alice_pw + "\n")
+    check("... alice too, the admin the tests sign in as", out.returncode == 0, (out.stdout + out.stderr)[-200:])
+    out = identity_cmd(["add-admin", "alice"], dict(DATABASE_URL=id_url), stdin=secrets.token_urlsafe(18) + "\n")
+    check("... and won't replace an existing user", out.returncode != 0 and "already" in out.stderr,
+          (out.stdout + out.stderr)[-200:])
+    out = identity_cmd(["add-admin", "eve"], dict(DATABASE_URL=id_url), stdin="short\n")
+    check("... or take a short password", out.returncode != 0 and "16" in out.stderr, (out.stdout + out.stderr)[-200:])
 
     launch("identity", "identity", env)
     check("Identity starts as the identity role", wait_up(P["identity"]))
@@ -2736,7 +2744,7 @@ def identity_tests():
                     headers={"user-agent": "regression-browser", "sec-fetch-site": "same-origin"})
     cookie = h.get("set-cookie", "")
     alice = session_of(h)
-    check("a copied user signs in with their old password", s == 303 and alice is not None, f"{s} {cookie}")
+    check("an admin signs in with their password", s == 303 and alice is not None, f"{s} {cookie}")
     check("... and goes back where they were", h.get("location") == "/money/payments?status=pending",
           h.get("location"))
     check("the cookie is __Host-, Secure, HttpOnly, SameSite=Strict, Path=/, no Domain or Max-Age",

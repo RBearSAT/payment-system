@@ -218,7 +218,6 @@ services:
       FINGERPRINT_KEY: ${FINGERPRINT_KEY}
       SETTLEMENT_TOKEN: ${SETTLEMENT_TOKEN}
       APP_TOKEN: ${APP_TOKEN}
-      ADMIN_TOKEN: ${ADMIN_TOKEN}
       IDENTITY_PUBLIC_KEY: ${IDENTITY_PUBLIC_KEY}
       # Exchange rates for quotes abroad, checked against the internal CA.
       CORRESPONDENT_URL: https://correspondent-mock:3000

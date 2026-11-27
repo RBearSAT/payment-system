@@ -124,25 +124,36 @@ struct CopiedUser {
     password_changed_at: chrono::DateTime<chrono::Utc>,
 }
 
-/// Copy users from the Broker's `users` table, while both still have one: a user who's
-/// new there is added, and one changed there since (role, status, password) is updated.
-/// A user changed more recently here keeps Identity's version. The hashes are copied
-/// as they are, so every password keeps working. Nothing to copy once the Broker's
-/// table is gone.
+/// Copy users from the Broker's `users` table (`retired_users` since the Broker stopped
+/// keeping users): a user who's new there is added, and one changed there since (role,
+/// status, password) is updated. A user changed more recently here keeps Identity's
+/// version. The hashes are copied as they are, so every password keeps working. Nothing
+/// to copy once an admin has dropped the table.
 async fn copy_users(source: &PgPool, db: &PgPool) -> anyhow::Result<()> {
-    let has_users: bool = sqlx::query_scalar("SELECT to_regclass('public.users') IS NOT NULL")
-        .fetch_one(source)
-        .await?;
-    if !has_users {
-        tracing::info!("no users table in the Broker's database: nothing to copy");
-        return Ok(());
-    }
-    let users = sqlx::query_as::<_, CopiedUser>(
-        "SELECT name, password_hash, role, active, created_at, updated_at, password_changed_at
-         FROM users ORDER BY id",
+    let table: Option<String> = sqlx::query_scalar(
+        "SELECT t FROM (VALUES (1, 'users'), (2, 'retired_users')) AS c(n, t)
+         WHERE to_regclass('public.' || t) IS NOT NULL ORDER BY n LIMIT 1",
     )
-    .fetch_all(source)
+    .fetch_one(source)
     .await?;
+    // Fixed queries, one per table name: nothing from the database is spliced into SQL.
+    let query = match table.as_deref() {
+        Some("users") => {
+            "SELECT name, password_hash, role, active, created_at, updated_at, password_changed_at
+             FROM users ORDER BY id"
+        }
+        Some("retired_users") => {
+            "SELECT name, password_hash, role, active, created_at, updated_at, password_changed_at
+             FROM retired_users ORDER BY id"
+        }
+        _ => {
+            tracing::info!("no users table in the Broker's database: nothing to copy");
+            return Ok(());
+        }
+    };
+    let users = sqlx::query_as::<_, CopiedUser>(query)
+        .fetch_all(source)
+        .await?;
     let mut tx = db.begin().await?;
     let mut copied = 0u64;
     for u in &users {

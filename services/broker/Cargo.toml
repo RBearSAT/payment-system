@@ -17,4 +17,3 @@ tracing.workspace = true
 chrono.workspace = true
 serde.workspace = true
 rust_decimal.workspace = true
-rpassword = "7"

@@ -20,7 +20,6 @@ mod fx;
 mod instructions;
 mod settlement;
 mod summary;
-mod users;
 
 use std::{
     env,
@@ -48,8 +47,6 @@ pub struct Keys {
     pub fingerprints: Fingerprinter,
     pub settlement_token: Zeroizing<String>,
     pub app_token: Zeroizing<String>,
-    /// The old Users app's token (`/users`, until the Broker's own users go).
-    pub admin_token: Zeroizing<String>,
     /// Checks Identity's tokens: who is signed in, in Identity's own words.
     pub identity: common::identity_token::Verifier,
 }
@@ -70,19 +67,14 @@ impl Keys {
         };
         let settlement_token = token("SETTLEMENT_TOKEN")?;
         let app_token = token("APP_TOKEN")?;
-        let admin_token = token("ADMIN_TOKEN")?;
-        if *settlement_token == *app_token
-            || *admin_token == *app_token
-            || *admin_token == *settlement_token
-        {
-            anyhow::bail!("APP_TOKEN, SETTLEMENT_TOKEN and ADMIN_TOKEN must all be different");
+        if *settlement_token == *app_token {
+            anyhow::bail!("APP_TOKEN and SETTLEMENT_TOKEN must be different");
         }
         Ok(Self {
             sealing: SealingKey::from_base64(&var("SEAL_PUBLIC_KEY")?)?,
             fingerprints: Fingerprinter::from_base64(&var("FINGERPRINT_KEY")?)?,
             settlement_token,
             app_token,
-            admin_token,
             identity: common::identity_token::Verifier::from_base64(
                 &var("IDENTITY_PUBLIC_KEY").map_err(|_| {
                     anyhow::anyhow!("IDENTITY_PUBLIC_KEY must be set (from `identity keygen`)")
@@ -137,17 +129,11 @@ async fn main() -> anyhow::Result<()> {
         return database::migrate(&admin, password.trim()).await;
     }
 
-    // `broker add-admin <name>`: create an admin, with a password typed on the terminal
-    // (or given on stdin), then exit. For the first admin; the Users app does the rest.
+    // People are Identity's now: say where to go rather than starting a Broker.
     if env::args().nth(1).as_deref() == Some("add-admin") {
-        let name = env::args()
-            .nth(2)
-            .ok_or_else(|| anyhow::anyhow!("usage: broker add-admin <name>"))?;
-        let db = PgPoolOptions::new()
-            .max_connections(1)
-            .connect_with(options)
-            .await?;
-        return users::add_admin(&db, &name).await;
+        anyhow::bail!(
+            "the Broker no longer keeps users: add the first admin with `identity add-admin <name>`"
+        );
     }
 
     let keys = Arc::new(Keys::from_env()?);
@@ -195,7 +181,6 @@ async fn main() -> anyhow::Result<()> {
         .merge(accounts::routes(state.clone()))
         .merge(summary::routes(state.clone()))
         .merge(audit::routes(state.clone()))
-        .merge(users::routes(state.clone()))
         .merge(settlement::routes(state.clone()))
         .with_state(state);
 

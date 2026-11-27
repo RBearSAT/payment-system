@@ -17,7 +17,6 @@ use crate::{
     instructions::{
         Instruction, InstructionKind, InstructionStatus, NewInstruction, NewTransaction,
     },
-    users::{NewUser, PasswordChange, PasswordReset, SignInRequest, SignedIn, User, UserChange},
 };
 
 /// Response of the Broker's `GET /status`.
@@ -338,62 +337,6 @@ impl BrokerClient {
         self.send(
             self.http
                 .get(self.url(&format!("/v1/{}/{id}", family.path()))),
-        )
-        .await
-    }
-
-    /// Check a name and password: who they are if right, `None` if not. `client` is the
-    /// browser's address, for the Broker's limits on attempts.
-    pub async fn sign_in(
-        &self,
-        name: &str,
-        password: &str,
-        client: Option<std::net::IpAddr>,
-    ) -> Result<Option<SignedIn>, BrokerError> {
-        let body = SignInRequest {
-            name: name.into(),
-            password: password.into(),
-            client: client.map(|ip| ip.to_string()),
-        };
-        self.send(self.http.post(self.url("/auth/sign-in")).json(&body))
-            .await
-    }
-
-    /// The signed-in person changes their own password.
-    pub async fn change_password(&self, change: &PasswordChange) -> Result<(), BrokerError> {
-        self.send::<serde::de::IgnoredAny>(self.http.post(self.url("/auth/password")).json(change))
-            .await
-            .map(|_| ())
-    }
-
-    /// Everyone who may sign in (admins only: the Users app's token).
-    pub async fn list_users(&self) -> Result<Vec<User>, BrokerError> {
-        self.send(self.http.get(self.url("/users"))).await
-    }
-
-    pub async fn create_user(&self, new: &NewUser) -> Result<User, BrokerError> {
-        self.send(self.http.post(self.url("/users")).json(new))
-            .await
-    }
-
-    pub async fn change_user(&self, id: i64, change: &UserChange) -> Result<User, BrokerError> {
-        self.send(
-            self.http
-                .post(self.url(&format!("/users/{id}")))
-                .json(change),
-        )
-        .await
-    }
-
-    pub async fn reset_password(
-        &self,
-        id: i64,
-        reset: &PasswordReset,
-    ) -> Result<User, BrokerError> {
-        self.send(
-            self.http
-                .post(self.url(&format!("/users/{id}/password")))
-                .json(reset),
         )
         .await
     }

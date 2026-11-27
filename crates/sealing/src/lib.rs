@@ -239,8 +239,6 @@ pub struct GeneratedKeys {
     pub settlement_token: Zeroizing<String>,
     /// The web apps' token for the Broker.
     pub app_token: Zeroizing<String>,
-    /// The Users app's token for the Broker.
-    pub admin_token: Zeroizing<String>,
     /// The Broker's own Postgres password (48 hex characters: safe inside a URL).
     pub broker_db_password: Zeroizing<String>,
     /// For the correspondent bank: the Broker and the Settlement app present it.
@@ -271,7 +269,6 @@ pub fn generate_keys() -> GeneratedKeys {
         fingerprint_key: random(32),
         settlement_token: random(32),
         app_token: random(32),
-        admin_token: random(32),
         broker_db_password: hex(24),
         correspondent_token: random(32),
     }

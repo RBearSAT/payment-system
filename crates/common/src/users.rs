@@ -1,34 +1,19 @@
-//! People: who may sign in to the web apps, and who is behind each change.
+//! People: the rules for names and passwords that Identity applies, the roles, and who
+//! is behind each Broker call.
 //!
-//! The users live in the Broker's database (table `users`), each with an argon2id hash of
-//! their password, a role (`admin` or `user`) and whether they're active. The web apps
-//! never see a hash: they send the name and password a browser gave them to the Broker
-//! (`POST /auth/sign-in`), which checks them, and remember a correct answer for a
-//! minute ([`SignIns`]). Admins manage users in the Users app; anyone can change their own
-//! password from the "Password" page in every app.
-//!
-//! Once someone has signed in, the web app sends their name with every Broker call
-//! (`X-Acting-User`, see [`with_acting_user`]), and the Broker records it in its audit log
-//! next to each change.
+//! The users live in Identity's database, each with an argon2id hash of their password, a
+//! role (`admin` or `user`) and whether they're active. Once someone has signed in, a
+//! component runs each request as them ([`act_as_verified`]), and every Broker call made
+//! meanwhile carries the identity token Identity signed for them ([`with_acting_user`]):
+//! the Broker takes their name from it for its audit log.
 
-use std::{
-    collections::{HashMap, HashSet},
-    fmt,
-    sync::{Arc, Mutex},
-    time::{Duration, Instant},
-};
+use std::{collections::HashSet, fmt, sync::Arc};
 
 use argon2::{
     Argon2,
     password_hash::{PasswordHasher, PasswordVerifier, phc::PasswordHash},
 };
-use chrono::{DateTime, Utc};
-use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
-use sha2::Sha256;
-
-/// The header the web apps use to tell the Broker who is signed in.
-pub const ACTING_USER_HEADER: &str = "x-acting-user";
 
 /// Shortest password accepted.
 pub const MIN_PASSWORD_LEN: usize = 16;
@@ -41,30 +26,17 @@ tokio::task_local! {
 }
 
 /// Who a request is being handled for: their name, and the identity token Identity
-/// signed for them (for the Broker), when the session check gave one.
+/// signed for them (for the Broker).
 #[derive(Clone)]
 struct Acting {
     user: Arc<str>,
-    token: Option<Arc<str>>,
-}
-
-/// Run `f` as `user`: Broker calls made inside it carry their name.
-pub async fn act_as<F: Future>(user: Arc<str>, f: F) -> F::Output {
-    SIGNED_IN.scope(Acting { user, token: None }, f).await
+    token: Arc<str>,
 }
 
 /// Run `f` as `user`, with the identity token Identity signed for them: Broker calls made
-/// inside it carry both, and the Broker takes the name from the token.
+/// inside it carry the token, and the Broker takes the name from it.
 pub async fn act_as_verified<F: Future>(user: Arc<str>, token: Arc<str>, f: F) -> F::Output {
-    SIGNED_IN
-        .scope(
-            Acting {
-                user,
-                token: Some(token),
-            },
-            f,
-        )
-        .await
+    SIGNED_IN.scope(Acting { user, token }, f).await
 }
 
 /// Who is signed in for the current request, if anyone.
@@ -72,17 +44,11 @@ pub fn acting_user() -> Option<Arc<str>> {
     SIGNED_IN.try_with(|a| Arc::clone(&a.user)).ok()
 }
 
-/// Add who is signed in (if anyone) to a Broker call, for its audit log: their name, and
-/// their identity token when there is one. Every Broker client uses this.
+/// Add who is signed in (if anyone) to a Broker call, for its audit log: the identity
+/// token Identity signed for them. Every Broker client uses this.
 pub fn with_acting_user(request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-    match SIGNED_IN.try_with(Acting::clone) {
-        Ok(Acting { user, token }) => {
-            let request = request.header(ACTING_USER_HEADER, &*user);
-            match token {
-                Some(token) => request.header(crate::identity_token::HEADER, &*token),
-                None => request,
-            }
-        }
+    match SIGNED_IN.try_with(|a| Arc::clone(&a.token)) {
+        Ok(token) => request.header(crate::identity_token::HEADER, &*token),
         Err(_) => request,
     }
 }
@@ -182,7 +148,7 @@ pub fn verify_password(hash: &str, password: &str) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
-    /// May also use the Users app.
+    /// May also manage users (Identity's users pages).
     Admin,
     User,
 }
@@ -207,135 +173,6 @@ impl Role {
 impl fmt::Display for Role {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
-    }
-}
-
-/// A user as the Broker shows them (never the password hash).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct User {
-    pub id: i64,
-    pub name: String,
-    pub role: Role,
-    pub active: bool,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
-    pub password_changed_at: DateTime<Utc>,
-}
-
-/// `POST /auth/sign-in`.
-#[derive(Serialize, Deserialize)]
-pub struct SignInRequest {
-    pub name: String,
-    pub password: String,
-    /// The browser's address, as the web app saw it: the Broker limits attempts per
-    /// address. `None` when the app couldn't tell.
-    #[serde(default)]
-    pub client: Option<String>,
-}
-
-/// The Broker's answer to a correct sign-in.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SignedIn {
-    pub name: String,
-    pub role: Role,
-}
-
-/// `POST /auth/password`: the signed-in person changes their own password.
-#[derive(Serialize, Deserialize)]
-pub struct PasswordChange {
-    pub current_password: String,
-    pub new_password: String,
-}
-
-/// `POST /users` (admins only).
-#[derive(Serialize, Deserialize)]
-pub struct NewUser {
-    pub name: String,
-    pub password: String,
-    pub role: Role,
-}
-
-/// `POST /users/{id}` (admins only): change the role, or disable or re-enable someone.
-#[derive(Default, Serialize, Deserialize)]
-pub struct UserChange {
-    pub role: Option<Role>,
-    pub active: Option<bool>,
-}
-
-/// `POST /users/{id}/password` (admins only): set someone's password.
-#[derive(Serialize, Deserialize)]
-pub struct PasswordReset {
-    pub password: String,
-}
-
-/// How long a web app remembers a correct sign-in, so a browser (which sends the name
-/// and password with every request) doesn't cost an argon2 check at the Broker each
-/// time. A disabled user, or a changed password, takes effect within this long in the
-/// other apps (at once for changes: the Broker checks the person on each one).
-pub const REMEMBER: Duration = Duration::from_secs(60);
-
-type Remembered = HashMap<[u8; 32], (Arc<str>, Role, Instant)>;
-
-/// A web app's memory of recent correct sign-ins, keyed by an HMAC of name and password
-/// under a random key made at start-up. The key never leaves the process, so the keys in
-/// memory can't be used to test password guesses without it.
-pub struct SignIns {
-    key: zeroize::Zeroizing<[u8; 32]>,
-    remembered: Mutex<Remembered>,
-}
-
-impl Default for SignIns {
-    fn default() -> Self {
-        let mut key = zeroize::Zeroizing::new([0u8; 32]);
-        // Without randomness there's no safe key: better not to start.
-        #[allow(clippy::expect_used)]
-        getrandom::fill(&mut *key).expect("the OS random number generator failed");
-        Self {
-            key,
-            remembered: Mutex::default(),
-        }
-    }
-}
-
-impl SignIns {
-    fn key(&self, name: &str, password: &[u8]) -> [u8; 32] {
-        #[allow(clippy::expect_used)]
-        let mut mac =
-            Hmac::<Sha256>::new_from_slice(&*self.key).expect("HMAC takes a key of any length");
-        mac.update(name.as_bytes());
-        mac.update(&[0]);
-        mac.update(password);
-        mac.finalize().into_bytes().into()
-    }
-
-    /// The role of `name` if this name and password were correct within [`REMEMBER`].
-    pub fn recall(&self, name: &str, password: &[u8]) -> Option<Role> {
-        let now = Instant::now();
-        let remembered = self.remembered.lock().unwrap();
-        match remembered.get(&self.key(name, password)) {
-            Some((_, role, until)) if *until > now => Some(*role),
-            _ => None,
-        }
-    }
-
-    pub fn remember(&self, name: &str, password: &[u8], role: Role) {
-        let now = Instant::now();
-        let mut remembered = self.remembered.lock().unwrap();
-        if remembered.len() > 1000 {
-            remembered.retain(|_, (_, _, until)| *until > now);
-        }
-        remembered.insert(
-            self.key(name, password),
-            (name.into(), role, now + REMEMBER),
-        );
-    }
-
-    /// Forget everything remembered for `name` (after their password changes).
-    pub fn forget(&self, name: &str) {
-        self.remembered
-            .lock()
-            .unwrap()
-            .retain(|_, (n, _, _)| &**n != name);
     }
 }
 
@@ -380,39 +217,5 @@ mod tests {
         assert!(verify_password(&h, "correct horse battery"));
         assert!(!verify_password(&h, "correct horse batterY"));
         assert!(!verify_password("not a hash", "correct horse battery"));
-    }
-
-    #[test]
-    fn remembered_sign_ins_are_keyed_per_process() {
-        let (a, b) = (SignIns::default(), SignIns::default());
-        assert_eq!(a.key("carol", b"pw"), a.key("carol", b"pw"));
-        assert_ne!(
-            a.key("carol", b"pw"),
-            b.key("carol", b"pw"),
-            "a random key each"
-        );
-        assert_ne!(
-            a.key("carol", b"pw"),
-            a.key("caro", b"lpw"),
-            "the name is separate"
-        );
-        a.remember("carol", b"pw", Role::User);
-        assert_eq!(a.recall("carol", b"pw"), Some(Role::User));
-        assert_eq!(a.recall("carol", b"wrong"), None);
-        a.forget("carol");
-        assert_eq!(a.recall("carol", b"pw"), None);
-    }
-
-    #[test]
-    fn remembering() {
-        let s = SignIns::default();
-        assert_eq!(s.recall("alice", b"pw-one"), None);
-        s.remember("alice", b"pw-one", Role::Admin);
-        s.remember("bob", b"pw-two", Role::User);
-        assert_eq!(s.recall("alice", b"pw-one"), Some(Role::Admin));
-        assert_eq!(s.recall("alice", b"pw-two"), None);
-        s.forget("alice");
-        assert_eq!(s.recall("alice", b"pw-one"), None);
-        assert_eq!(s.recall("bob", b"pw-two"), Some(Role::User));
     }
 }

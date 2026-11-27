@@ -218,21 +218,17 @@ fn print_keys() {
         "# Payment System keys, generated {}.\n\
          # The Broker gets the public key, the Settlement app the private key. Never give\n\
          # SEAL_PRIVATE_KEY to the Broker or any other service. A value that appears in two\n\
-         # sections must be the same in both. People sign in with their own name and\n\
-         # password: create the first admin with `broker add-admin <name>`.\n\
+         # sections must be the same in both. People sign in at Identity (its own keys:\n\
+         # `identity keygen`): create the first admin with `identity add-admin <name>`.\n\
          \n\
          # Broker (k8s/broker-keys.env)\n\
          SEAL_PUBLIC_KEY={}\n\
          FINGERPRINT_KEY={}\n\
          SETTLEMENT_TOKEN={}\n\
          APP_TOKEN={}\n\
-         ADMIN_TOKEN={}\n\
          \n\
-         # Payments, Transfers, Accounts and Money apps (k8s/web-keys.env)\n\
+         # The components: Payments, Transfers, Accounts, Money and the rest (k8s/web-keys.env)\n\
          APP_TOKEN={}\n\
-         \n\
-         # Users app (k8s/users-keys.env)\n\
-         ADMIN_TOKEN={}\n\
          \n\
          # Settlement app (k8s/settlement-keys.env)\n\
          SEAL_PRIVATE_KEY={}\n\
@@ -250,9 +246,7 @@ fn print_keys() {
         k.fingerprint_key.as_str(),
         k.settlement_token.as_str(),
         k.app_token.as_str(),
-        k.admin_token.as_str(),
         k.app_token.as_str(),
-        k.admin_token.as_str(),
         k.seal_private_key.as_str(),
         k.settlement_token.as_str(),
         k.broker_db_password.as_str(),

@@ -134,10 +134,13 @@ Every instruction moves money from a **debtor** account (money comes from) to a
 ```bash
 # The Broker speaks HTTPS with a certificate from our own CA (see TLS below), and every
 # call needs a token: APP_TOKEN as a web app, SETTLEMENT_TOKEN as the Settlement app.
+# A change also needs the person's identity token, which only Identity signs (a component
+# gets one with each session check; it lasts a minute): $WHO below.
 B=https://localhost:8080; CA="--cacert certs/ca.crt"; APP="authorization: Bearer $APP_TOKEN"
+WHO="x-identity-token: $IDENTITY_TOKEN"
 # Each kind has its own path: /v1/payments, /v1/transfers, /v1/disbursements, /v1/bill-payments.
 # Create (the path is the kind: a body that names one is refused)
-curl $CA -X POST $B/v1/payments -H "$APP" -H 'content-type: application/json' -d '{
+curl $CA -X POST $B/v1/payments -H "$APP" -H "$WHO" -H 'content-type: application/json' -d '{
   "amount_minor": 12550, "currency": "USD",
   "debtor_account": "ACC-00001001", "creditor_account": "EXT-00001002", "reference": "Invoice 42"
 }'
@@ -145,7 +148,7 @@ curl $CA -X POST $B/v1/payments -H "$APP" -H 'content-type: application/json' -d
 curl $CA -H "$APP" "$B/v1/payments?status=pending&limit=20"
 curl $CA -H "$APP" "$B/v1/transactions?kind=transfer"
 # Cancel a pending one at its own kind's path (a payment's ID under /v1/transfers is 404)
-curl $CA -X POST $B/v1/payments/1/cancel -H "$APP"
+curl $CA -X POST $B/v1/payments/1/cancel -H "$APP" -H "$WHO"
 # Once Settlement has written its file: record the bank's answer (Settlement token only)
 curl $CA -X POST $B/v1/transactions/1/result -H "authorization: Bearer $SETTLEMENT_TOKEN" \
   -H 'content-type: application/json' -d '{"status": "completed"}'
@@ -184,11 +187,11 @@ Rates are fixed-point (`NUMERIC(18,8)`, `rust_decimal`), never floats. Currencie
 GBP (Bacs), EUR (SEPA), and CAD, MXN, CHF, JPY, AUD by wire (`FX_CURRENCIES`).
 
 ```bash
-curl $CA -X POST $B/v1/fx/quotes -H "$APP" -H 'x-acting-user: alice' -H 'content-type: application/json' \
+curl $CA -X POST $B/v1/fx/quotes -H "$APP" -H "$WHO" -H 'content-type: application/json' \
   -d '{"debtor_account": "ACC-00001001", "creditor_account": "EXT-00001003", "send_amount_minor": 10000}'
 # {"id": "Q-3f…", "rail": "bacs", "source_amount_minor": 10000, "source_currency": "USD",
 #  "target_amount_minor": 7821, "target_currency": "GBP", "rate": "0.7821", "mid_rate": "0.79", …}
-curl $CA -X POST $B/v1/payments -H "$APP" -H 'x-acting-user: alice' -H 'content-type: application/json' \
+curl $CA -X POST $B/v1/payments -H "$APP" -H "$WHO" -H 'content-type: application/json' \
   -d '{"amount_minor": 7821, "currency": "GBP", "debtor_account": "ACC-00001001",
        "creditor_account": "EXT-00001003", "fx_quote_id": "Q-3f…"}'
 ```
@@ -349,7 +352,6 @@ prints a fresh set:
 | `SEAL_PRIVATE_KEY` | **Settlement app only** | open numbers to write files |
 | `SETTLEMENT_TOKEN` | Broker, Settlement app | the Settlement app's calls: `/settlement`, bank results |
 | `APP_TOKEN` | Broker, Payments, Transfers, Accounts, Money | the other web apps' calls to the Broker |
-| `ADMIN_TOKEN` | Broker | the Broker's own `/users` (left from the old Users app; goes in phase 6) |
 | `IDENTITY_SIGNING_KEY` | **Identity only** | signs the identity tokens the components pass to the Broker |
 | `IDENTITY_PUBLIC_KEY` | Broker | checks them |
 | `SESSION_CHECK_TOKEN` | Identity, the Bank, every component | asking Identity whether a session is good |
@@ -369,17 +371,18 @@ private key means the stored numbers can't be decrypted again: keep a copy safe.
   `X-Forwarded-For` to the address it saw. It refuses paths that aren't plain (`..`,
   `//`, encoded dots or slashes: 400), bodies over 1 MiB (413), and never routes
   `/internal` (Identity's session check).
-- **The components** call the Broker with `APP_TOKEN`, naming the signed-in person with
-  `X-Acting-User` and Identity's token for them (`X-Identity-Token`, 60 seconds, PASETO
-  v4.public). The Broker checks the token against `IDENTITY_PUBLIC_KEY`: a bad one gets
-  401, a name that isn't the token's 400. They may open and change accounts, create,
-  list and cancel instructions, read `/summary`.
+- **The components** call the Broker with `APP_TOKEN`, and name the signed-in person
+  only with Identity's token for them (`X-Identity-Token`, 60 seconds, PASETO v4.public).
+  The Broker checks it against `IDENTITY_PUBLIC_KEY`: a bad one gets 401. It keeps no
+  users of its own and takes no other word for who someone is: the old `X-Acting-User`
+  header is refused (400). They may open and change accounts, create, list and cancel
+  instructions, read `/summary`.
 - **The Settlement app** calls it with `SETTLEMENT_TOKEN`: claim batches and receive
   sealed numbers, read instructions, and record bank results. It's the only caller that
   can mark an instruction completed or failed, and it can't open accounts or create or
   cancel instructions.
-- **Admins** manage users at Identity (`/identity/users`). The Broker's own `/users`
-  (with `ADMIN_TOKEN`) stays until phase 6.
+- **Admins** manage users at Identity (`/identity/users`); the Broker has no sign-in or
+  user endpoints.
 - Anything else that can reach the Broker gets 401; only `/health`, `/health/db` and
   answer without a token (`/status`, with the Broker's version, host and database details,
   needs one of the two). Rules: `services/broker/src/auth.rs`.
@@ -412,7 +415,7 @@ Sign-in lives in **Identity** (`services/identity`), at https://bank.localhost/i
   The Bank doesn't route `/internal`, so browsers can't reach it.
 - **Pages:** `/identity/account` (who you are, your sessions, change your password) and
   `/identity/users` (admins: add people, change roles, disable, set passwords). Sign-ins
-  are limited as in the Broker, and changes go to Identity's own `audit_log`.
+  are limited (below), and changes go to Identity's own `audit_log`.
 
 `identity keygen` prints `IDENTITY_SIGNING_KEY`, `IDENTITY_PUBLIC_KEY`, `SESSION_CHECK_TOKEN`
 and `IDENTITY_DB_PASSWORD`; the first admin of a fresh database comes from `identity
@@ -431,8 +434,7 @@ the person's name, and not contain a very common password or keyboard run (`pass
 `qwerty`, `123456`, `letmein`, …). Existing passwords keep working.
 
 Identity limits sign-in attempts, so passwords can't be guessed quickly and a flood of
-guesses can't hold everyone else up (`crates/common/src/throttle.rs`; the Broker's
-`/auth/sign-in` has the same limits):
+guesses can't hold everyone else up (`crates/common/src/throttle.rs`):
 
 - **5 wrong passwords in a row** for a name, from one address: then one more try a
   minute, even with the right password. A right one clears it. It's per address, so
@@ -468,8 +470,16 @@ docker compose exec identity service add-admin <name>                           
 
 It runs inside Identity's container with its own database login, so it needs nothing
 extra. It won't replace an existing user. Everyone else is then added at
-`/identity/users`. (Identity's `migrate` also copies the Broker's users, so a Broker
-`add-admin` from before Identity still works.)
+`/identity/users`.
+
+**Users from before Identity.** The Broker used to keep users itself. Its migration
+`20261201000000_retire_users.sql` renames that table to `retired_users` (nothing is
+deleted) and `broker migrate` takes the Broker's own access to it away, so the Broker
+can't read the password hashes. Identity's `migrate` copies the users from it, under
+either name, so everyone keeps their password. Once Identity has them all, an admin may
+drop it: `kubectl -n payment-system exec db-0 -c postgres -- psql -U payments payments -c
+'DROP TABLE retired_users'`. `broker add-admin` is gone: it says to use `identity
+add-admin`.
 
 Every change goes through the Broker with the signed-in person's name and Identity's
 token for them (above), and the Broker refuses a change without one. It
@@ -563,6 +573,10 @@ kubectl -n payment-system get pods           # all thirteen should be Running
 kubectl -n payment-system exec -it deploy/identity -c identity -- service add-admin <your-name>
 ```
 
+> **The Broker without users (phase 6):** nothing to add. `ADMIN_TOKEN` can come out of
+> `k8s/broker-keys.env` (the Broker ignores it now), and `k8s/users-keys.env` can go. The
+> Broker's migration retires its users table (see *Users from before Identity*).
+>
 > **Adding the correspondent bank (phase 5):** run `keygen` and put just its
 > `CORRESPONDENT_TOKEN` in `k8s/correspondent-keys.env` (keep your other keys). The mock
 > needs a certificate, and `certgen` can't add one to an existing CA (its key is gone),
@@ -676,21 +690,20 @@ without it, and the Broker and the Settlement app then leave payments abroad off
 
 ```bash
 # Broker (needs a reachable Postgres, and SEAL_PUBLIC_KEY, FINGERPRINT_KEY,
-# SETTLEMENT_TOKEN, APP_TOKEN, ADMIN_TOKEN; TLS_CERT / TLS_KEY for HTTPS)
+# SETTLEMENT_TOKEN, APP_TOKEN, IDENTITY_PUBLIC_KEY; TLS_CERT / TLS_KEY for HTTPS)
 # First, as the admin: apply the migrations and set up the broker role.
 DATABASE_URL='postgres://payments:PASSWORD@localhost:5432/payments?sslmode=verify-full&sslrootcert=certs/ca.crt' \
   BROKER_DB_PASSWORD=... cargo run -p broker -- migrate
 # Then run it as that role.
 DATABASE_URL='postgres://broker:BROKER_DB_PASSWORD@localhost:5432/payments?sslmode=verify-full&sslrootcert=certs/ca.crt' \
   TLS_CERT=certs/broker.crt TLS_KEY=certs/broker.key cargo run -p broker
-# The first admin (same DATABASE_URL as the Broker's): asks for a password.
-cargo run -p broker -- add-admin <your-name>
-
 # Identity (needs IDENTITY_SIGNING_KEY, SESSION_CHECK_TOKEN; TLS_CERT / TLS_KEY for HTTPS).
 # First, as the admin: create its database and role, and copy the Broker's users.
 DATABASE_URL=postgres://payments:…@localhost:5432/payments IDENTITY_DB_PASSWORD=…   cargo run -p identity -- migrate
 # Then as its own role, in its own database.
 DATABASE_URL=postgres://identity:…@localhost:5432/identity PORT=3006 cargo run -p identity
+# The first admin (same DATABASE_URL as Identity's): asks for a password.
+cargo run -p identity -- add-admin <your-name>
 
 # Settlement app (needs SEAL_PRIVATE_KEY, SETTLEMENT_TOKEN; writes to OUTBOX_DIR, kept
 # OUTBOX_KEEP_DAYS days, 14 by default)
