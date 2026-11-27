@@ -17,3 +17,45 @@ spec:
               app.kubernetes.io/name: broker
       ports:
         - port: 5432
+---
+# The Broker holds the database and every token's other half, so limit both directions:
+# - in: only the five web apps may connect (each still needs its token; this stops any
+#   other pod in the cluster from even trying). The kubelet's health probes come from
+#   the node and are allowed by the cluster regardless.
+# - out: only Postgres, and DNS to find it. The Broker never calls anything else, so it
+#   can't be used to reach the internet, other services or the Kubernetes API.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: broker-only-from-apps
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: broker
+  policyTypes: ["Ingress", "Egress"]
+  ingress:
+    - from:
+        - podSelector:
+            matchExpressions:
+              - key: app.kubernetes.io/name
+                operator: In
+                values: [payment-app, transfer-app, account-app, money-app, settlement-app]
+      ports:
+        - port: 8080
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: db
+      ports:
+        - port: 5432
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - { port: 53, protocol: UDP }
+        - { port: 53, protocol: TCP }
