@@ -36,6 +36,11 @@ spec:
               value: http://money.localhost
             - name: RUST_LOG
               value: info
+            # The Broker token and the sign-in (web-keys).
+            - name: APP_TOKEN
+              valueFrom: { secretKeyRef: { name: web-keys, key: APP_TOKEN } }
+            - name: WEB_PASSWORD
+              valueFrom: { secretKeyRef: { name: web-keys, key: WEB_PASSWORD } }
           ports:
             - name: http
               containerPort: 3000

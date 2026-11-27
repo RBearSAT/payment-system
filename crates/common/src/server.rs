@@ -57,6 +57,31 @@ fn header(name: HeaderName, value: &'static str) -> SetResponseHeaderLayer<Heade
     SetResponseHeaderLayer::overriding(name, HeaderValue::from_static(value))
 }
 
+/// Whether a secret someone sent (a token, a password) is the expected one. Both are
+/// hashed first and the hashes compared in full, so the time taken doesn't reveal where
+/// they differ or how long the expected one is. An empty expected secret never matches.
+pub fn secrets_match(given: &[u8], expected: &[u8]) -> bool {
+    use sha2::{Digest, Sha256};
+    if expected.is_empty() {
+        return false;
+    }
+    let (a, b) = (Sha256::digest(given), Sha256::digest(expected));
+    a.iter()
+        .zip(b.iter())
+        .fold(0u8, |acc, (x, y)| acc | (x ^ y))
+        == 0
+}
+
+/// The token in `Authorization: Bearer <token>`, or "" if there isn't one.
+pub fn bearer_token(headers: &axum::http::HeaderMap) -> &str {
+    headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::trim)
+        .unwrap_or("")
+}
+
 /// Serve `router` on 0.0.0.0:`port` (all interfaces, so it's reachable from outside the
 /// container) until Ctrl+C or SIGTERM, letting in-flight requests finish.
 pub async fn serve(router: Router, port: u16) -> anyhow::Result<()> {
@@ -87,4 +112,32 @@ async fn shutdown_signal() {
 
     tokio::select! { _ = ctrl_c => {}, _ = terminate => {} }
     tracing::info!("shutting down");
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::http::{HeaderMap, HeaderValue, header::AUTHORIZATION};
+
+    use super::*;
+
+    #[test]
+    fn secrets_match_only_when_equal() {
+        assert!(secrets_match(b"secret", b"secret"));
+        assert!(!secrets_match(b"secreT", b"secret"));
+        assert!(!secrets_match(b"secre", b"secret"));
+        assert!(!secrets_match(b"", b""), "an empty secret never matches");
+    }
+
+    #[test]
+    fn reads_bearer_tokens() {
+        let with = |v: &'static str| {
+            let mut h = HeaderMap::new();
+            h.insert(AUTHORIZATION, HeaderValue::from_static(v));
+            h
+        };
+        assert_eq!(bearer_token(&with("Bearer abc ")), "abc");
+        assert_eq!(bearer_token(&with("Bearerabc")), "", "needs the space");
+        assert_eq!(bearer_token(&with("abc")), "");
+        assert_eq!(bearer_token(&HeaderMap::new()), "");
+    }
 }

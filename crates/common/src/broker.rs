@@ -3,10 +3,11 @@
 //! The Broker serializes these types and the web apps deserialize the same ones,
 //! so the two sides can't drift apart.
 
-use std::{error::Error as _, fmt, time::Duration};
+use std::{error::Error as _, fmt, sync::Arc, time::Duration};
 
-use reqwest::StatusCode;
+use reqwest::{StatusCode, header::AUTHORIZATION};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use zeroize::Zeroizing;
 
 use crate::{
     accounts::{Account, AccountStatus, AccountStatusChange, NewAccount},
@@ -139,16 +140,19 @@ struct ErrorBody {
 pub struct BrokerClient {
     http: reqwest::Client,
     base_url: String,
+    /// `APP_TOKEN`, sent as `Authorization: Bearer …`. Without it only `/status` answers.
+    token: Option<Arc<Zeroizing<String>>>,
 }
 
 impl BrokerClient {
-    pub fn new(base_url: &str) -> anyhow::Result<Self> {
+    pub fn new(base_url: &str, token: Option<Zeroizing<String>>) -> anyhow::Result<Self> {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(3))
             .build()?;
         Ok(Self {
             http,
             base_url: base_url.trim_end_matches('/').to_string(),
+            token: token.map(Arc::new),
         })
     }
 
@@ -264,6 +268,10 @@ impl BrokerClient {
                 describe(&e)
             ))
         };
+        let request = match &self.token {
+            Some(token) => request.header(AUTHORIZATION, format!("Bearer {}", token.as_str())),
+            None => request,
+        };
         let resp = request.send().await.map_err(unavailable)?;
         let status = resp.status();
         if status.is_success() {
@@ -275,8 +283,15 @@ impl BrokerClient {
             .map(|b| b.error)
             .unwrap_or_else(|_| status.to_string());
         Err(match status {
-            StatusCode::BAD_REQUEST | StatusCode::CONFLICT => BrokerError::Rejected(message),
+            // 403: the token is right but this app may not do that (e.g. record a bank
+            // result); the message says why.
+            StatusCode::BAD_REQUEST | StatusCode::CONFLICT | StatusCode::FORBIDDEN => {
+                BrokerError::Rejected(message)
+            }
             StatusCode::NOT_FOUND => BrokerError::NotFound,
+            StatusCode::UNAUTHORIZED => BrokerError::Unavailable(
+                "the Broker refused this app's APP_TOKEN: it must match the Broker's".into(),
+            ),
             _ => BrokerError::Unavailable(format!("the Broker returned {status}: {message}")),
         })
     }

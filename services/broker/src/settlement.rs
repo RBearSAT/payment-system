@@ -1,4 +1,5 @@
-//! Settlement endpoints, used only by the Settlement app (they need its token):
+//! Settlement endpoints, used only by the Settlement app (they need `SETTLEMENT_TOKEN`;
+//! see `auth.rs`):
 //!
 //! | Method | Path                               | What                                    |
 //! |--------|------------------------------------|-----------------------------------------|
@@ -16,18 +17,17 @@ use std::collections::{HashMap, HashSet};
 
 use axum::{
     Json, Router,
-    extract::{Path, Request, State, rejection::JsonRejection},
-    http::{StatusCode, header::AUTHORIZATION},
-    middleware::{self, Next},
-    response::Response,
+    extract::{Path, State, rejection::JsonRejection},
+    http::StatusCode,
+    middleware,
     routing::{get, post},
 };
 use chrono::{DateTime, Utc};
 use common::{
     instructions::Instruction,
     settlement::{
-        AUTH_SCHEME, Batch, BatchReleased, BatchWritten, Claim, ClaimRequest, CurrencyTotal,
-        MAX_BATCH, Overview, RailCount, SettlementItem, SettlementParty, Skipped,
+        Batch, BatchReleased, BatchWritten, Claim, ClaimRequest, CurrencyTotal, MAX_BATCH,
+        Overview, RailCount, SettlementItem, SettlementParty, Skipped,
     },
 };
 use sqlx::PgConnection;
@@ -36,6 +36,7 @@ use crate::{
     AppState,
     account_checks::{self, Parties},
     accounts::{self, PUBLIC_COLUMNS},
+    auth,
     error::AppError,
     instructions,
 };
@@ -49,37 +50,9 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/settlement/batches", post(claim))
         .route("/settlement/batches/{id}/written", post(written))
         .route("/settlement/batches/{id}/release", post(release))
-        .route_layer(middleware::from_fn_with_state(state, require_token))
-}
-
-/// Every settlement endpoint needs `Authorization: Bearer <SETTLEMENT_TOKEN>`. The web
-/// apps share the Broker's network but don't have the token, so they can't claim
-/// batches or receive sealed numbers.
-async fn require_token(
-    State(s): State<AppState>,
-    request: Request,
-    next: Next,
-) -> Result<Response, AppError> {
-    let given = request
-        .headers()
-        .get(AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix(AUTH_SCHEME))
-        .map(str::trim)
-        .unwrap_or("");
-    if !constant_time_eq(given.as_bytes(), s.keys.settlement_token.as_bytes()) {
-        tracing::warn!(path = %request.uri().path(), "settlement request without a valid token");
-        return Err(AppError::Unauthorized);
-    }
-    Ok(next.run(request).await)
-}
-
-/// Compare without stopping at the first difference, so timing doesn't leak the token.
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() || b.is_empty() {
-        return false;
-    }
-    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+        // The web apps share the Broker's network but don't have this token, so they
+        // can't claim batches or receive sealed numbers.
+        .route_layer(middleware::from_fn_with_state(state, auth::settlement_only))
 }
 
 fn body<T>(payload: Result<Json<T>, JsonRejection>) -> Result<T, AppError> {
@@ -481,14 +454,6 @@ pub async fn batch_written(conn: &mut PgConnection, batch_id: i64) -> Result<boo
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn token_comparison() {
-        assert!(constant_time_eq(b"secret", b"secret"));
-        assert!(!constant_time_eq(b"secreT", b"secret"));
-        assert!(!constant_time_eq(b"secre", b"secret"));
-        assert!(!constant_time_eq(b"", b""), "an empty token never matches");
-    }
 
     #[test]
     fn file_details() {

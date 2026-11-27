@@ -4,6 +4,7 @@
 //! |--------|-----------|-------------------------------------------------------------|
 //! | GET    | `/`       | Pending instructions per rail, and the latest batches       |
 //! | POST   | `/files`  | Write the transaction file for one rail, then back to `/`   |
+//! | POST   | `/results/{id}` | Record the bank's answer: `completed` or `failed`     |
 //!
 //! Writing a file:
 //!
@@ -14,6 +15,9 @@
 //! 4. tell the Broker it's **written** (or **release** the batch if anything failed, so
 //!    its instructions go back to `pending`).
 //!
+//! Once a file has gone, the bank's answer for each instruction in it is recorded here
+//! too (Complete / Fail): the Broker only takes a bank result with this app's token.
+//!
 //! The page shows file names, counts, totals and hashes, never a file's contents.
 
 use std::sync::Arc;
@@ -21,16 +25,17 @@ use std::sync::Arc;
 use askama::Template;
 use axum::{
     Form, Router,
-    extract::{Query, State},
+    extract::{Path, Query, State},
     response::{Html, IntoResponse, Redirect, Response},
     routing::{get, post},
 };
 use chrono::Utc;
 use common::{
-    instructions::Rail,
+    broker::BrokerError,
+    instructions::{Instruction, InstructionStatus, Rail},
     money,
     settlement::{Batch, BatchStatus, Claim, SettlementItem},
-    webapp::{AppContext, AppInfo, Notice, PageError, render},
+    webapp::{AppContext, AppInfo, Notice, PageError, capitalize, render},
 };
 use sealing::OpeningKey;
 use serde::Deserialize;
@@ -56,9 +61,15 @@ pub fn routes(settlement: Arc<Settlement>) -> Router<AppContext> {
             "/",
             get(move |State(ctx), Query(q)| overview(s1.clone(), ctx, q)),
         )
+        .route("/files", {
+            let s = settlement.clone();
+            post(move |Form(form)| write_file(s.clone(), form))
+        })
         .route(
-            "/files",
-            post(move |Form(form)| write_file(settlement.clone(), form)),
+            "/results/{id}",
+            post(move |State(ctx), Path(id), Form(form)| {
+                record_result(settlement.clone(), ctx, id, form)
+            }),
         )
 }
 
@@ -72,8 +83,44 @@ struct OverviewPage {
     /// Set when the Broker seals with a different key than ours opens.
     key_mismatch: Option<String>,
     rails: Vec<RailCard>,
+    /// Submitted instructions waiting for the bank's answer.
+    awaiting: Vec<AwaitingRow>,
     batches: Vec<BatchRow>,
     outbox: String,
+}
+
+struct AwaitingRow {
+    id: i64,
+    kind: &'static str,
+    reference: String,
+    amount: String,
+    currency: String,
+    rail: &'static str,
+    batch_id: i64,
+    /// Its file is in the outbox, so the bank can have answered. (A batch that's only
+    /// claimed is still being written.)
+    file_written: bool,
+}
+
+impl AwaitingRow {
+    fn new(i: Instruction, batches: &[Batch]) -> Self {
+        let batch_id = i.batch_id.unwrap_or_default();
+        // Older than the batches listed: long since written.
+        let file_written = batches
+            .iter()
+            .find(|b| b.id == batch_id)
+            .is_none_or(|b| b.status == BatchStatus::Written);
+        Self {
+            id: i.id,
+            kind: i.kind.as_str(),
+            amount: money::format_amount(i.amount_minor, &i.currency),
+            currency: i.currency,
+            reference: i.reference,
+            rail: i.rail.label(),
+            batch_id,
+            file_written,
+        }
+    }
 }
 
 struct RailCard {
@@ -137,6 +184,9 @@ struct OverviewQuery {
     /// How many pending instructions the claim left out.
     #[serde(default)]
     skipped: i64,
+    /// A bank result was recorded: the instruction, and its new status.
+    recorded: Option<i64>,
+    to: Option<String>,
 }
 
 async fn overview(
@@ -145,22 +195,25 @@ async fn overview(
     q: OverviewQuery,
 ) -> Result<Html<String>, PageError> {
     let overview = s.client.overview().await?;
-    let ours = s.opening_key.sealing_key().key_id_hex();
-    let key_mismatch = (overview.seal_key_id != ours).then(|| {
-        format!(
-            "The Broker seals account numbers with key {} but this app's SEAL_PRIVATE_KEY is \
-             for key {ours}. Files can't be written until they match.",
-            overview.seal_key_id
-        )
-    });
+    let notice = query_notice(&q, &overview.batches);
+    page(&s, &ctx, overview, notice).await
+}
 
+/// The notice for a redirect back here after a file was written, or a result recorded.
+fn query_notice(q: &OverviewQuery, batches: &[Batch]) -> Option<Notice> {
     let skipped = match q.skipped {
         0 => String::new(),
         1 => " 1 instruction was left out (an account changed since it was created) and is still pending.".into(),
         n => format!(" {n} instructions were left out (accounts changed since they were created) and are still pending."),
     };
-    let find = |id: i64| overview.batches.iter().find(|b| b.id == id);
-    let notice = match (
+    let find = |id: i64| batches.iter().find(|b| b.id == id);
+    if let (Some(id), Some(Ok(to))) = (
+        q.recorded,
+        q.to.as_deref().map(str::parse::<InstructionStatus>),
+    ) {
+        return Some(Notice::info(format!("Instruction #{id} recorded as {to}.")));
+    }
+    match (
         q.written,
         q.failed,
         q.empty.as_deref().map(str::parse::<Rail>),
@@ -184,8 +237,29 @@ async fn overview(
             rail.label()
         ))),
         _ => None,
-    };
+    }
+}
 
+async fn page(
+    s: &Settlement,
+    ctx: &AppContext,
+    overview: common::settlement::Overview,
+    notice: Option<Notice>,
+) -> Result<Html<String>, PageError> {
+    let ours = s.opening_key.sealing_key().key_id_hex();
+    let key_mismatch = (overview.seal_key_id != ours).then(|| {
+        format!(
+            "The Broker seals account numbers with key {} but this app's SEAL_PRIVATE_KEY is              for key {ours}. Files can't be written until they match.",
+            overview.seal_key_id
+        )
+    });
+    let awaiting = s
+        .client
+        .submitted()
+        .await?
+        .into_iter()
+        .map(|i| AwaitingRow::new(i, &overview.batches))
+        .collect();
     let rails = Rail::ALL
         .into_iter()
         .map(|rail| RailCard {
@@ -200,9 +274,50 @@ async fn overview(
         notice,
         key_mismatch,
         rails,
+        awaiting,
         batches: overview.batches.into_iter().map(BatchRow::from).collect(),
         outbox: s.outbox.root().display().to_string(),
     })
+}
+
+// ---- POST /results/{id} ----
+
+#[derive(Deserialize)]
+struct ResultForm {
+    status: String,
+}
+
+/// Record the bank's answer for one submitted instruction.
+async fn record_result(
+    s: Arc<Settlement>,
+    ctx: AppContext,
+    id: i64,
+    form: ResultForm,
+) -> Result<Response, PageError> {
+    let status: InstructionStatus = form.status.parse().map_err(PageError::BadRequest)?;
+    if !matches!(
+        status,
+        InstructionStatus::Completed | InstructionStatus::Failed
+    ) {
+        return Err(PageError::BadRequest(
+            "A bank result is either completed or failed.".into(),
+        ));
+    }
+    match s.client.record_result(id, status).await {
+        Ok(_) => {
+            tracing::info!(instruction_id = id, %status, "bank result recorded");
+            Ok(Redirect::to(&format!("/?recorded={id}&to={status}")).into_response())
+        }
+        // E.g. it was already recorded, or its file isn't written yet: show why.
+        Err(BrokerError::Rejected(msg)) => {
+            let overview = s.client.overview().await?;
+            let notice = Notice::error(capitalize(&msg));
+            Ok(page(&s, &ctx, overview, Some(notice))
+                .await?
+                .into_response())
+        }
+        Err(e) => Err(e.into()),
+    }
 }
 
 // ---- POST /files ----

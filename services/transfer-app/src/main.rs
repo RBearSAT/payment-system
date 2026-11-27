@@ -16,6 +16,7 @@ static APP: AppInfo = AppInfo {
         label: "Transfers",
         href: "/",
     }],
+    uses_app_token: true,
 };
 
 static PAGES: InstructionPages = InstructionPages {

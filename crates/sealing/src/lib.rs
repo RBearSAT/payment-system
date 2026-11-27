@@ -231,6 +231,10 @@ pub struct GeneratedKeys {
     pub seal_private_key: Zeroizing<String>,
     pub fingerprint_key: Zeroizing<String>,
     pub settlement_token: Zeroizing<String>,
+    /// The web apps' token for the Broker.
+    pub app_token: Zeroizing<String>,
+    /// The web apps' sign-in password (24 characters).
+    pub web_password: Zeroizing<String>,
 }
 
 pub fn generate_keys() -> GeneratedKeys {
@@ -245,6 +249,8 @@ pub fn generate_keys() -> GeneratedKeys {
         seal_private_key: Zeroizing::new(BASE64.encode(private.to_bytes())),
         fingerprint_key: random(32),
         settlement_token: random(32),
+        app_token: random(32),
+        web_password: random(18),
     }
 }
 

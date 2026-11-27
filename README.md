@@ -40,8 +40,11 @@ with their numbers encrypted) and payment instructions. The **Accounts** app ope
 freezes, unfreezes or closes them. The **Payments** and **Transfers** apps create
 instructions between accounts picked from a list; both are the same shared page
 (`crates/common/src/instruction_pages.rs`) set up for their kind. The **Settlement** app
-writes each rail's transaction file (NACHA, Bacs, SEPA, card batch) to its outbox; then
-Complete / Fail in Payments or Transfers record the bank's answer.
+writes each rail's transaction file (NACHA, Bacs, SEPA, card batch) to its outbox, and then
+records the bank's answer for each instruction (Complete / Fail).
+
+**Sign in** to every web app as `admin` (or `WEB_USERNAME`) with `WEB_PASSWORD` from
+`keygen`; the browser asks once per app. See [Who may do what](#who-may-do-what).
 
 Every app has a **Connectivity** page (`/connectivity`, linked in the header): the full path
 (app → Broker → database), checked live, hop by hop, with pod names, versions and timings
@@ -67,8 +70,9 @@ Every instruction moves money from a **debtor** account (money comes from) to a
      └──▶ cancelled   (only before its file is written)
   ```
 
-  Only the Settlement app makes an instruction `submitted`. Complete / Fail are only
-  accepted once its file is in the outbox. Final instructions can't change (409 Conflict).
+  Only the Settlement app makes an instruction `submitted`, and only it may record the
+  bank's answer (`completed` / `failed`, with `SETTLEMENT_TOKEN`), once the file is in the
+  outbox. Final instructions can't change (409 Conflict).
 - **Rail:** decided by the two accounts when the instruction is created: US↔US is
   **ACH**, UK↔UK **Bacs**, EU↔EU **SEPA**, and anything with a card on either side
   **Card**. There are no cross-border bank payments. Each rail has a maximum amount (ACH
@@ -86,20 +90,23 @@ Every instruction moves money from a **debtor** account (money comes from) to a
   Broker starts.
 
 ```bash
+# Every call needs a token: APP_TOKEN as a web app, SETTLEMENT_TOKEN as the Settlement app.
+APP="authorization: Bearer $APP_TOKEN"
 # Create
-curl -X POST localhost:8080/instructions -H 'content-type: application/json' -d '{
+curl -X POST localhost:8080/instructions -H "$APP" -H 'content-type: application/json' -d '{
   "kind": "payment", "amount_minor": 12550, "currency": "USD",
   "debtor_account": "ACC-00001001", "creditor_account": "ACC-00001002", "reference": "Invoice 42"
 }'
 # List (newest first; all filters optional)
-curl 'localhost:8080/instructions?kind=payment&status=pending&limit=20'
-# Once Settlement has written its file: record the bank's answer
-curl -X PATCH localhost:8080/instructions/1 -H 'content-type: application/json' -d '{"status": "completed"}'
+curl -H "$APP" 'localhost:8080/instructions?kind=payment&status=pending&limit=20'
+# Once Settlement has written its file: record the bank's answer (Settlement token only)
+curl -X PATCH localhost:8080/instructions/1 -H "authorization: Bearer $SETTLEMENT_TOKEN" \
+  -H 'content-type: application/json' -d '{"status": "completed"}'
 ```
 
-Errors are always JSON: `{"error": "..."}` with 400 (invalid input), 401 (settlement
-endpoints without the token), 404, 409 (not allowed in its current state) or 503 (database
-unavailable).
+Errors are always JSON: `{"error": "..."}` with 400 (invalid input), 401 (no token, or an
+unknown one), 403 (a known token whose holder may not do that, e.g. a web app recording a
+bank result), 404, 409 (not allowed in its current state) or 503 (database unavailable).
 
 ## Accounts
 
@@ -181,25 +188,50 @@ prints a fresh set:
 | `SEAL_PUBLIC_KEY` | Broker | seal numbers (can't open them) |
 | `FINGERPRINT_KEY` | Broker | spot duplicate accounts |
 | `SEAL_PRIVATE_KEY` | **Settlement app only** | open numbers to write files |
-| `SETTLEMENT_TOKEN` | both | guards the Broker's `/settlement` endpoints |
+| `SETTLEMENT_TOKEN` | Broker, Settlement app | the Settlement app's calls: `/settlement`, bank results |
+| `APP_TOKEN` | Broker, Payments, Transfers, Accounts, Money | the other web apps' calls to the Broker |
+| `WEB_PASSWORD` | every web app | the sign-in (with `WEB_USERNAME`, default `admin`; at least 16 characters) |
 
 If the keys don't match, the Settlement page says so and won't write files. Losing the
 private key means the stored numbers can't be decrypted again: keep a copy safe.
+
+### Who may do what
+
+- **People** sign in to each web app (HTTP Basic). Only `/health` (for probes and the
+  Money hub) and the stylesheet are open. A form sent from another site (another app
+  included) is refused with 403, so a page elsewhere can't use a signed-in browser.
+- **The web apps** call the Broker with `APP_TOKEN`: open and change accounts, create,
+  list and cancel instructions, read `/summary`.
+- **The Settlement app** calls it with `SETTLEMENT_TOKEN`: claim batches and receive
+  sealed numbers, read instructions, and record bank results. It's the only caller that
+  can mark an instruction completed or failed, and it can't open accounts or create or
+  cancel instructions.
+- Anything else that can reach the Broker gets 401; only `/health`, `/health/db` and
+  `/status` answer without a token. Rules: `services/broker/src/auth.rs`.
+
+The traffic between the services is plain HTTP, so on a shared network the tokens and the
+sign-in can be read off the wire: put TLS in front (the Ingress, or a service mesh) before
+running this anywhere but your own machine.
 
 ## Run on Kubernetes (Rancher Desktop)
 
 ```bash
 cp k8s/secrets.env.example k8s/secrets.env   # first time only; then set a password
-# First time only: generate keys and split them between the two files (see Keys above)
+# First time only: generate keys and split them between the three files (see Keys above)
 cargo run -p settlement-app -- keygen
 cp k8s/broker-keys.env.example k8s/broker-keys.env          # paste the Broker section
+cp k8s/web-keys.env.example k8s/web-keys.env                # paste the web apps' section
 cp k8s/settlement-keys.env.example k8s/settlement-keys.env  # paste the Settlement section
 docker compose build                         # the cluster uses these locally built images
 kubectl apply -k k8s/                        # create / update everything
 kubectl -n payment-system get pods           # all seven should be Running
 ```
 
-> **Upgrading an existing cluster:** the migration that adds bank and card accounts
+> **Upgrading an existing cluster:** the Broker and web apps now need `APP_TOKEN` and
+> `WEB_PASSWORD`, and won't start without them. Run `keygen`, copy just those two values
+> into the three files above (keep your existing keys), and re-apply.
+>
+> The migration that adds bank and card accounts
 > **deletes all existing accounts and instructions** and starts again (they had no bank
 > details). It runs when the new Broker starts.
 
@@ -243,13 +275,14 @@ Settlement app only the private key.
 ## Run a service with `cargo run`
 
 ```bash
-# Broker (needs a reachable Postgres, and SEAL_PUBLIC_KEY, FINGERPRINT_KEY, SETTLEMENT_TOKEN)
+# Broker (needs a reachable Postgres, and SEAL_PUBLIC_KEY, FINGERPRINT_KEY,
+# SETTLEMENT_TOKEN, APP_TOKEN)
 DATABASE_URL=postgres://payments:PASSWORD@localhost:5432/payments cargo run -p broker
 
-# Settlement app (needs SEAL_PRIVATE_KEY and SETTLEMENT_TOKEN; writes to OUTBOX_DIR)
+# Settlement app (needs SEAL_PRIVATE_KEY, SETTLEMENT_TOKEN, WEB_PASSWORD; writes to OUTBOX_DIR)
 OUTBOX_DIR=./outbox PORT=3004 cargo run -p settlement-app
 
-# A web app (Broker defaults to http://localhost:8080)
+# A web app (needs APP_TOKEN and WEB_PASSWORD; Broker defaults to http://localhost:8080)
 PORT=3001 cargo run -p payment-app
 ```
 
@@ -257,7 +290,7 @@ PORT=3001 cargo run -p payment-app
 
 ```bash
 cargo test --workspace         # unit tests (CI runs these, plus fmt and clippy)
-python tests/regression.py     # end-to-end regression: about 220 checks, a few minutes (CI runs it too)
+python tests/regression.py     # end-to-end regression: about 280 checks, a few minutes (CI runs it too)
 ```
 
 The regression test needs Docker, cargo and Python 3.9+ (no packages). It builds the
@@ -311,22 +344,27 @@ outbox files for a look afterwards; `--no-build` skips the build. Postgres uses 
 
 | Method | Path | What |
 |---|---|---|
-| GET | `/health` | Process is up (liveness and readiness probes) |
-| GET | `/health/db` | 200 if the database answers, 503 if not |
-| GET | `/status` | Broker identity plus a live database check (JSON; always 200) |
-| POST | `/instructions` | Create an instruction (body above); 201 |
-| GET | `/instructions` | List, newest first. Optional `?kind=`, `?status=`, `?limit=` (1–200, default 50) |
-| GET | `/instructions/{id}` | Fetch one |
-| PATCH | `/instructions/{id}` | `{"status": "cancelled"}` from `pending`; `"completed"` / `"failed"` from `submitted` |
-| POST | `/accounts` | Open an account `{"name", "currency", "details": {"kind", …}}`; 201, or 409 if it's already open |
-| GET | `/accounts` | List, newest first. Optional `?status=`, `?limit=` (1–200, default 50) |
-| GET | `/accounts/{id}` | Fetch one |
-| PATCH | `/accounts/{id}` | `{"status": "active" \| "frozen" \| "closed"}`; follows the lifecycle above |
-| GET | `/summary` | Counts of instructions (by kind and status) and accounts (by status), completed volume per kind and currency, and files written; used by the hub |
-| GET | `/settlement` | Pending per rail and the latest batches. **All `/settlement` endpoints need `Authorization: Bearer $SETTLEMENT_TOKEN`** (401 otherwise) |
-| POST | `/settlement/batches` | `{"rail": "ach"}`: claim pending instructions; returns them with sealed numbers |
-| POST | `/settlement/batches/{id}/written` | `{"file_name", "file_sha256"}` |
-| POST | `/settlement/batches/{id}/release` | `{"error"}`: its instructions go back to pending |
+Token column: **app** = `APP_TOKEN`, **settlement** = `SETTLEMENT_TOKEN`, **none** = open.
+Without the right one: 401 (none or unknown) or 403 (the other token).
+
+| Method | Path | Token | What |
+|---|---|---|---|
+| GET | `/health` | none | Process is up (liveness and readiness probes) |
+| GET | `/health/db` | none | 200 if the database answers, 503 if not |
+| GET | `/status` | none | Broker identity plus a live database check (JSON; always 200) |
+| POST | `/instructions` | app | Create an instruction (body above); 201 |
+| GET | `/instructions` | app, settlement | List, newest first. Optional `?kind=`, `?status=`, `?limit=` (1–200, default 50) |
+| GET | `/instructions/{id}` | app, settlement | Fetch one |
+| PATCH | `/instructions/{id}` | app: cancel; settlement: results | `{"status": "cancelled"}` from `pending`; `"completed"` / `"failed"` from `submitted` |
+| POST | `/accounts` | app | Open an account `{"name", "currency", "details": {"kind", …}}`; 201, or 409 if it's already open |
+| GET | `/accounts` | app | List, newest first. Optional `?status=`, `?limit=` (1–200, default 50) |
+| GET | `/accounts/{id}` | app | Fetch one |
+| PATCH | `/accounts/{id}` | app | `{"status": "active" \| "frozen" \| "closed"}`; follows the lifecycle above |
+| GET | `/summary` | app | Counts of instructions (by kind and status) and accounts (by status), completed volume per kind and currency, and files written; used by the hub |
+| GET | `/settlement` | settlement | Pending per rail and the latest batches |
+| POST | `/settlement/batches` | settlement | `{"rail": "ach"}`: claim pending instructions; returns them with sealed numbers |
+| POST | `/settlement/batches/{id}/written` | settlement | `{"file_name", "file_sha256"}` |
+| POST | `/settlement/batches/{id}/release` | settlement | `{"error"}`: its instructions go back to pending |
 
 **Payments app** (http://payments.localhost) and **Transfers app** (http://transfers.localhost)
 
@@ -336,7 +374,7 @@ Same pages; `{kind}` is `payments` or `transfers`.
 |---|---|---|
 | GET | `/` | List (`?status=pending` etc.) and the new-instruction form |
 | POST | `/{kind}` | Create one, then redirect to the list |
-| POST | `/{kind}/{id}/status` | Cancel a pending one, or complete / fail a submitted one, then redirect |
+| POST | `/{kind}/{id}/status` | Cancel a pending one, then redirect (bank results are recorded in the Settlement app) |
 
 **Money hub** (http://money.localhost)
 
@@ -360,14 +398,16 @@ other apps' `HUB_URL` sets where their header link points.
 
 | Method | Path | What |
 |---|---|---|
-| GET | `/` | Pending per rail, write buttons, and the latest batches |
+| GET | `/` | Pending per rail, write buttons, instructions awaiting the bank, and the latest batches |
 | POST | `/files` | `rail=ach` etc.: write that rail's file, then redirect |
+| POST | `/results/{id}` | `status=completed` or `failed`: record the bank's answer, then redirect |
 
-**Every web app** (port 3000 in the container)
+**Every web app** (port 3000 in the container). Every page above needs the sign-in, and
+every `POST` must come from the app's own pages; these two are the only open paths:
 
 | Method | Path | What |
 |---|---|---|
-| GET | `/connectivity` | Connectivity page |
-| GET | `/status` | The same check as JSON |
-| GET | `/health` | Process is up |
-| GET | `/static/style.css` | Stylesheet (compiled into the binary) |
+| GET | `/connectivity` | Connectivity page (sign-in) |
+| GET | `/status` | The same check as JSON (sign-in) |
+| GET | `/health` | Process is up (open) |
+| GET | `/static/style.css` | Stylesheet, compiled into the binary (open) |

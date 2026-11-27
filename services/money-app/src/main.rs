@@ -14,6 +14,7 @@ static APP: AppInfo = AppInfo {
         label: "Overview",
         href: "/",
     }],
+    uses_app_token: true,
 };
 
 #[tokio::main]

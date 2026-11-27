@@ -7,20 +7,24 @@
 //! | GET    | `/instructions/{id}` | Fetch one                                        |
 //! | PATCH  | `/instructions/{id}` | Cancel a pending one; complete / fail a submitted one |
 //!
+//! Who may (see `auth.rs`): the web apps create, list and cancel; the Settlement app
+//! lists, and records the bank's result (completed / failed). Nobody else.
+//!
 //! There's deliberately no DELETE: financial records are cancelled, never removed.
 //!
 //! The accounts are checked when an instruction is created, which also decides its rail
 //! (see `account_checks.rs`), and again when the Settlement app writes its file
-//! (`settlement.rs`). Only the Settlement app makes an instruction `submitted`; after
-//! that, Complete / Fail record the bank's result.
+//! (`settlement.rs`). Only the Settlement app makes an instruction `submitted`, and only
+//! it records the bank's result after that.
 
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::{
         Path, Query, State,
         rejection::{JsonRejection, QueryRejection},
     },
     http::StatusCode,
+    middleware,
     routing::get,
 };
 use chrono::{DateTime, Utc};
@@ -33,6 +37,7 @@ use sqlx::PgConnection;
 use crate::{
     AppState,
     account_checks::{self, Parties},
+    auth::{self, Caller},
     error::AppError,
     settlement,
 };
@@ -40,10 +45,11 @@ use crate::{
 const DEFAULT_LIMIT: i64 = 50;
 const MAX_LIMIT: i64 = 200;
 
-pub fn routes() -> Router<AppState> {
+pub fn routes(state: AppState) -> Router<AppState> {
     Router::new()
         .route("/instructions", get(list).post(create))
         .route("/instructions/{id}", get(fetch).patch(change_status))
+        .route_layer(middleware::from_fn_with_state(state, auth::any_caller))
 }
 
 /// A row as stored: kind, status and rail are TEXT, parsed into enums by
@@ -93,8 +99,10 @@ fn body<T>(payload: Result<Json<T>, JsonRejection>) -> Result<T, AppError> {
 
 async fn create(
     State(s): State<AppState>,
+    Extension(caller): Extension<Caller>,
     payload: Result<Json<NewInstruction>, JsonRejection>,
 ) -> Result<(StatusCode, Json<Instruction>), AppError> {
+    caller.require(Caller::App, "create instructions")?;
     let new = body(payload)?.normalized().map_err(AppError::BadRequest)?;
 
     // Check the accounts and insert in one transaction, so the accounts can't change in between.
@@ -190,15 +198,23 @@ async fn fetch(
 /// the time the bank replies.
 async fn change_status(
     State(s): State<AppState>,
+    Extension(caller): Extension<Caller>,
     Path(id): Path<i64>,
     payload: Result<Json<StatusChange>, JsonRejection>,
 ) -> Result<Json<Instruction>, AppError> {
     let next = body(payload)?.status;
-    if next == InstructionStatus::Submitted || next == InstructionStatus::Pending {
-        return Err(AppError::BadRequest(
-            "status can only be changed to cancelled, completed or failed; instructions become submitted when the Settlement app sends their file"
-                .into(),
-        ));
+    match next {
+        InstructionStatus::Submitted | InstructionStatus::Pending => {
+            return Err(AppError::BadRequest(
+                "status can only be changed to cancelled, completed or failed; instructions become submitted when the Settlement app sends their file"
+                    .into(),
+            ));
+        }
+        // The bank's answer arrives where the file went: the Settlement app.
+        InstructionStatus::Completed | InstructionStatus::Failed => {
+            caller.require(Caller::Settlement, "record a bank result")?
+        }
+        InstructionStatus::Cancelled => caller.require(Caller::App, "cancel instructions")?,
     }
 
     let mut tx = s.db.begin().await?;

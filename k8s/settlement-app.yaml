@@ -65,6 +65,8 @@ spec:
               valueFrom: { secretKeyRef: { name: settlement-keys, key: SEAL_PRIVATE_KEY } }
             - name: SETTLEMENT_TOKEN
               valueFrom: { secretKeyRef: { name: settlement-keys, key: SETTLEMENT_TOKEN } }
+            - name: WEB_PASSWORD
+              valueFrom: { secretKeyRef: { name: settlement-keys, key: WEB_PASSWORD } }
           ports:
             - name: http
               containerPort: 3000

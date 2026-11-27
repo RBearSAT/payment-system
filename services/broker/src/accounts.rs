@@ -7,6 +7,8 @@
 //! | GET    | `/accounts/{id}` | Fetch one                                              |
 //! | PATCH  | `/accounts/{id}` | Change status: `{"status": "frozen"}` etc.             |
 //!
+//! Only the web apps may use these (`APP_TOKEN`; see `auth.rs`).
+//!
 //! There's deliberately no DELETE: accounts are closed, never removed.
 //!
 //! Opening an account is the only time a full number reaches the Broker. It's
@@ -21,13 +23,14 @@ use axum::{
         rejection::{JsonRejection, QueryRejection},
     },
     http::StatusCode,
+    middleware,
     routing::get,
 };
 use chrono::{DateTime, Utc};
 use common::accounts::{Account, AccountDetails, AccountStatus, AccountStatusChange, NewAccount};
 use serde::Deserialize;
 
-use crate::{AppState, error::AppError};
+use crate::{AppState, auth, error::AppError};
 
 const DEFAULT_LIMIT: i64 = 50;
 const MAX_LIMIT: i64 = 200;
@@ -38,10 +41,11 @@ pub const PUBLIC_COLUMNS: &str = "id, account_ref, name, currency, status, kind,
     routing_number, account_type, sort_code, bic, country, card_brand, card_exp_month, \
     card_exp_year, number_masked, created_at, updated_at";
 
-pub fn routes() -> Router<AppState> {
+pub fn routes(state: AppState) -> Router<AppState> {
     Router::new()
         .route("/accounts", get(list).post(create))
         .route("/accounts/{id}", get(fetch).patch(change_status))
+        .route_layer(middleware::from_fn_with_state(state, auth::apps_only))
 }
 
 /// A row as stored (without the sealed number): enums are TEXT, parsed by `into_account`.

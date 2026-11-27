@@ -1,10 +1,11 @@
-//! Calls to the Broker's settlement endpoints, with the settlement token.
+//! Calls to the Broker with the settlement token: its settlement endpoints, and the
+//! instruction calls only this app may make (recording the bank's result).
 
 use std::time::Duration;
 
 use common::{
     broker::BrokerError,
-    instructions::Rail,
+    instructions::{Instruction, InstructionStatus, Rail, StatusChange},
     settlement::{AUTH_SCHEME, Batch, BatchReleased, BatchWritten, Claim, ClaimRequest, Overview},
 };
 use reqwest::{RequestBuilder, StatusCode, header::AUTHORIZATION};
@@ -75,6 +76,29 @@ impl SettlementClient {
         .await
     }
 
+    /// Instructions waiting for the bank's answer (newest first, up to 200).
+    pub async fn submitted(&self) -> Result<Vec<Instruction>, BrokerError> {
+        self.send(
+            self.http
+                .get(self.url("/instructions?status=submitted&limit=200")),
+        )
+        .await
+    }
+
+    /// Record the bank's answer: `completed` or `failed`. Only this app may.
+    pub async fn record_result(
+        &self,
+        id: i64,
+        status: InstructionStatus,
+    ) -> Result<Instruction, BrokerError> {
+        self.send(
+            self.http
+                .patch(self.url(&format!("/instructions/{id}")))
+                .json(&StatusChange { status }),
+        )
+        .await
+    }
+
     fn url(&self, path: &str) -> String {
         format!("{}{}", self.base_url, path)
     }
@@ -98,7 +122,9 @@ impl SettlementClient {
             .map(|b| b.error)
             .unwrap_or_else(|_| status.to_string());
         Err(match status {
-            StatusCode::BAD_REQUEST | StatusCode::CONFLICT => BrokerError::Rejected(message),
+            StatusCode::BAD_REQUEST | StatusCode::CONFLICT | StatusCode::FORBIDDEN => {
+                BrokerError::Rejected(message)
+            }
             StatusCode::NOT_FOUND => BrokerError::NotFound,
             StatusCode::UNAUTHORIZED => BrokerError::Unavailable(
                 "the Broker refused the settlement token: SETTLEMENT_TOKEN must match on both"

@@ -1,13 +1,15 @@
 //! `GET /summary`: headline numbers for the Money hub, counted in the database rather
-//! than by fetching every record.
+//! than by fetching every record. Web apps only (`APP_TOKEN`).
 
-use axum::{Json, Router, extract::State, routing::get};
+use axum::{Json, Router, extract::State, middleware, routing::get};
 use common::broker::{AccountCount, CompletedVolume, InstructionCount, Summary};
 
-use crate::{AppState, error::AppError};
+use crate::{AppState, auth, error::AppError};
 
-pub fn routes() -> Router<AppState> {
-    Router::new().route("/summary", get(summary))
+pub fn routes(state: AppState) -> Router<AppState> {
+    Router::new()
+        .route("/summary", get(summary))
+        .route_layer(middleware::from_fn_with_state(state, auth::apps_only))
 }
 
 async fn summary(State(s): State<AppState>) -> Result<Json<Summary>, AppError> {

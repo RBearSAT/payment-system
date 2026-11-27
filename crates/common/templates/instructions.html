@@ -75,16 +75,14 @@
               <td class="num nowrap"><strong>{{ p.amount }}</strong> {{ p.currency }}</td>
               <td><span class="status status-{{ p.status }}">{{ p.status }}</span></td>
               <td class="row-actions">
-                {% if p.can_cancel || p.can_settle %}
+                {% if p.can_cancel %}
                   <form method="post" action="/{{ pages.slug }}/{{ p.id }}/status">
                     <input type="hidden" name="filter" value="{% if let Some(s) = filter %}{{ s }}{% endif %}">
-                    {# Submitted: its file has gone to the bank. These stand in for the bank's reply. #}
-                    {% if p.can_settle %}
-                      <button name="status" value="completed" class="small" title="The bank confirmed it">Complete</button>
-                      <button name="status" value="failed" class="small secondary" title="The bank rejected it">Fail</button>
-                    {% endif %}
-                    {% if p.can_cancel %}<button name="status" value="cancelled" class="small secondary">Cancel</button>{% endif %}
+                    <button name="status" value="cancelled" class="small secondary">Cancel</button>
                   </form>
+                {% else if p.awaiting_bank %}
+                  {# Its file has gone to the bank; the answer is recorded in the Settlement app. #}
+                  <span class="muted">Awaiting the bank</span>
                 {% endif %}
               </td>
             </tr>
