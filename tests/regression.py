@@ -826,8 +826,18 @@ def access_tests(R):
     check("an unknown token (401)", s == 401)
     s, _, _, _ = req(P["broker"], "GET", "/instructions", headers={"authorization": f"Bearer{APP_TOKEN}"})
     check("'Bearer' without a space (401)", s == 401)
-    for path in ("/health", "/health/db", "/status"):
+    for path in ("/health", "/health/db"):
         check(f"{path} stays open", broker("GET", path, anon=True)[0] == 200)
+    s, js, _, _ = broker("GET", "/status", anon=True)
+    check("/status without a token (401)", s == 401, str(s))
+    check("... and says nothing about the Broker", "hostname" not in str(js) and "database" not in str(js), str(js))
+    s, js, _, _ = broker("GET", "/status")
+    check("/status with APP_TOKEN", s == 200 and js["database"]["connected"], str(s))
+    s, js, _, _ = broker("GET", "/status", auth=True)
+    check("/status with SETTLEMENT_TOKEN", s == 200 and js["database"]["connected"], str(s))
+    s, js, _, _ = req(P["settlement"], "GET", "/status")
+    check("the Settlement app's connectivity check reaches the Broker",
+          s == 200 and js["broker"]["reachable"] and js["broker"]["status"]["database"]["connected"], str(js)[:200])
     s, _, _, _ = broker("POST", "/accounts", {"name": "Nobody", "details": {"kind": "us_bank"}}, anon=True)
     check("opening an account without a token (401)", s == 401)
     s, _, _, _ = broker("GET", "/accounts", auth=True)

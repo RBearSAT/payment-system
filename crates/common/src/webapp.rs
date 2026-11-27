@@ -53,9 +53,9 @@ pub struct AppInfo {
     pub description: &'static str,
     /// The app's own header links ("Connectivity" is always added after them).
     pub nav: &'static [NavLink],
-    /// Whether the app calls the Broker's instruction and account API, and so needs
-    /// `APP_TOKEN`. The Settlement app doesn't: it has its own token.
-    pub uses_app_token: bool,
+    /// The setting holding this app's Broker token, sent on every call (including the
+    /// connectivity check): `APP_TOKEN` for most apps, `SETTLEMENT_TOKEN` for Settlement.
+    pub broker_token: &'static str,
 }
 
 pub struct NavLink {
@@ -93,14 +93,13 @@ pub async fn run(app: &'static AppInfo, pages: Router<AppContext>) -> anyhow::Re
         HUB_URL.set(url).ok();
     }
     let login = Arc::new(Login::from_env()?);
-    let token = if app.uses_app_token {
-        let token = env::var("APP_TOKEN").map_err(|_| {
-            anyhow::anyhow!("APP_TOKEN must be set (generate keys with `settlement-app keygen`)")
-        })?;
-        Some(Zeroizing::new(token.trim().to_string()))
-    } else {
-        None
-    };
+    let token = env::var(app.broker_token).map_err(|_| {
+        anyhow::anyhow!(
+            "{} must be set (generate keys with `settlement-app keygen`)",
+            app.broker_token
+        )
+    })?;
+    let token = Some(Zeroizing::new(token.trim().to_string()));
 
     // In Kubernetes and Compose this is http://broker:8080 (the service name).
     let broker_url = env::var("BROKER_URL").unwrap_or_else(|_| "http://localhost:8080".into());
