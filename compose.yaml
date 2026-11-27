@@ -16,7 +16,16 @@
 
 x-ca: &ca ./certs/ca.crt:/certs/ca.crt:ro
 
+# Every app container: never root (the image's user 10001), a read-only filesystem, no
+# Linux capabilities, no way to gain privileges, and a memory ceiling.
+x-hardened: &hardened
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  mem_limit: 128m
+
 x-app: &web-app
+  <<: *hardened
   restart: unless-stopped
   environment:
     BROKER_URL: https://broker:8080
@@ -34,6 +43,7 @@ x-app: &web-app
 
 services:
   money-app:
+    <<: *hardened
     build: { context: ., args: { SERVICE: money-app } }
     image: paysys-money-app:latest
     restart: unless-stopped
@@ -79,6 +89,7 @@ services:
 
   # The only holder of the private key; writes transaction files to its own volume.
   settlement-app:
+    <<: *hardened
     build: { context: ., args: { SERVICE: settlement-app } }
     image: paysys-settlement-app:latest
     restart: unless-stopped
@@ -102,9 +113,11 @@ services:
       - broker
 
   broker:
+    <<: *hardened
     build: { context: ., args: { SERVICE: broker } }
     image: paysys-broker:latest
     restart: unless-stopped
+    mem_limit: 256m
     environment:
       DATABASE_URL: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}?sslmode=verify-full&sslrootcert=/certs/ca.crt
       TLS_CERT: /certs/broker.crt
@@ -125,8 +138,17 @@ services:
         condition: service_healthy
 
   db:
-    image: postgres:17
+    # Pinned by digest (see k8s/db.yaml for how to upgrade).
+    image: postgres:17@sha256:223efeb196329b55b3b9a13db144956411dbc18e727e59f681c3e0aede6475cf
     restart: unless-stopped
+    # As the image's postgres user, read-only, with no capabilities: start-postgres.sh
+    # copies the key to /tmp, and the socket goes to /var/run/postgresql (both in memory).
+    user: "999:999"
+    read_only: true
+    tmpfs: [/tmp, /var/run/postgresql]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 512m
     # Installs the TLS key where Postgres accepts it, then starts as usual.
     entrypoint: ["sh", "/etc/postgresql-custom/start-postgres.sh"]
     environment:

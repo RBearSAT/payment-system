@@ -43,6 +43,8 @@ WORK = ""  # a temporary directory, set in main()
 DB_PORT = int(os.environ.get("REGRESSION_DB_PORT", "55433"))
 DB_CONTAINER = f"paysys-regression-{os.getpid()}"
 DB_URL = ""  # set in main(): TLS, verified against our CA
+# The same Postgres image Compose and Kubernetes run (pinned by digest in k8s/db.yaml).
+PG_IMAGE = "postgres:17@sha256:223efeb196329b55b3b9a13db144956411dbc18e727e59f681c3e0aede6475cf"
 CERTS = ""   # certgen output, set in main()
 # Card expiry dates are relative to today (the Broker checks against the UTC date).
 TODAY = datetime.datetime.now(datetime.timezone.utc).date()
@@ -1088,7 +1090,7 @@ def start_db():
                     "-v", f"{os.path.join(CERTS, 'db.key')}:/certs/db.key:ro",
                     "-v", f"{pg}:/etc/postgresql-custom:ro",
                     "--entrypoint", "sh",
-                    "-p", f"{DB_PORT}:5432", "postgres:16", "/etc/postgresql-custom/start-postgres.sh"],
+                    "-p", f"{DB_PORT}:5432", PG_IMAGE, "/etc/postgresql-custom/start-postgres.sh"],
                    check=True, stdout=subprocess.DEVNULL)
     for _ in range(60):
         # Query over TCP (with TLS and the password: that's all pg_hba.conf allows): the

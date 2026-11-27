@@ -240,6 +240,21 @@ sensible for `cargo run`) it serves plain HTTP, and the apps log a warning when
 > aren't affected (their traffic stays inside Rancher's VM). Run the regression test in
 > CI, or in a Linux container; or use plain HTTP for a quick local `cargo run`.
 
+### Containers
+
+Every container runs as an unprivileged user (the services as 10001, Postgres as 999),
+with a read-only root filesystem, no Linux capabilities, no way to gain privileges, the
+runtime's default seccomp filter and a memory limit. Pods get no Kubernetes API token.
+The `payment-system` namespace **enforces** Kubernetes' `restricted` Pod Security
+standard, so a pod that breaks these rules is refused rather than started. Compose
+applies the same rules (`x-hardened` in `compose.yaml`).
+
+Third-party images (Rust and Debian in the `Dockerfile`, Postgres) are pinned by digest:
+a rebuild uses exactly what was tested. To upgrade one, pull the new tag and replace the
+digest (the comments next to each say how). The services' own images are built locally
+(`docker compose build`) and run with `imagePullPolicy: Never`, so they're never pulled
+from anywhere.
+
 ## Run on Kubernetes (Rancher Desktop)
 
 ```bash
@@ -305,9 +320,9 @@ the Broker only the public key and the Settlement app only the private key, and 
 Postgres on a network of its own that only the Broker joins (`data`, with no way out).
 
 > **Linux hosts:** `certgen` writes the keys owner-only (0600), but the Broker runs as
-> user 10001 in its container. Give it `certs/broker.key`
-> (`sudo chown 10001 certs/broker.key`) before `docker compose up`. (Windows and macOS
-> bind mounts don't enforce this; Postgres' key is copied into place for it.)
+> user 10001 and Postgres as 999 in their containers. Give them their keys before
+> `docker compose up`: `sudo chown 10001 certs/broker.key && sudo chown 999 certs/db.key`.
+> (Windows and macOS bind mounts don't enforce this.)
 
 ## Run a service with `cargo run`
 

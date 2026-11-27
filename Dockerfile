@@ -2,8 +2,13 @@
 #   docker build --build-arg SERVICE=broker -t paysys-broker .
 # (compose.yaml does this for all of them.)
 
+# Base images are pinned by digest, so a rebuild uses exactly the images that were
+# tested. To upgrade: pull the new tag, take its digest
+# (docker image inspect --format '{{index .RepoDigests 0}}' rust:1.97-bookworm) and
+# change it here.
+
 # ---- Build stage: full Rust toolchain ----
-FROM rust:1.97-bookworm AS build
+FROM rust:1.97-bookworm@sha256:0e2bcaef56d041a486784e54104a81aebe0da44bd03019bd70bc0401e42e4a97 AS build
 ARG SERVICE
 WORKDIR /src
 COPY . .
@@ -17,10 +22,13 @@ RUN --mount=type=cache,id=paysys-cargo-registry,target=/usr/local/cargo/registry
     && cp "target/release/${SERVICE}" /usr/local/bin/service
 
 # ---- Runtime stage: small image with just the binary ----
-FROM debian:bookworm-slim
-# /outbox is the Settlement app's outbox; a fresh volume mounted there takes this ownership.
-RUN useradd --system --uid 10001 app \
-    && mkdir /outbox && chown app /outbox && chmod 700 /outbox
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
+# The services never run as root. /outbox is the Settlement app's outbox; a fresh volume
+# mounted there takes this ownership.
+RUN groupadd --system --gid 10001 app \
+    && useradd --system --uid 10001 --gid 10001 --no-create-home --shell /usr/sbin/nologin app \
+    && mkdir /outbox && chown 10001:10001 /outbox && chmod 700 /outbox
 COPY --from=build /usr/local/bin/service /usr/local/bin/service
-USER app
+# Numeric, so Kubernetes' runAsNonRoot can check it without looking the name up.
+USER 10001:10001
 CMD ["service"]
