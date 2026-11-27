@@ -1,12 +1,26 @@
-# Each web app gets its own host name on Rancher Desktop's Traefik (port 80).
+# Each web app gets its own host name on Rancher Desktop's Traefik, over HTTPS only
+# (port 443; plain HTTP on port 80 isn't routed, so the sign-in never crosses unencrypted).
+# The certificate (web-tls) is from `settlement-app certgen`; trust its ca.crt in your
+# browser, or accept the warning once per host.
 # *.localhost always points at your own machine, so no hosts-file edits are needed.
 # The Broker and database are deliberately not exposed.
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
   name: web-apps
+  annotations:
+    traefik.ingress.kubernetes.io/router.entrypoints: websecure
+    traefik.ingress.kubernetes.io/router.tls: "true"
 spec:
   ingressClassName: traefik
+  tls:
+    - secretName: web-tls
+      hosts:
+        - money.localhost
+        - payments.localhost
+        - transfers.localhost
+        - accounts.localhost
+        - settlement.localhost
   rules:
     - host: money.localhost
       http:

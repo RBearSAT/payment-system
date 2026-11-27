@@ -1,5 +1,6 @@
 # Payment Broker: the API in front of the database. Internal only (no Ingress);
-# the web apps reach it at http://broker:8080.
+# the web apps reach it at https://broker:8080 (its certificate is in broker-tls, signed
+# by the CA in internal-ca). It connects to Postgres with TLS too (sslmode=verify-full).
 apiVersion: v1
 kind: Service
 metadata:
@@ -44,7 +45,12 @@ spec:
               valueFrom: { secretKeyRef: { name: db-credentials, key: POSTGRES_DB } }
             # $(VAR) is filled in by Kubernetes from the variables above.
             - name: DATABASE_URL
-              value: postgres://$(POSTGRES_USER):$(POSTGRES_PASSWORD)@db:5432/$(POSTGRES_DB)
+              value: postgres://$(POSTGRES_USER):$(POSTGRES_PASSWORD)@db:5432/$(POSTGRES_DB)?sslmode=verify-full&sslrootcert=/certs/ca.crt
+            # Serve HTTPS only.
+            - name: TLS_CERT
+              value: /certs/broker.crt
+            - name: TLS_KEY
+              value: /certs/broker.key
             - name: RUST_LOG
               value: info
             # Seals account numbers (public key only), spots duplicates, and tells callers
@@ -63,11 +69,23 @@ spec:
           # Ready = the process is up. A database outage is reported by /status rather
           # than by pulling the Broker out of service, so the web apps can show which
           # hop is broken. (/health/db exists if you want readiness to include the DB.)
+          volumeMounts:
+            - name: certs
+              mountPath: /certs
+              readOnly: true
+          # The kubelet doesn't check the certificate; it only needs HTTPS.
           readinessProbe:
-            httpGet: { path: /health, port: http }
+            httpGet: { path: /health, port: http, scheme: HTTPS }
             periodSeconds: 10
           livenessProbe:
-            httpGet: { path: /health, port: http }
+            httpGet: { path: /health, port: http, scheme: HTTPS }
             periodSeconds: 20
           resources:
             requests: { cpu: 50m, memory: 32Mi }
+      volumes:
+        # Its own certificate and key, and the CA (to check Postgres'), in one folder.
+        - name: certs
+          projected:
+            sources:
+              - secret: { name: broker-tls }
+              - configMap: { name: internal-ca }

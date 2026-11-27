@@ -51,9 +51,11 @@ spec:
           imagePullPolicy: Never
           env:
             - name: BROKER_URL
-              value: http://broker:8080
+              value: https://broker:8080
+            - name: BROKER_CA
+              value: /certs/ca.crt
             - name: HUB_URL
-              value: http://money.localhost
+              value: https://money.localhost
             - name: OUTBOX_DIR
               value: /outbox
             # Our details at each scheme (test values; see services/settlement-app/src/main.rs).
@@ -73,6 +75,10 @@ spec:
           volumeMounts:
             - name: outbox
               mountPath: /outbox
+            # The private CA, to check the Broker's certificate.
+            - name: internal-ca
+              mountPath: /certs
+              readOnly: true
           readinessProbe:
             httpGet: { path: /health, port: http }
             periodSeconds: 10
@@ -85,3 +91,6 @@ spec:
         - name: outbox
           persistentVolumeClaim:
             claimName: settlement-outbox
+        - name: internal-ca
+          configMap:
+            name: internal-ca

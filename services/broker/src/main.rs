@@ -87,6 +87,16 @@ async fn main() -> anyhow::Result<()> {
     server::init_tracing();
 
     let database_url = env::var("DATABASE_URL").expect("DATABASE_URL must be set");
+    // Postgres only takes TLS connections (see db/pg_hba.conf); verify-full also checks
+    // it's really our database (the certificate from `settlement-app certgen`).
+    if !database_url
+        .to_ascii_lowercase()
+        .contains("sslmode=verify-full")
+    {
+        tracing::warn!(
+            "DATABASE_URL doesn't set sslmode=verify-full: the database's certificate isn't checked"
+        );
+    }
     let keys = Arc::new(Keys::from_env()?);
     let options = PgConnectOptions::from_str(&database_url)?;
     let db_target = format!(

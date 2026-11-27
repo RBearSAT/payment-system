@@ -7,8 +7,10 @@
 //! settlement calls carry `SETTLEMENT_TOKEN`. Its pages are in `pages.rs`, the file
 //! formats in `files/`, and finished files go to the outbox (`OUTBOX_DIR`).
 //!
-//! `settlement-app keygen` prints a fresh set of keys for the Broker and this app.
+//! `settlement-app keygen` prints a fresh set of keys for the Broker and this app, and
+//! `settlement-app certgen <dir>` writes the TLS certificates (see `certgen.rs`).
 
+mod certgen;
 mod client;
 mod files;
 mod outbox;
@@ -34,9 +36,18 @@ static APP: AppInfo = AppInfo {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    if env::args().nth(1).as_deref() == Some("keygen") {
-        print_keys();
-        return Ok(());
+    match env::args().nth(1).as_deref() {
+        Some("keygen") => {
+            print_keys();
+            return Ok(());
+        }
+        Some("certgen") => {
+            let dir = env::args()
+                .nth(2)
+                .ok_or_else(|| anyhow::anyhow!("usage: settlement-app certgen <folder>"))?;
+            return certgen::run(std::path::Path::new(&dir));
+        }
+        _ => {}
     }
 
     let secret = |name: &str| {

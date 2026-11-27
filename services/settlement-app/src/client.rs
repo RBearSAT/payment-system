@@ -28,9 +28,7 @@ impl SettlementClient {
     pub fn new(base_url: &str, token: Zeroizing<String>) -> anyhow::Result<Self> {
         Ok(Self {
             // Claims can carry up to 500 instructions: allow more time than page calls.
-            http: reqwest::Client::builder()
-                .timeout(Duration::from_secs(15))
-                .build()?,
+            http: common::broker::broker_http_client(base_url, Duration::from_secs(15))?,
             base_url: base_url.trim_end_matches('/').to_string(),
             token: std::sync::Arc::new(token),
         })

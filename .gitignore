@@ -5,3 +5,5 @@ k8s/broker-keys.env
 k8s/settlement-keys.env
 k8s/web-keys.env
 .idea/
+certs/
+k8s/certs/

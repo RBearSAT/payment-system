@@ -1,7 +1,7 @@
 # Payment System
 
 A Payment Broker in front of a Postgres database, used by four web apps, with a hub page
-(**Money**, http://money.localhost) that links them all:
+(**Money**, https://money.localhost) that links them all:
 
 ```
                  ┌────────────────┐
@@ -29,7 +29,7 @@ A Payment Broker in front of a Postgres database, used by four web apps, with a 
 
 All of it is Rust (axum, sqlx, askama) in one Cargo workspace.
 
-**Start at Money** (http://money.localhost). It has a card for Payments, Transfers,
+**Start at Money** (https://money.localhost). It has a card for Payments, Transfers,
 Accounts and Settlement, each with an up/down indicator, headline numbers (instruction
 counts and completed volume per currency, account counts by status, or files written) and
 a link to open it, plus the Broker and database status. Every app's "Payment System" header link leads back to it. If
@@ -90,17 +90,18 @@ Every instruction moves money from a **debtor** account (money comes from) to a
   Broker starts.
 
 ```bash
-# Every call needs a token: APP_TOKEN as a web app, SETTLEMENT_TOKEN as the Settlement app.
-APP="authorization: Bearer $APP_TOKEN"
+# The Broker speaks HTTPS with a certificate from our own CA (see TLS below), and every
+# call needs a token: APP_TOKEN as a web app, SETTLEMENT_TOKEN as the Settlement app.
+B=https://localhost:8080; CA="--cacert certs/ca.crt"; APP="authorization: Bearer $APP_TOKEN"
 # Create
-curl -X POST localhost:8080/instructions -H "$APP" -H 'content-type: application/json' -d '{
+curl $CA -X POST $B/instructions -H "$APP" -H 'content-type: application/json' -d '{
   "kind": "payment", "amount_minor": 12550, "currency": "USD",
   "debtor_account": "ACC-00001001", "creditor_account": "ACC-00001002", "reference": "Invoice 42"
 }'
 # List (newest first; all filters optional)
-curl -H "$APP" 'localhost:8080/instructions?kind=payment&status=pending&limit=20'
+curl $CA -H "$APP" "$B/instructions?kind=payment&status=pending&limit=20"
 # Once Settlement has written its file: record the bank's answer (Settlement token only)
-curl -X PATCH localhost:8080/instructions/1 -H "authorization: Bearer $SETTLEMENT_TOKEN" \
+curl $CA -X PATCH $B/instructions/1 -H "authorization: Bearer $SETTLEMENT_TOKEN" \
   -H 'content-type: application/json' -d '{"status": "completed"}'
 ```
 
@@ -141,19 +142,19 @@ it. References are unique but can have gaps (a refused open still uses one up).
   by the migrations in `services/broker/migrations/`.
 
 ```bash
-curl -X POST localhost:8080/accounts -H 'content-type: application/json' -d '{"name": "Jane Doe",
+curl $CA -X POST $B/accounts -H "$APP" -H 'content-type: application/json' -d '{"name": "Jane Doe",
   "details": {"kind": "us_bank", "routing_number": "021000021", "account_number": "123456789", "account_type": "checking"}}'
 # Other kinds' details:
 #   {"kind": "uk_bank", "sort_code": "12-34-56", "account_number": "31415926"}
 #   {"kind": "eu_bank", "iban": "DE89 3704 0044 0532 0130 00", "bic": "COBADEFFXXX"}
 #   {"kind": "card", "card_number": "4242 4242 4242 4242", "exp_month": 12, "exp_year": 2030}  (+ "currency")
-curl 'localhost:8080/accounts?status=active'
-curl -X PATCH localhost:8080/accounts/1 -H 'content-type: application/json' -d '{"status": "frozen"}'
+curl $CA -H "$APP" "$B/accounts?status=active"
+curl $CA -X PATCH $B/accounts/1 -H "$APP" -H 'content-type: application/json' -d '{"status": "frozen"}'
 ```
 
 ## Settlement (transaction files)
 
-The Settlement app (http://settlement.localhost) shows how many instructions are pending
+The Settlement app (https://settlement.localhost) shows how many instructions are pending
 on each rail. **Write … file** then:
 
 1. claims them from the Broker, which re-checks their accounts and moves them to
@@ -209,16 +210,44 @@ private key means the stored numbers can't be decrypted again: keep a copy safe.
 - Anything else that can reach the Broker gets 401; only `/health`, `/health/db` and
   `/status` answer without a token. Rules: `services/broker/src/auth.rs`.
 
-The traffic between the services is plain HTTP, so on a shared network the tokens and the
-sign-in can be read off the wire: put TLS in front (the Ingress, or a service mesh) before
-running this anywhere but your own machine.
+### TLS
+
+```bash
+cargo run -p settlement-app -- certgen certs        # Compose and `cargo run`
+cargo run -p settlement-app -- certgen k8s/certs    # Kubernetes (its own CA)
+```
+
+writes a private CA (`ca.crt`; its key is thrown away) and certificates signed by it
+(`*.key` are secrets; both folders are git-ignored and kept out of Docker builds). They
+last two years: to renew, or if a key leaks, run `certgen` into an empty folder and
+replace every file. Where each one is used:
+
+| Hop | Protection |
+|---|---|
+| apps → Broker | HTTPS (`broker.crt`). The apps trust only `ca.crt` (`BROKER_CA`) and check the name, so they can't be pointed at an impostor; there's no plain-HTTP fallback. This hop carries the tokens, sealed numbers, and full numbers while an account is opened |
+| Broker → Postgres | `sslmode=verify-full` against `ca.crt` (`db.crt`). Postgres refuses any network connection without TLS (`k8s/postgres/pg_hba.conf`) |
+| browser → Ingress (Kubernetes) | HTTPS only (`web.crt`); plain HTTP isn't routed. Trust `ca.crt` in your browser, or accept the warning once per host |
+| browser → app (Compose) | plain HTTP, but the ports are published on 127.0.0.1 only: it never leaves your machine |
+| Ingress → app, Money hub → app `/health` (Kubernetes) | plain HTTP inside the cluster |
+
+The Broker serves HTTPS whenever `TLS_CERT` and `TLS_KEY` are set; without them (only
+sensible for `cargo run`) it serves plain HTTP, and the apps log a warning when
+`BROKER_URL` isn't `https://`.
+
+> **On this laptop:** Norton's Web/Mail Shield intercepts TLS on `localhost` and re-signs
+> it with its own untrusted root, so **native** processes (`cargo run`,
+> `tests/regression.py` run directly) can't verify the Broker. Compose and Kubernetes
+> aren't affected (their traffic stays inside Rancher's VM). Run the regression test in
+> CI, or in a Linux container; or use plain HTTP for a quick local `cargo run`.
 
 ## Run on Kubernetes (Rancher Desktop)
 
 ```bash
 cp k8s/secrets.env.example k8s/secrets.env   # first time only; then set a password
-# First time only: generate keys and split them between the three files (see Keys above)
+# First time only: generate keys and split them between the three files (see Keys above),
+# and the certificates (see TLS above)
 cargo run -p settlement-app -- keygen
+cargo run -p settlement-app -- certgen k8s/certs
 cp k8s/broker-keys.env.example k8s/broker-keys.env          # paste the Broker section
 cp k8s/web-keys.env.example k8s/web-keys.env                # paste the web apps' section
 cp k8s/settlement-keys.env.example k8s/settlement-keys.env  # paste the Settlement section
@@ -229,7 +258,8 @@ kubectl -n payment-system get pods           # all seven should be Running
 
 > **Upgrading an existing cluster:** the Broker and web apps now need `APP_TOKEN` and
 > `WEB_PASSWORD`, and won't start without them. Run `keygen`, copy just those two values
-> into the three files above (keep your existing keys), and re-apply.
+> into the three files above (keep your existing keys), run
+> `certgen k8s/certs`, then rebuild and re-apply. The web apps move to `https://`.
 >
 > The migration that adds bank and card accounts
 > **deletes all existing accounts and instructions** and starts again (they had no bank
@@ -237,11 +267,11 @@ kubectl -n payment-system get pods           # all seven should be Running
 
 Then open:
 
-- http://money.localhost (the hub)
-- http://payments.localhost
-- http://transfers.localhost
-- http://accounts.localhost
-- http://settlement.localhost
+- https://money.localhost (the hub)
+- https://payments.localhost
+- https://transfers.localhost
+- https://accounts.localhost
+- https://settlement.localhost
 
 `*.localhost` always points at your own machine, so there's nothing to add to the hosts
 file. The Broker and database have no Ingress: they're reachable only inside the cluster.
@@ -265,25 +295,34 @@ kubectl delete -k k8s/                                     # remove it all, INCL
 
 ```bash
 cp .env.example .env    # then set a password, and paste the keys from `keygen`
+cargo run -p settlement-app -- certgen certs   # first time only (see TLS above)
 docker compose up -d --build
 ```
 
 The apps are then at http://localhost:8000 (Money hub), :8001 (payments), :8002 (transfers),
-:8003 (accounts) and :8004 (settlement). Compose gives the Broker only the public key and the
-Settlement app only the private key.
+:8003 (accounts) and :8004 (settlement), from this machine only (127.0.0.1). Compose gives
+the Broker only the public key and the Settlement app only the private key, and keeps
+Postgres on a network of its own that only the Broker joins (`data`, with no way out).
+
+> **Linux hosts:** `certgen` writes the keys owner-only (0600), but the Broker runs as
+> user 10001 in its container. Give it `certs/broker.key`
+> (`sudo chown 10001 certs/broker.key`) before `docker compose up`. (Windows and macOS
+> bind mounts don't enforce this; Postgres' key is copied into place for it.)
 
 ## Run a service with `cargo run`
 
 ```bash
 # Broker (needs a reachable Postgres, and SEAL_PUBLIC_KEY, FINGERPRINT_KEY,
-# SETTLEMENT_TOKEN, APP_TOKEN)
-DATABASE_URL=postgres://payments:PASSWORD@localhost:5432/payments cargo run -p broker
+# SETTLEMENT_TOKEN, APP_TOKEN; TLS_CERT / TLS_KEY for HTTPS)
+DATABASE_URL='postgres://payments:PASSWORD@localhost:5432/payments?sslmode=verify-full&sslrootcert=certs/ca.crt' \
+  TLS_CERT=certs/broker.crt TLS_KEY=certs/broker.key cargo run -p broker
 
 # Settlement app (needs SEAL_PRIVATE_KEY, SETTLEMENT_TOKEN, WEB_PASSWORD; writes to OUTBOX_DIR)
-OUTBOX_DIR=./outbox PORT=3004 cargo run -p settlement-app
+BROKER_URL=https://localhost:8080 BROKER_CA=certs/ca.crt OUTBOX_DIR=./outbox PORT=3004 \
+  cargo run -p settlement-app
 
 # A web app (needs APP_TOKEN and WEB_PASSWORD; Broker defaults to http://localhost:8080)
-PORT=3001 cargo run -p payment-app
+BROKER_URL=https://localhost:8080 BROKER_CA=certs/ca.crt PORT=3001 cargo run -p payment-app
 ```
 
 ## Tests
@@ -366,7 +405,7 @@ Without the right one: 401 (none or unknown) or 403 (the other token).
 | POST | `/settlement/batches/{id}/written` | settlement | `{"file_name", "file_sha256"}` |
 | POST | `/settlement/batches/{id}/release` | settlement | `{"error"}`: its instructions go back to pending |
 
-**Payments app** (http://payments.localhost) and **Transfers app** (http://transfers.localhost)
+**Payments app** (https://payments.localhost) and **Transfers app** (https://transfers.localhost)
 
 Same pages; `{kind}` is `payments` or `transfers`.
 
@@ -376,7 +415,7 @@ Same pages; `{kind}` is `payments` or `transfers`.
 | POST | `/{kind}` | Create one, then redirect to the list |
 | POST | `/{kind}/{id}/status` | Cancel a pending one, then redirect (bank results are recorded in the Settlement app) |
 
-**Money hub** (http://money.localhost)
+**Money hub** (https://money.localhost)
 
 | Method | Path | What |
 |---|---|---|
@@ -386,7 +425,7 @@ Settings: `PAYMENTS_URL` / `TRANSFERS_URL` / `ACCOUNTS_URL` / `SETTLEMENT_URL` (
 `PAYMENTS_INTERNAL_URL` etc. (where the hub checks `/health`); defaults suit Kubernetes. The
 other apps' `HUB_URL` sets where their header link points.
 
-**Accounts app** (http://accounts.localhost)
+**Accounts app** (https://accounts.localhost)
 
 | Method | Path | What |
 |---|---|---|
@@ -394,7 +433,7 @@ other apps' `HUB_URL` sets where their header link points.
 | POST | `/accounts` | Open an account, then redirect to the list |
 | POST | `/accounts/{id}/status` | Freeze / unfreeze / close, then redirect |
 
-**Settlement app** (http://settlement.localhost)
+**Settlement app** (https://settlement.localhost)
 
 | Method | Path | What |
 |---|---|---|

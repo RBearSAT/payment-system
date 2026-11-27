@@ -1,6 +1,8 @@
 # Postgres. A StatefulSet (not a Deployment) so it keeps the same storage volume
 # across restarts. The volume comes from Rancher Desktop's "local-path" storage class.
-# Only the Broker connects to it.
+# Only the Broker connects to it, and only with TLS: start-postgres.sh (postgres/, shared
+# with Compose) installs the certificate from db-tls, and pg_hba.conf rejects anything
+# that arrives over the network unencrypted.
 apiVersion: v1
 kind: Service
 metadata:
@@ -31,6 +33,7 @@ spec:
       containers:
         - name: postgres
           image: postgres:17
+          command: ["sh", "/etc/postgresql-custom/start-postgres.sh"]
           envFrom:
             - secretRef:
                 name: db-credentials
@@ -50,6 +53,19 @@ spec:
           volumeMounts:
             - name: pgdata
               mountPath: /var/lib/postgresql/data
+            - name: tls
+              mountPath: /certs
+              readOnly: true
+            - name: config
+              mountPath: /etc/postgresql-custom
+              readOnly: true
+      volumes:
+        - name: tls
+          secret:
+            secretName: db-tls
+        - name: config
+          configMap:
+            name: postgres-config
   volumeClaimTemplates:
     - metadata:
         name: pgdata

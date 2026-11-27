@@ -40,3 +40,28 @@ secretGenerator:
   - name: web-keys
     envs:
       - web-keys.env
+  # TLS certificates (certs/, git-ignored): `settlement-app certgen k8s/certs`.
+  - name: broker-tls
+    files:
+      - certs/broker.crt
+      - certs/broker.key
+  - name: db-tls
+    files:
+      - certs/db.crt
+      - certs/db.key
+  - name: web-tls
+    type: kubernetes.io/tls
+    files:
+      - tls.crt=certs/web.crt
+      - tls.key=certs/web.key
+
+configMapGenerator:
+  # The private CA's certificate (public): everyone that connects checks against it.
+  - name: internal-ca
+    files:
+      - certs/ca.crt
+  # How Postgres starts with TLS, and who may connect (shared with Compose).
+  - name: postgres-config
+    files:
+      - postgres/start-postgres.sh
+      - postgres/pg_hba.conf

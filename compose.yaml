@@ -4,18 +4,31 @@
 #   browser -> money-app (hub) / payment-app / transfer-app / account-app / settlement-app
 #           -> broker -> db
 #
-# Only the five web apps publish ports. The Broker and Postgres are reachable only on
-# the private Compose network, by service name.
+# Two networks keep the hops apart:
+#   apps: the web apps and the Broker. The web apps publish ports on 127.0.0.1 only, so
+#         they're reachable from this machine but not from the rest of the network.
+#   data: the Broker and Postgres only, with no way out (internal). The web apps can't
+#         reach the database at all.
+#
+# TLS (certificates from `settlement-app certgen certs`, see the README): the apps call
+# the Broker over HTTPS and trust only certs/ca.crt; the Broker connects to Postgres with
+# sslmode=verify-full, and Postgres refuses connections without TLS.
+
+x-ca: &ca ./certs/ca.crt:/certs/ca.crt:ro
 
 x-app: &web-app
   restart: unless-stopped
   environment:
-    BROKER_URL: http://broker:8080
+    BROKER_URL: https://broker:8080
+    BROKER_CA: /certs/ca.crt
     HUB_URL: http://localhost:${MONEY_PORT:-8000}
     RUST_LOG: ${RUST_LOG:-info}
     APP_TOKEN: ${APP_TOKEN}
     WEB_USERNAME: ${WEB_USERNAME:-admin}
     WEB_PASSWORD: ${WEB_PASSWORD}
+  volumes:
+    - *ca
+  networks: [apps]
   depends_on:
     - broker
 
@@ -24,9 +37,10 @@ services:
     build: { context: ., args: { SERVICE: money-app } }
     image: paysys-money-app:latest
     restart: unless-stopped
-    ports: ["${MONEY_PORT:-8000}:3000"]
+    ports: ["127.0.0.1:${MONEY_PORT:-8000}:3000"]
     environment:
-      BROKER_URL: http://broker:8080
+      BROKER_URL: https://broker:8080
+      BROKER_CA: /certs/ca.crt
       PAYMENTS_URL: http://localhost:${PAYMENTS_PORT:-8001}
       TRANSFERS_URL: http://localhost:${TRANSFERS_PORT:-8002}
       ACCOUNTS_URL: http://localhost:${ACCOUNTS_PORT:-8003}
@@ -39,6 +53,9 @@ services:
       APP_TOKEN: ${APP_TOKEN}
       WEB_USERNAME: ${WEB_USERNAME:-admin}
       WEB_PASSWORD: ${WEB_PASSWORD}
+    volumes:
+      - *ca
+    networks: [apps]
     depends_on:
       - broker
 
@@ -46,28 +63,29 @@ services:
     <<: *web-app
     build: { context: ., args: { SERVICE: payment-app } }
     image: paysys-payment-app:latest
-    ports: ["${PAYMENTS_PORT:-8001}:3000"]
+    ports: ["127.0.0.1:${PAYMENTS_PORT:-8001}:3000"]
 
   transfer-app:
     <<: *web-app
     build: { context: ., args: { SERVICE: transfer-app } }
     image: paysys-transfer-app:latest
-    ports: ["${TRANSFERS_PORT:-8002}:3000"]
+    ports: ["127.0.0.1:${TRANSFERS_PORT:-8002}:3000"]
 
   account-app:
     <<: *web-app
     build: { context: ., args: { SERVICE: account-app } }
     image: paysys-account-app:latest
-    ports: ["${ACCOUNTS_PORT:-8003}:3000"]
+    ports: ["127.0.0.1:${ACCOUNTS_PORT:-8003}:3000"]
 
   # The only holder of the private key; writes transaction files to its own volume.
   settlement-app:
     build: { context: ., args: { SERVICE: settlement-app } }
     image: paysys-settlement-app:latest
     restart: unless-stopped
-    ports: ["${SETTLEMENT_PORT:-8004}:3000"]
+    ports: ["127.0.0.1:${SETTLEMENT_PORT:-8004}:3000"]
     environment:
-      BROKER_URL: http://broker:8080
+      BROKER_URL: https://broker:8080
+      BROKER_CA: /certs/ca.crt
       HUB_URL: http://localhost:${MONEY_PORT:-8000}
       RUST_LOG: ${RUST_LOG:-info}
       OUTBOX_DIR: /outbox
@@ -78,6 +96,8 @@ services:
       WEB_PASSWORD: ${WEB_PASSWORD}
     volumes:
       - outbox:/outbox
+      - *ca
+    networks: [apps]
     depends_on:
       - broker
 
@@ -86,13 +106,20 @@ services:
     image: paysys-broker:latest
     restart: unless-stopped
     environment:
-      DATABASE_URL: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}
+      DATABASE_URL: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}?sslmode=verify-full&sslrootcert=/certs/ca.crt
+      TLS_CERT: /certs/broker.crt
+      TLS_KEY: /certs/broker.key
       RUST_LOG: ${RUST_LOG:-info}
       # Public key only: the Broker can seal account numbers but not open them.
       SEAL_PUBLIC_KEY: ${SEAL_PUBLIC_KEY}
       FINGERPRINT_KEY: ${FINGERPRINT_KEY}
       SETTLEMENT_TOKEN: ${SETTLEMENT_TOKEN}
       APP_TOKEN: ${APP_TOKEN}
+    volumes:
+      - *ca
+      - ./certs/broker.crt:/certs/broker.crt:ro
+      - ./certs/broker.key:/certs/broker.key:ro
+    networks: [apps, data]
     depends_on:
       db:
         condition: service_healthy
@@ -100,17 +127,29 @@ services:
   db:
     image: postgres:17
     restart: unless-stopped
+    # Installs the TLS key where Postgres accepts it, then starts as usual.
+    entrypoint: ["sh", "/etc/postgresql-custom/start-postgres.sh"]
     environment:
       POSTGRES_USER: ${POSTGRES_USER}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
       POSTGRES_DB: ${POSTGRES_DB}
     volumes:
       - pgdata:/var/lib/postgresql/data
+      - ./certs/db.crt:/certs/db.crt:ro
+      - ./certs/db.key:/certs/db.key:ro
+      # start-postgres.sh and pg_hba.conf, shared with Kubernetes.
+      - ./k8s/postgres:/etc/postgresql-custom:ro
+    networks: [data]
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
       interval: 5s
       timeout: 3s
       retries: 10
+
+networks:
+  apps: {}
+  data:
+    internal: true
 
 volumes:
   pgdata:
