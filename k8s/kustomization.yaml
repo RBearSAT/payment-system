@@ -24,8 +24,9 @@ resources:
 
 # Secrets come from git-ignored files next to this one (copy each *.example):
 # - secrets.env: database credentials
-# - broker-keys.env / settlement-keys.env: from `settlement-app keygen`. They're separate
-#   Secrets so the Broker never gets the private key.
+# - broker-keys.env / web-keys.env / settlement-keys.env: from `settlement-app keygen`.
+#   They're separate Secrets so the Broker never gets the private key and the web apps
+#   never get the settlement token.
 secretGenerator:
   - name: db-credentials
     envs:
@@ -36,3 +37,6 @@ secretGenerator:
   - name: settlement-keys
     envs:
       - settlement-keys.env
+  - name: web-keys
+    envs:
+      - web-keys.env

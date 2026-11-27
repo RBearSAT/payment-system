@@ -26,7 +26,47 @@
     </section>
   {% endfor %}
 </div>
-<p class="muted form-note">Writing a file re-checks each instruction's accounts, decrypts their numbers in memory only, and puts the file in the outbox (<code>{{ outbox }}</code>). The instructions become <em>submitted</em>; record the bank's answer with Complete / Fail in the Payments or Transfers app. File contents are never shown here.</p>
+<p class="muted form-note">Writing a file re-checks each instruction's accounts, decrypts their numbers in memory only, and puts the file in the outbox (<code>{{ outbox }}</code>). The instructions become <em>submitted</em>; record the bank's answer below with Complete / Fail. File contents are never shown here.</p>
+
+<h2 class="hub-section">Awaiting the bank</h2>
+<section class="card flush">
+  {% if awaiting.is_empty() %}
+    <p class="empty muted">Nothing is waiting for a bank result.</p>
+  {% else %}
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>#</th><th>Kind</th><th>Reference</th><th>Rail</th><th class="num">Amount</th><th>Batch</th><th><span class="sr-only">Bank result</span></th></tr>
+        </thead>
+        <tbody>
+          {% for a in awaiting %}
+            <tr>
+              <td class="muted">{{ a.id }}</td>
+              <td>{{ a.kind }}</td>
+              <td>{{ a.reference }}</td>
+              <td class="nowrap">{{ a.rail }}</td>
+              <td class="num nowrap"><strong>{{ a.amount }}</strong> {{ a.currency }}</td>
+              <td class="muted">#{{ a.batch_id }}</td>
+              <td class="row-actions">
+                {% if a.file_written %}
+                  <form method="post" action="/results/{{ a.id }}">
+                    <button name="status" value="completed" class="small" title="The bank confirmed it">Complete</button>
+                    <button name="status" value="failed" class="small secondary" title="The bank rejected it">Fail</button>
+                  </form>
+                {% else %}
+                  <span class="muted">File not written yet</span>
+                {% endif %}
+              </td>
+            </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% if awaiting.len() >= 200 %}
+      <p class="muted table-note">Showing the latest 200.</p>
+    {% endif %}
+  {% endif %}
+</section>
 
 <h2 class="hub-section">Batches</h2>
 <section class="card flush">

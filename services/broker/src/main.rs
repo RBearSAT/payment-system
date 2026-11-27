@@ -5,11 +5,13 @@
 //! and its database connection.
 //!
 //! Keys (see `settlement-app keygen`): `SEAL_PUBLIC_KEY` seals account numbers (the
-//! Broker can't open them), `FINGERPRINT_KEY` spots duplicate accounts, and
-//! `SETTLEMENT_TOKEN` guards the settlement endpoints.
+//! Broker can't open them), `FINGERPRINT_KEY` spots duplicate accounts, and two tokens
+//! say who's calling: `APP_TOKEN` (the web apps) and `SETTLEMENT_TOKEN` (the Settlement
+//! app). See `auth.rs` for what each may do.
 
 mod account_checks;
 mod accounts;
+mod auth;
 mod error;
 mod instructions;
 mod settlement;
@@ -40,6 +42,7 @@ pub struct Keys {
     pub sealing: SealingKey,
     pub fingerprints: Fingerprinter,
     pub settlement_token: Zeroizing<String>,
+    pub app_token: Zeroizing<String>,
 }
 
 impl Keys {
@@ -49,14 +52,23 @@ impl Keys {
                 anyhow::anyhow!("{name} must be set (generate keys with `settlement-app keygen`)")
             })
         };
-        let token = var("SETTLEMENT_TOKEN")?;
-        if token.trim().len() < 32 {
-            anyhow::bail!("SETTLEMENT_TOKEN must be at least 32 characters");
+        let token = |name: &str| -> anyhow::Result<Zeroizing<String>> {
+            let value = Zeroizing::new(var(name)?.trim().to_string());
+            if value.len() < 32 {
+                anyhow::bail!("{name} must be at least 32 characters");
+            }
+            Ok(value)
+        };
+        let settlement_token = token("SETTLEMENT_TOKEN")?;
+        let app_token = token("APP_TOKEN")?;
+        if *settlement_token == *app_token {
+            anyhow::bail!("APP_TOKEN and SETTLEMENT_TOKEN must be different");
         }
         Ok(Self {
             sealing: SealingKey::from_base64(&var("SEAL_PUBLIC_KEY")?)?,
             fingerprints: Fingerprinter::from_base64(&var("FINGERPRINT_KEY")?)?,
-            settlement_token: Zeroizing::new(token.trim().to_string()),
+            settlement_token,
+            app_token,
         })
     }
 }
@@ -108,9 +120,9 @@ async fn main() -> anyhow::Result<()> {
         .route("/health", get(|| async { "ok" }))
         .route("/health/db", get(health_db))
         .route("/status", get(status))
-        .merge(instructions::routes())
-        .merge(accounts::routes())
-        .merge(summary::routes())
+        .merge(instructions::routes(state.clone()))
+        .merge(accounts::routes(state.clone()))
+        .merge(summary::routes(state.clone()))
         .merge(settlement::routes(state.clone()))
         .with_state(state);
 

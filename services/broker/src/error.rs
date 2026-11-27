@@ -8,8 +8,10 @@ use serde::Serialize;
 /// One error type for every handler; becomes a JSON response: {"error": "..."}.
 pub enum AppError {
     NotFound,
-    /// A settlement endpoint was called without the right token.
+    /// No token, or one the Broker doesn't know.
     Unauthorized,
+    /// A known token, but its holder may not do this; the message says what's missing.
+    Forbidden(String),
     /// The request is invalid; the message is safe to show to users.
     BadRequest(String),
     /// The request is valid but conflicts with the current state (e.g. changing a
@@ -48,8 +50,9 @@ impl IntoResponse for AppError {
             AppError::NotFound => (StatusCode::NOT_FOUND, "not found".to_string()),
             AppError::Unauthorized => (
                 StatusCode::UNAUTHORIZED,
-                "this endpoint is for the Settlement app only".to_string(),
+                "a valid token is required (Authorization: Bearer …)".to_string(),
             ),
+            AppError::Forbidden(msg) => (StatusCode::FORBIDDEN, msg),
             AppError::BadRequest(msg) => (StatusCode::BAD_REQUEST, msg),
             AppError::Conflict(msg) => (StatusCode::CONFLICT, msg),
             AppError::Database(e) => {

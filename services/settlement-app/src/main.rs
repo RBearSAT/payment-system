@@ -29,6 +29,7 @@ static APP: AppInfo = AppInfo {
         label: "Settlement",
         href: "/",
     }],
+    uses_app_token: false,
 };
 
 #[tokio::main]
@@ -89,22 +90,33 @@ fn print_keys() {
     println!(
         "# Payment System keys, generated {}.\n\
          # The Broker gets the public key, the Settlement app the private key. Never give\n\
-         # SEAL_PRIVATE_KEY to the Broker or any other service. SETTLEMENT_TOKEN must be the\n\
-         # same on both.\n\
+         # SEAL_PRIVATE_KEY to the Broker or any other service. A value that appears in two\n\
+         # sections must be the same in both. Sign in to the web apps as `admin` (or\n\
+         # WEB_USERNAME) with WEB_PASSWORD.\n\
          \n\
          # Broker (k8s/broker-keys.env)\n\
          SEAL_PUBLIC_KEY={}\n\
          FINGERPRINT_KEY={}\n\
          SETTLEMENT_TOKEN={}\n\
+         APP_TOKEN={}\n\
+         \n\
+         # Payments, Transfers, Accounts and Money apps (k8s/web-keys.env)\n\
+         APP_TOKEN={}\n\
+         WEB_PASSWORD={}\n\
          \n\
          # Settlement app (k8s/settlement-keys.env)\n\
          SEAL_PRIVATE_KEY={}\n\
-         SETTLEMENT_TOKEN={}",
+         SETTLEMENT_TOKEN={}\n\
+         WEB_PASSWORD={}",
         chrono::Utc::now().format("%Y-%m-%d"),
         k.seal_public_key,
         k.fingerprint_key.as_str(),
         k.settlement_token.as_str(),
+        k.app_token.as_str(),
+        k.app_token.as_str(),
+        k.web_password.as_str(),
         k.seal_private_key.as_str(),
         k.settlement_token.as_str(),
+        k.web_password.as_str(),
     );
 }

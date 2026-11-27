@@ -8,10 +8,12 @@ publish.workspace = true
 [dependencies]
 anyhow.workspace = true
 askama.workspace = true
+base64 = "0.23"
 axum.workspace = true
 chrono.workspace = true
 reqwest.workspace = true
 serde.workspace = true
+sha2 = "0.11"
 tokio.workspace = true
 tower-http.workspace = true
 tracing.workspace = true

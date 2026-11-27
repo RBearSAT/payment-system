@@ -1,6 +1,5 @@
 //! A ready-made set of pages for one kind of payment instruction: a list with status
-//! tabs, a form to create one, Cancel for pending ones and Complete / Fail for submitted
-//! ones.
+//! tabs, a form to create one, and Cancel for pending ones.
 //!
 //! The Payments and Transfers apps are each this module plus an [`InstructionPages`]
 //! describing their kind and wording. For `slug = "transfers"` the routes are:
@@ -9,10 +8,11 @@
 //! |--------|---------------------------|----------------------------------------------------|
 //! | GET    | `/`                       | List (`?status=` tabs) + new-instruction form      |
 //! | POST   | `/transfers`              | Create one, then back to the list                  |
-//! | POST   | `/transfers/{id}/status`  | Cancel a pending one; complete / fail a submitted one |
+//! | POST   | `/transfers/{id}/status`  | Cancel a pending one                               |
 //!
 //! Instructions are created `pending`; the Settlement app moves them to `submitted` when
-//! it writes their transaction file. Complete / Fail then stand in for the bank's reply.
+//! it writes their transaction file, and records the bank's answer (completed / failed)
+//! after that: the Broker only takes a bank result from the Settlement app.
 //!
 //! Accounts are picked from a list and sent by reference (`ACC-00001001`); the page only
 //! ever shows their masked numbers.
@@ -119,7 +119,8 @@ struct Row {
     rail: &'static str,
     status: InstructionStatus,
     can_cancel: bool,
-    can_settle: bool,
+    /// Submitted: the bank's answer is recorded in the Settlement app.
+    awaiting_bank: bool,
 }
 
 impl Row {
@@ -151,7 +152,7 @@ impl Row {
             reference: i.reference,
             rail: i.rail.label(),
             can_cancel: i.status.can_become(InstructionStatus::Cancelled),
-            can_settle: i.status.can_become(InstructionStatus::Completed),
+            awaiting_bank: i.status == InstructionStatus::Submitted,
             status: i.status,
         }
     }
@@ -368,6 +369,12 @@ async fn change_status(
 ) -> Result<Response, PageError> {
     let filter = parse_filter(Some(&form.filter))?;
     let next: InstructionStatus = form.status.parse().map_err(PageError::BadRequest)?;
+    if next != InstructionStatus::Cancelled {
+        return Err(PageError::BadRequest(
+            "Only cancelling is done here; the bank's answer is recorded in the Settlement app."
+                .into(),
+        ));
+    }
 
     // Only this app's kind: the Payments app mustn't change a transfer, and vice versa.
     let current = ctx.broker.get_instruction(id).await?;

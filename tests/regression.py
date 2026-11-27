@@ -7,8 +7,9 @@
 It starts a throwaway stack: its own Postgres (a Docker container), the Broker, the
 Payment, Transfer, Account, Settlement and Money apps, and fresh keys. Nothing touches
 Compose or the Kubernetes cluster. It then exercises every account kind, every rail, the
-instruction and account lifecycles, the Settlement API and files, the web pages, and checks
-that full account numbers never appear outside the transaction files.
+instruction and account lifecycles, the Settlement API and files, the web pages, who may
+call what (tokens, sign-in, cross-site forms), and checks that full account numbers never
+appear outside the transaction files.
 
 Needs Python 3.9+ (standard library only), Docker and cargo. Exits 0 when every check
 passes. Ports: Postgres on $REGRESSION_DB_PORT (55433), the services on 18181 and 13100-13105.
@@ -67,8 +68,14 @@ def start(name):
 
 # ---------------------------------------------------------------- HTTP helpers
 
-def req(port, method, path, body=None, headers=None, form=None, raw=None):
+WEB_AUTH = None  # "Basic …" for the web apps, set in boot()
+
+
+def req(port, method, path, body=None, headers=None, form=None, raw=None, anon=False):
+    """One HTTP request. Web apps get the sign-in unless `anon` or `headers` has its own."""
     h = dict(headers or {})
+    if port != P["broker"] and not anon and "authorization" not in h:
+        h["authorization"] = WEB_AUTH
     data = None
     if form is not None:
         data = urllib.parse.urlencode(form, encoding="utf-8").encode()
@@ -93,13 +100,16 @@ def req(port, method, path, body=None, headers=None, form=None, raw=None):
     return r.status, js, text, loc
 
 
-TOKEN = None
+TOKEN = None      # SETTLEMENT_TOKEN
+APP_TOKEN = None  # the web apps' token
 
 
-def broker(method, path, body=None, raw=None, auth=False, token=None):
+def broker(method, path, body=None, raw=None, auth=False, token=None, anon=False):
+    """A Broker call with the web apps' token; `auth` = the Settlement token instead,
+    `token` = that exact token, `anon` = none."""
     h = {}
-    if auth or token:
-        h["authorization"] = f"Bearer {token or TOKEN}"
+    if not anon:
+        h["authorization"] = f"Bearer {token or (TOKEN if auth else APP_TOKEN)}"
     return req(P["broker"], method, path, body=body, raw=raw, headers=h)
 
 
@@ -117,7 +127,9 @@ def instr(kind, amount, cur, d, c, ref="regression"):
 
 
 def set_status(iid, status):
-    return broker("PATCH", f"/instructions/{iid}", {"status": status})
+    """Cancel as a web app; record a bank result (completed / failed) as the Settlement app."""
+    return broker("PATCH", f"/instructions/{iid}", {"status": status},
+                  auth=status in ("completed", "failed"))
 
 
 def acct_status(aid, status):
@@ -180,29 +192,33 @@ def wait_up(port):
 
 
 def boot():
-    global TOKEN
+    global TOKEN, APP_TOKEN, WEB_AUTH
     keys, other = keygen(), keygen()
     TOKEN = keys["SETTLEMENT_TOKEN"]
+    APP_TOKEN = keys["APP_TOKEN"]
+    WEB_AUTH = "Basic " + base64.b64encode(f"admin:{keys['WEB_PASSWORD']}".encode()).decode()
+    web = dict(WEB_PASSWORD=keys["WEB_PASSWORD"])
     outbox = os.path.join(WORK, "outbox")
     os.makedirs(outbox, exist_ok=True)
     os.makedirs(os.path.join(WORK, "outbox-wrong"), exist_ok=True)
     launch("broker", "broker", dict(DATABASE_URL=DB_URL, PORT=str(P["broker"]),
                                     SEAL_PUBLIC_KEY=keys["SEAL_PUBLIC_KEY"],
-                                    FINGERPRINT_KEY=keys["FINGERPRINT_KEY"], SETTLEMENT_TOKEN=TOKEN))
+                                    FINGERPRINT_KEY=keys["FINGERPRINT_KEY"], SETTLEMENT_TOKEN=TOKEN,
+                                    APP_TOKEN=APP_TOKEN))
     check("Broker starts and applies migrations", wait_up(P["broker"]))
     burl = f"http://127.0.0.1:{P['broker']}"
     launch("settlement", "settlement-app", dict(BROKER_URL=burl, PORT=str(P["settlement"]),
                                                 SEAL_PRIVATE_KEY=keys["SEAL_PRIVATE_KEY"],
-                                                SETTLEMENT_TOKEN=TOKEN, OUTBOX_DIR=outbox))
+                                                SETTLEMENT_TOKEN=TOKEN, OUTBOX_DIR=outbox, **web))
     launch("wrongkey", "settlement-app", dict(BROKER_URL=burl, PORT=str(P["wrongkey"]),
                                               SEAL_PRIVATE_KEY=other["SEAL_PRIVATE_KEY"],
                                               SETTLEMENT_TOKEN=TOKEN,
-                                              OUTBOX_DIR=os.path.join(WORK, "outbox-wrong")))
+                                              OUTBOX_DIR=os.path.join(WORK, "outbox-wrong"), **web))
     for app in ("accounts", "payments", "transfers"):
         exe = {"accounts": "account-app", "payments": "payment-app", "transfers": "transfer-app"}[app]
-        launch(app, exe, dict(BROKER_URL=burl, PORT=str(P[app])))
+        launch(app, exe, dict(BROKER_URL=burl, PORT=str(P[app]), APP_TOKEN=APP_TOKEN, **web))
     launch("money", "money-app", dict(
-        BROKER_URL=burl, PORT=str(P["money"]),
+        BROKER_URL=burl, PORT=str(P["money"]), APP_TOKEN=APP_TOKEN, **web,
         PAYMENTS_INTERNAL_URL=f"http://127.0.0.1:{P['payments']}",
         TRANSFERS_INTERNAL_URL=f"http://127.0.0.1:{P['transfers']}",
         ACCOUNTS_INTERNAL_URL=f"http://127.0.0.1:{P['accounts']}",
@@ -500,14 +516,18 @@ def instruction_tests(A):
 
 def settlement_api_tests(R):
     start("Settlement API: authentication")
-    s, _, _, _ = broker("GET", "/settlement")
+    s, _, _, _ = broker("GET", "/settlement", anon=True)
     check("no token (401)", s == 401)
+    s, _, text, _ = broker("GET", "/settlement")
+    check("the web apps' token isn't enough (403)", s == 403 and "Settlement app" in text, f"{s} {text[:120]}")
     s, _, _, _ = broker("GET", "/settlement", token="wrong-token-wrong-token-wrong-token")
     check("wrong token (401)", s == 401)
     s, _, _, _ = req(P["broker"], "GET", "/settlement", headers={"authorization": TOKEN})
     check("token without 'Bearer' (401)", s == 401)
-    s, _, _, _ = broker("POST", "/settlement/batches", {"rail": "ach"})
+    s, _, _, _ = broker("POST", "/settlement/batches", {"rail": "ach"}, anon=True)
     check("claim without token (401)", s == 401)
+    s, _, _, _ = broker("POST", "/settlement/batches", {"rail": "ach"})
+    check("claim with the web apps' token (403)", s == 403)
     instr("payment", 55, "USD", R["Amy Amex"], R["Jane Doe"], "pending-count")
     s, js, text, _ = broker("GET", "/settlement", auth=True)
     check("right token (200), with key id and pending counts",
@@ -551,8 +571,12 @@ def settlement_api_tests(R):
     check("written twice refused (409)", s == 409)
     s, _, _, _ = broker("POST", f"/settlement/batches/{bid}/release", {"error": "late"}, auth=True)
     check("release after written refused (409)", s == 409)
+    s, _, text, _ = broker("PATCH", f"/instructions/{claimed_id}", {"status": "completed"})
+    check("a web app can't record a bank result (403)", s == 403 and "Settlement app" in text, f"{s} {text[:120]}")
+    s, _, _, _ = broker("PATCH", f"/instructions/{claimed_id}", {"status": "completed"}, anon=True)
+    check("nor can a caller without a token (401)", s == 401)
     s, js, _, _ = set_status(claimed_id, "completed")
-    check("complete once written", s == 200 and js["status"] == "completed")
+    check("complete once written (Settlement token)", s == 200 and js["status"] == "completed")
     s, _, _, _ = set_status(claimed_id, "failed")
     check("completed -> failed refused (409)", s == 409)
     # The other one: claim and release.
@@ -772,6 +796,121 @@ def settlement_file_tests(R, I, outbox):
     check("completed -> cancelled refused (409)", s == 409)
 
 
+def access_tests(R):
+    start("Broker: who may call what")
+    for path in ("/instructions", "/instructions/1", "/accounts", "/accounts/1", "/summary"):
+        s, _, _, _ = broker("GET", path, anon=True)
+        check(f"GET {path} without a token (401)", s == 401, str(s))
+    s, _, _, _ = broker("GET", "/instructions", token="x" * 44)
+    check("an unknown token (401)", s == 401)
+    s, _, _, _ = req(P["broker"], "GET", "/instructions", headers={"authorization": f"Bearer{APP_TOKEN}"})
+    check("'Bearer' without a space (401)", s == 401)
+    for path in ("/health", "/health/db", "/status"):
+        check(f"{path} stays open", broker("GET", path, anon=True)[0] == 200)
+    s, _, _, _ = broker("POST", "/accounts", {"name": "Nobody", "details": {"kind": "us_bank"}}, anon=True)
+    check("opening an account without a token (401)", s == 401)
+    s, _, _, _ = broker("GET", "/accounts", auth=True)
+    check("the Settlement token can't list accounts (403)", s == 403)
+    s, _, _, _ = broker("GET", "/summary", auth=True)
+    check("the Settlement token can't read the summary (403)", s == 403)
+    s, _, _, _ = broker("POST", "/instructions", {"kind": "payment", "amount_minor": 5, "currency": "USD",
+                                                   "debtor_account": R["Jane Doe"],
+                                                   "creditor_account": R["Acme Supplies"],
+                                                   "reference": "as-settlement"}, auth=True)
+    check("the Settlement token can't create instructions (403)", s == 403)
+    s, pend, _, _ = instr("payment", 77, "USD", R["Jane Doe"], R["Acme Supplies"], "access-cancel")
+    s, _, _, _ = broker("PATCH", f"/instructions/{pend['id']}", {"status": "cancelled"}, auth=True)
+    check("the Settlement token can't cancel (403)", s == 403)
+    s, js, _, _ = broker("GET", f"/instructions/{pend['id']}", auth=True)
+    check("but can read instructions", s == 200 and js["status"] == "pending")
+    s, _, _, _ = broker("PATCH", f"/instructions/{pend['id']}", {"status": "cancelled"}, anon=True)
+    check("cancel without a token (401)", s == 401)
+    check("cancel with the web apps' token", set_status(pend["id"], "cancelled")[0] == 200)
+
+    start("Web apps: sign-in")
+    for app in ("money", "payments", "transfers", "accounts", "settlement"):
+        s, _, _, _ = req(P[app], "GET", "/", anon=True)
+        check(f"{app}: a page without signing in (401)", s == 401, str(s))
+    c = http.client.HTTPConnection("127.0.0.1", P["payments"], timeout=30)
+    c.request("GET", "/")
+    r = c.getresponse()
+    r.read()
+    challenge = r.getheader("www-authenticate") or ""
+    c.close()
+    check("401 asks the browser to sign in", challenge.startswith("Basic realm="), challenge)
+    wrong = "Basic " + base64.b64encode(b"admin:not-the-password-at-all").decode()
+    check("wrong password (401)", req(P["payments"], "GET", "/", headers={"authorization": wrong})[0] == 401)
+    wrong_user = "Basic " + base64.b64encode(f"root:{WEB_AUTH}".encode()).decode()
+    check("wrong name (401)", req(P["payments"], "GET", "/", headers={"authorization": wrong_user})[0] == 401)
+    for path in ("/connectivity", "/status", "/no-such-page"):
+        s, _, _, _ = req(P["accounts"], "GET", path, anon=True)
+        check(f"{path} needs signing in too (401)", s == 401, str(s))
+    check("/health stays open (probes, the Money hub)", req(P["accounts"], "GET", "/health", anon=True)[0] == 200)
+    check("the stylesheet stays open", req(P["accounts"], "GET", "/static/style.css", anon=True)[0] == 200)
+    s, _, _, loc = req(P["payments"], "POST", "/payments", anon=True,
+                       form={"amount": "1.00", "currency": "USD", "debtor_account": R["Jane Doe"],
+                             "creditor_account": R["Acme Supplies"], "reference": "anon"})
+    check("creating a payment without signing in (401)", s == 401, f"{s} {loc}")
+    s, _, _, _ = req(P["settlement"], "POST", "/files", form={"rail": "card"}, anon=True)
+    check("writing a file without signing in (401)", s == 401)
+
+    start("Web apps: cross-site forms")
+    pay = {"amount": "1.00", "currency": "USD", "debtor_account": R["Jane Doe"],
+           "creditor_account": R["Acme Supplies"], "reference": "csrf"}
+    before = len(broker("GET", "/instructions?status=pending&limit=200")[1])
+    for label, h in [("Sec-Fetch-Site: cross-site", {"sec-fetch-site": "cross-site"}),
+                     ("Sec-Fetch-Site: same-site (another app)", {"sec-fetch-site": "same-site"}),
+                     ("Origin of another site", {"origin": "http://evil.example"}),
+                     ("Origin of another app", {"origin": f"http://127.0.0.1:{P['transfers']}"}),
+                     ("Origin: null", {"origin": "null"})]:
+        h = dict(h, authorization=WEB_AUTH)
+        s, _, _, _ = req(P["payments"], "POST", "/payments", form=pay, headers=h)
+        check(f"{label}: refused (403)", s == 403, str(s))
+    s, _, _, _ = req(P["settlement"], "POST", "/files", form={"rail": "card"},
+                     headers={"sec-fetch-site": "cross-site", "authorization": WEB_AUTH})
+    check("a cross-site 'write file' is refused (403)", s == 403)
+    after = len(broker("GET", "/instructions?status=pending&limit=200")[1])
+    check("nothing was created by the refused forms", before == after, f"{before} -> {after}")
+    s, _, _, loc = req(P["payments"], "POST", "/payments", form=dict(pay, reference="same-origin"),
+                       headers={"sec-fetch-site": "same-origin", "authorization": WEB_AUTH})
+    check("the app's own form (Sec-Fetch-Site: same-origin) works", s == 303 and "created=" in loc, f"{s} {loc}")
+    set_status(int(loc.split("created=")[1]), "cancelled")
+    s, _, _, loc = req(P["payments"], "POST", "/payments", form=dict(pay, reference="same-origin-2"),
+                       headers={"origin": f"http://127.0.0.1:{P['payments']}", "authorization": WEB_AUTH})
+    check("the app's own form (matching Origin) works", s == 303 and "created=" in loc, f"{s} {loc}")
+    set_status(int(loc.split("created=")[1]), "cancelled")
+    s, _, page, _ = req(P["payments"], "GET", "/", headers={"sec-fetch-site": "cross-site",
+                                                             "authorization": WEB_AUTH})
+    check("following a link from another site still opens the page", s == 200)
+
+    start("Bank results in the Settlement app")
+    s, a, _, _ = instr("payment", 333, "USD", R["Amy Amex"], R["Jane Doe"], "bank-result")
+    s, q = write_file("card")
+    check("card file written for the bank-result check", "written" in q, str(q))
+    s, _, page, _ = req(P["payments"], "GET", "/?status=submitted")
+    check("Payments shows a submitted payment as awaiting the bank, without Complete / Fail",
+          s == 200 and "Awaiting the bank" in page and 'value="completed"' not in page
+          and 'value="failed"' not in page)
+    s, _, _, _ = req(P["payments"], "POST", f"/payments/{a['id']}/status", form={"status": "completed"})
+    check("Payments can't record a bank result (400), and it isn't recorded",
+          s == 400 and broker("GET", f"/instructions/{a['id']}")[1]["status"] == "submitted", str(s))
+    s, _, page, _ = req(P["settlement"], "GET", "/")
+    check("Settlement lists it with Complete / Fail",
+          s == 200 and f'action="/results/{a["id"]}"' in page and 'value="completed"' in page)
+    s, _, _, loc = req(P["settlement"], "POST", f"/results/{a['id']}", form={"status": "cancelled"})
+    check("a bank result can't be 'cancelled' (400)", s == 400, f"{s} {loc}")
+    s, _, _, loc = req(P["settlement"], "POST", f"/results/{a['id']}", form={"status": "completed"},
+                       headers={"sec-fetch-site": "cross-site", "authorization": WEB_AUTH})
+    check("a cross-site bank result is refused (403)", s == 403)
+    s, _, _, loc = req(P["settlement"], "POST", f"/results/{a['id']}", form={"status": "completed"})
+    check("record Complete via the Settlement page", s == 303 and f"recorded={a['id']}" in loc, f"{s} {loc}")
+    check("it's completed", broker("GET", f"/instructions/{a['id']}")[1]["status"] == "completed")
+    s, _, page, _ = req(P["settlement"], "GET", loc)
+    check("the page confirms it", f"Instruction #{a['id']} recorded as completed." in page)
+    s, _, page, _ = req(P["settlement"], "POST", f"/results/{a['id']}", form={"status": "failed"})
+    check("recording it again shows why it can't change", s == 200 and "already completed" in page, page[-300:])
+
+
 def web_tests(R):
     start("Web apps")
     s, _, page, _ = req(P["accounts"], "GET", "/")
@@ -895,6 +1034,7 @@ def main():
         R, I = instruction_tests(A)
         settlement_file_tests(R, I, outbox)
         settlement_api_tests(R)
+        access_tests(R)
         web_tests(R)
         leak_tests(outbox)
     except Exception as e:  # report and stop, don't hang
