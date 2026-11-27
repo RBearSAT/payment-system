@@ -88,7 +88,7 @@ async fn main() -> anyhow::Result<()> {
         correspondent_bic: setting("CORRESPONDENT_BIC", "MOCKUS33XXX"),
         nostro_id: setting("NOSTRO_ID", "PST-NOSTRO"),
     };
-    let correspondent = if env::var("CORRESPONDENT_TOKEN").is_ok() {
+    let correspondent = if common::correspondent::configured() {
         let c = common::correspondent::CorrespondentClient::from_env()?;
         tracing::info!("correspondent bank at {}", c.base_url());
         Some(c)
@@ -240,7 +240,11 @@ fn print_keys() {
          \n\
          # Postgres (k8s/secrets.env, or .env for Compose): the Broker's own login, which\n\
          # `broker migrate` sets up. Not the admin password (POSTGRES_PASSWORD).\n\
-         BROKER_DB_PASSWORD={}",
+         BROKER_DB_PASSWORD={}\n\
+         \n\
+         # The correspondent bank (k8s/correspondent-keys.env): the Broker, the Settlement\n\
+         # app and correspondent-mock all get the same token.\n\
+         CORRESPONDENT_TOKEN={}",
         chrono::Utc::now().format("%Y-%m-%d"),
         k.seal_public_key,
         k.fingerprint_key.as_str(),
@@ -252,5 +256,6 @@ fn print_keys() {
         k.seal_private_key.as_str(),
         k.settlement_token.as_str(),
         k.broker_db_password.as_str(),
+        k.correspondent_token.as_str(),
     );
 }

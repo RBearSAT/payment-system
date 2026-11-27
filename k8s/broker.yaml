@@ -96,6 +96,15 @@ spec:
               value: /certs/broker.crt
             - name: TLS_KEY
               value: /certs/broker.key
+            # Exchange rates for quotes abroad.
+            # The correspondent bank (the MOCK in this cluster), over HTTPS checked against
+            # the internal CA, with the token it shares with the Settlement app.
+            - name: CORRESPONDENT_URL
+              value: https://correspondent-mock:3000
+            - name: CORRESPONDENT_TOKEN
+              valueFrom: { secretKeyRef: { name: correspondent-keys, key: CORRESPONDENT_TOKEN } }
+            - name: BROKER_CA
+              value: /certs/ca.crt
             - name: RUST_LOG
               value: info
             # Seals account numbers (public key only), spots duplicates, and tells callers

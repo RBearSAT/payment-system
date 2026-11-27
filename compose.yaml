@@ -7,10 +7,12 @@
 #
 # Only the Bank publishes a port (on 127.0.0.1, so it's reachable from this machine but
 # not from the rest of the network); it routes each path to its component
-# (services/bank/functions.compose.toml). Two networks keep the hops apart:
+# (services/bank/functions.compose.toml). Three networks keep the hops apart:
 #   apps: the Bank, the components, Identity and the Broker.
 #   data: the Broker, Identity and Postgres only, with no way out (internal). The
 #         components can't reach the database at all.
+#   correspondent: the Broker, the Settlement app and the MOCK correspondent bank only
+#         (internal): the other apps can't reach it, and it can't reach anything else.
 #
 # TLS (certificates from `settlement-app certgen certs`, see the README): the apps call
 # the Broker over HTTPS and trust only certs/ca.crt; the Broker connects to Postgres with
@@ -135,10 +137,13 @@ services:
       SEAL_PRIVATE_KEY: ${SEAL_PRIVATE_KEY}
       SETTLEMENT_TOKEN: ${SETTLEMENT_TOKEN}
       # Its own token instead of APP_TOKEN.
+      # Bacs, SEPA and wire files go to the correspondent bank, over HTTPS.
+      CORRESPONDENT_URL: https://correspondent-mock:3000
+      CORRESPONDENT_TOKEN: ${CORRESPONDENT_TOKEN}
     volumes:
       - outbox:/outbox
       - *ca
-    networks: [apps]
+    networks: [apps, correspondent]
     depends_on:
       - broker
       - identity
@@ -215,14 +220,37 @@ services:
       APP_TOKEN: ${APP_TOKEN}
       ADMIN_TOKEN: ${ADMIN_TOKEN}
       IDENTITY_PUBLIC_KEY: ${IDENTITY_PUBLIC_KEY}
+      # Exchange rates for quotes abroad, checked against the internal CA.
+      CORRESPONDENT_URL: https://correspondent-mock:3000
+      CORRESPONDENT_TOKEN: ${CORRESPONDENT_TOKEN}
+      BROKER_CA: /certs/ca.crt
     volumes:
       - *ca
       - ./certs/broker.crt:/certs/broker.crt:ro
       - ./certs/broker.key:/certs/broker.key:ro
-    networks: [apps, data]
+    networks: [apps, data, correspondent]
     depends_on:
       broker-migrate:
         condition: service_completed_successfully
+
+  # The MOCK correspondent bank (testing only: no money moves; everything in memory).
+  # Only on the internal correspondent network: no published port.
+  correspondent-mock:
+    <<: *hardened
+    build: { context: ., args: { SERVICE: correspondent-mock } }
+    image: paysys-correspondent-mock:latest
+    restart: unless-stopped
+    mem_limit: 96m
+    environment:
+      CORRESPONDENT_TOKEN: ${CORRESPONDENT_TOKEN}
+      MOCK_RESULT_SECONDS: ${MOCK_RESULT_SECONDS:-30}
+      TLS_CERT: /certs/correspondent-mock.crt
+      TLS_KEY: /certs/correspondent-mock.key
+      RUST_LOG: ${RUST_LOG:-info}
+    volumes:
+      - ./certs/correspondent-mock.crt:/certs/correspondent-mock.crt:ro
+      - ./certs/correspondent-mock.key:/certs/correspondent-mock.key:ro
+    networks: [correspondent]
 
   db:
     # Pinned by digest (see k8s/db.yaml for how to upgrade).
@@ -258,6 +286,8 @@ services:
 networks:
   apps: {}
   data:
+    internal: true
+  correspondent:
     internal: true
 
 volumes:

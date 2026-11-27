@@ -28,8 +28,9 @@ spec:
 # - in: only the five components may connect (each still needs its token; this stops any
 #   other pod in the cluster from even trying). The kubelet's health probes come from
 #   the node and are allowed by the cluster regardless.
-# - out: only Postgres, and DNS to find it. The Broker never calls anything else, so it
-#   can't be used to reach the internet, other services or the Kubernetes API.
+# - out: only Postgres, the correspondent bank (exchange rates), and DNS. The Broker
+#   never calls anything else, so it can't be used to reach the internet, other services
+#   or the Kubernetes API.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -56,6 +57,12 @@ spec:
       ports:
         - port: 5432
     - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: correspondent-mock
+      ports:
+        - port: 3000
+    - to:
         - namespaceSelector:
             matchLabels:
               kubernetes.io/metadata.name: kube-system
@@ -81,7 +88,8 @@ spec:
 # Settlement: reached by the Bank (the browser's way in)
 # and by the Money hub's /health checks; they call only the Broker, and Identity to check
 # sessions. The Settlement app holds the private key, so it in particular can't send
-# anything elsewhere.
+# anything elsewhere, except its files to the correspondent bank (settlement-to-correspondent
+# below).
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -254,3 +262,45 @@ spec:
       ports:
         - { port: 53, protocol: UDP }
         - { port: 53, protocol: TCP }
+---
+# The Settlement app also sends Bacs, SEPA and wire files to the correspondent bank and
+# fetches their results (policies add up: this is on top of web-apps above).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: settlement-to-correspondent
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: settlement-app
+  policyTypes: ["Egress"]
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: correspondent-mock
+      ports:
+        - port: 3000
+---
+# The MOCK correspondent bank: only the Broker (rates) and the Settlement app (files and
+# results) may connect, and it connects to nothing at all (not even DNS: it never looks
+# anything up).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: correspondent-mock
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: correspondent-mock
+  policyTypes: ["Ingress", "Egress"]
+  ingress:
+    - from:
+        - podSelector:
+            matchExpressions:
+              - key: app.kubernetes.io/name
+                operator: In
+                values: [broker, settlement-app]
+      ports:
+        - port: 3000
+  egress: []

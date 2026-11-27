@@ -138,6 +138,12 @@ pub struct CorrespondentClient {
     token: std::sync::Arc<Zeroizing<String>>,
 }
 
+/// Whether a correspondent is set up: `CORRESPONDENT_TOKEN` is set and not blank (Compose
+/// passes an unset variable as an empty one).
+pub fn configured() -> bool {
+    std::env::var("CORRESPONDENT_TOKEN").is_ok_and(|t| !t.trim().is_empty())
+}
+
 impl CorrespondentClient {
     pub fn new(base_url: &str, token: Zeroizing<String>) -> anyhow::Result<Self> {
         let https = base_url.starts_with("https://");

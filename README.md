@@ -199,7 +199,15 @@ minute (`MOCK_FX_FIXED=true` holds them still); it checks each file's totals and
 malformed ones; results come `MOCK_RESULT_SECONDS` (30) after upload; an amount ending in
 .13 fails ("account closed"), and so does a payee named "REJECT ME"; its page shows the
 nostro balances. The Broker finds it at `CORRESPONDENT_URL` with `CORRESPONDENT_TOKEN`
-(without the token, payments abroad are off).
+(without the token, or with a blank one, payments abroad are off).
+
+It runs in Kubernetes and Compose as one more service, `correspondent-mock`, over HTTPS
+with its own certificate (`correspondent-mock.crt`), and with no Ingress and no published
+port. Only the Broker (rates) and the Settlement app (files and results) can reach it: in
+Kubernetes the network policy admits just those two and lets the mock connect to nothing;
+in Compose it sits alone with them on the internal `correspondent` network. A restart
+forgets every file and reopens the nostro accounts, so a payment whose file was sent
+before the restart never gets a result and stays *submitted*.
 
 ## Accounts
 
@@ -345,6 +353,7 @@ prints a fresh set:
 | `IDENTITY_SIGNING_KEY` | **Identity only** | signs the identity tokens the components pass to the Broker |
 | `IDENTITY_PUBLIC_KEY` | Broker | checks them |
 | `SESSION_CHECK_TOKEN` | Identity, the Bank, every component | asking Identity whether a session is good |
+| `CORRESPONDENT_TOKEN` | Broker, Settlement app, correspondent-mock | calls to the correspondent bank (`k8s/correspondent-keys.env`) |
 
 If the keys don't match, the Settlement page says so and won't write files. Losing the
 private key means the stored numbers can't be decrypted again: keep a copy safe.
@@ -498,6 +507,7 @@ replace every file. Where each one is used:
 | browser → Ingress (Kubernetes) | HTTPS (`web.crt`); `http://` is redirected to `https://` before reaching an app. Trust `ca.crt` in your browser, or accept the warning once per host |
 | browser → app (Compose) | plain HTTP, but the ports are published on 127.0.0.1 only: it never leaves your machine |
 | Ingress → app (Kubernetes) | HTTPS (each app's own `<app>.crt`). Traefik trusts only `ca.crt` and checks the app's name (`k8s/traefik-backend-tls.yaml`) |
+| Broker, Settlement app → correspondent bank | HTTPS (`correspondent-mock.crt`), trusted only through `ca.crt` (`BROKER_CA`), in Kubernetes and Compose alike. This hop carries the transaction files, with full account numbers |
 | Money hub → app `/health` (Kubernetes) | HTTPS: the hub trusts only `ca.crt` (`BROKER_CA`) when its `*_INTERNAL_URL` are `https://`, and won't start with a mix |
 | Compose, inside its networks | apps → Broker → Postgres as above; the hub's `/health` checks and browser → app are plain HTTP on the `apps` network and 127.0.0.1 |
 
@@ -543,15 +553,23 @@ cargo run -p settlement-app -- certgen k8s/certs
 cp k8s/broker-keys.env.example k8s/broker-keys.env          # paste the Broker section
 cp k8s/web-keys.env.example k8s/web-keys.env                # paste the web apps' section
 cp k8s/settlement-keys.env.example k8s/settlement-keys.env  # paste the Settlement section
+cp k8s/correspondent-keys.env.example k8s/correspondent-keys.env  # paste the correspondent section
 cargo run -p identity -- keygen                             # Identity's own keys:
 cp k8s/identity-keys.env.example k8s/identity-keys.env      # paste all four
 docker compose build                         # the cluster uses these locally built images
 kubectl apply -k k8s/                        # create / update everything
-kubectl -n payment-system get pods           # all nine should be Running
+kubectl -n payment-system get pods           # all thirteen should be Running
 # First time only: the first admin (see Sign-ins and the audit log)
 kubectl -n payment-system exec -it deploy/identity -c identity -- service add-admin <your-name>
 ```
 
+> **Adding the correspondent bank (phase 5):** run `keygen` and put just its
+> `CORRESPONDENT_TOKEN` in `k8s/correspondent-keys.env` (keep your other keys). The mock
+> needs a certificate, and `certgen` can't add one to an existing CA (its key is gone),
+> so generate a fresh `k8s/certs/` folder and trust the new `ca.crt` (see *Replacing the
+> certificates*). Then `docker compose build` and re-apply: the Broker and the Settlement
+> app pick up the mock at `https://correspondent-mock:3000`.
+>
 > **Moving to the Bank:** re-run `certgen k8s/certs` for the Bank's certificate (a new
 > CA: trust it again), add `IDENTITY_PUBLIC_KEY` to `k8s/identity-keys.env` (the Broker
 > needs it to start), and delete `k8s/users-keys.env` (the Users app is gone: users are
@@ -644,6 +662,10 @@ The Bank is then at http://localhost:8000 (`BANK_PORT`), from this machine only
 (127.0.0.1); nothing else has a published port. Compose gives
 the Broker only the public key and the Settlement app only the private key, and keeps
 Postgres on a network of its own that only the Broker joins (`data`, with no way out).
+The mock correspondent bank is likewise alone with the Broker and the Settlement app on
+`correspondent`. Set `CORRESPONDENT_TOKEN` in `.env` (from `keygen`): the mock won't start
+without it, and the Broker and the Settlement app then leave payments abroad off.
+`MOCK_RESULT_SECONDS` (default 30) sets how soon it answers.
 
 > **Linux hosts:** `certgen` writes the keys owner-only (0600), but the Broker runs as
 > user 10001 and Postgres as 999 in their containers. Give them their keys before
@@ -739,7 +761,10 @@ outbox files for a look afterwards; `--no-build` skips the build. Postgres uses 
 | Change masking | `crates/common/src/sensitive.rs` |
 | Change how numbers are encrypted | `crates/sealing/src/lib.rs` |
 | Change which accounts an instruction may use, or rail limits | `services/broker/src/account_checks.rs`, `Rail` in `crates/common/src/instructions.rs` |
-| Change a transaction file format | `services/settlement-app/src/files/` (`nacha.rs`, `bacs.rs`, `sepa.rs`, `card.rs`) |
+| Change a transaction file format | `services/settlement-app/src/files/` (`nacha.rs`, `bacs.rs`, `sepa.rs`, `wire.rs`, `card.rs`) |
+| Change exchange rates, quotes or the markup | `crates/common/src/fx.rs` (arithmetic), `services/broker/src/fx.rs` (quotes) |
+| Change how files reach the correspondent or results come back | `services/settlement-app/src/correspondent.rs`; the API in `crates/common/src/correspondent.rs` |
+| Change the mock correspondent bank | `services/correspondent-mock/` (`files.rs` checks files, `rates.rs` the rates); deployed by `k8s/correspondent-mock.yaml` |
 | Change how batches are claimed | `services/broker/src/settlement.rs` (types: `crates/common/src/settlement.rs`) |
 | Change Account Management (the Bank's own accounts) | `services/account-app/src/pages.rs`, `services/account-app/templates/accounts.html` |
 | Change the External accounts or Billers pages | `services/external-account-app/src/pages.rs`, `services/external-account-app/templates/` |

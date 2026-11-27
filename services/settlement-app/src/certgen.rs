@@ -7,6 +7,7 @@
 //! | `broker.crt`, `broker.key` | the Broker's HTTPS (`TLS_CERT`, `TLS_KEY`)                  |
 //! | `db.crt`, `db.key`       | Postgres                                                      |
 //! | `web.crt`, `web.key`     | the Kubernetes Ingress (bank.localhost and the old app hosts) |
+//! | `correspondent-mock.crt`, `.key` | the MOCK correspondent bank's HTTPS; the Broker and the Settlement app connect to it |
 //! | `<app>.crt`, `<app>.key` | each web app's own HTTPS in Kubernetes (`payment-app`, `transfer-app`, `disbursement-app`, `bill-payment-app`, `external-account-app`, `account-app`, `money-app`, `settlement-app`, `identity`, `bank`); the Bank, Traefik (to the Bank) and the Money hub connect to them |
 //!
 //! The CA's private key is never written: it signs these certificates and is gone. To
@@ -68,6 +69,7 @@ fn servers() -> Vec<(&'static str, Vec<String>)> {
         ("broker", service("broker")),
         ("db", service("db")),
         ("web", web),
+        ("correspondent-mock", service("correspondent-mock")),
     ];
     servers.extend(APPS.map(|app| (app, service(app))));
     servers
@@ -187,6 +189,8 @@ mod tests {
             "identity.key",
             "bank.crt",
             "bank.key",
+            "correspondent-mock.crt",
+            "correspondent-mock.key",
         ] {
             let text = fs::read_to_string(dir.join(f)).unwrap();
             assert!(text.starts_with("-----BEGIN "), "{f}");

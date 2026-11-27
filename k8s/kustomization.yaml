@@ -22,6 +22,7 @@ resources:
   - account-app.yaml
   - money-app.yaml
   - settlement-app.yaml
+  - correspondent-mock.yaml
   - identity.yaml
   - bank.yaml
   - ingress.yaml
@@ -31,7 +32,8 @@ resources:
 
 # Secrets come from git-ignored files next to this one (copy each *.example):
 # - secrets.env: database credentials
-# - broker-keys.env / web-keys.env / settlement-keys.env: from `settlement-app keygen`.
+# - broker-keys.env / web-keys.env / settlement-keys.env / correspondent-keys.env: from
+#   `settlement-app keygen`.
 # - identity-keys.env: from `identity keygen`.
 #   They're separate Secrets so the Broker never gets the private key and the web apps
 #   never get the settlement token.
@@ -48,6 +50,10 @@ secretGenerator:
   - name: web-keys
     envs:
       - web-keys.env
+  # The correspondent bank's token: the Broker, the Settlement app and the mock.
+  - name: correspondent-keys
+    envs:
+      - correspondent-keys.env
   # From `identity keygen` (identity-keys.env.example).
   - name: identity-keys
     envs:
@@ -98,6 +104,10 @@ secretGenerator:
     files:
       - certs/settlement-app.crt
       - certs/settlement-app.key
+  - name: correspondent-mock-tls
+    files:
+      - certs/correspondent-mock.crt
+      - certs/correspondent-mock.key
   - name: identity-tls
     files:
       - certs/identity.crt

@@ -1,5 +1,6 @@
-# Settlement web app: writes the transaction files sent to the banks. Public through
-# the Ingress (settlement.localhost); talks only to the Broker.
+# Settlement web app: writes the transaction files sent to the banks. Reached through
+# the Bank (/money/settlement); talks to the Broker, Identity and the correspondent bank
+# (Bacs, SEPA and wire files, and their results).
 #
 # It's the only service with the private key (settlement-keys), so the only place
 # account numbers are ever decrypted. Finished files go to its own outbox volume,
@@ -86,6 +87,14 @@ spec:
               value: /certs/settlement-app.crt
             - name: TLS_KEY
               value: /certs/settlement-app.key
+            # Bacs, SEPA and wire files go to it once written; their results are fetched
+            # every CORRESPONDENT_POLL_SECONDS (15).
+            # The correspondent bank (the MOCK in this cluster), over HTTPS checked against
+            # the internal CA, with the token it shares with the Broker.
+            - name: CORRESPONDENT_URL
+              value: https://correspondent-mock:3000
+            - name: CORRESPONDENT_TOKEN
+              valueFrom: { secretKeyRef: { name: correspondent-keys, key: CORRESPONDENT_TOKEN } }
             - name: RUST_LOG
               value: info
             - name: SEAL_PRIVATE_KEY

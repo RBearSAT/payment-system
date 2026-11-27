@@ -51,7 +51,7 @@ pub struct FxSettings {
 
 impl FxSettings {
     pub fn from_env() -> anyhow::Result<Self> {
-        let correspondent = if env::var("CORRESPONDENT_TOKEN").is_ok() {
+        let correspondent = if common::correspondent::configured() {
             let client = CorrespondentClient::from_env()?;
             tracing::info!("correspondent bank at {}", client.base_url());
             Some(client)

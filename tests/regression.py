@@ -70,8 +70,9 @@ BASES = dict(money="/money", payments="/money/payments", transfers="/money/trans
              disbursements="/money/disbursements", billpay="/money/bill-payments",
              settlement2="/money/settlement", wrongbic="/money/settlement")
 BASE_OF = {P[k]: v for k, v in BASES.items()}
-# Served over HTTPS (our CA), like every hop in Kubernetes: the Broker, and one web app.
-TLS_PORTS = (P["broker"], P["broker2"], P["tlsapp"])
+# Served over HTTPS (our CA), like every hop in Kubernetes: the Broker, one web app, and
+# the mock correspondent bank.
+TLS_PORTS = (P["broker"], P["broker2"], P["tlsapp"], P["correspondent"])
 
 results = []          # (section, name, ok, detail)
 section = "setup"
@@ -168,7 +169,7 @@ def req(port, method, path, body=None, headers=None, form=None, raw=None, anon=F
 
 TOKEN = None      # SETTLEMENT_TOKEN
 APP_TOKEN = None  # the web apps' token
-CORRESPONDENT_TOKEN = secrets.token_urlsafe(32)  # the Broker's and Settlement's, for the mock
+CORRESPONDENT_TOKEN = ""  # the Broker's and Settlement's, for the mock: from keygen in boot()
 
 
 def broker(method, path, body=None, raw=None, auth=False, token=None, anon=False, user="regress-bot",
@@ -407,8 +408,11 @@ HUB_COMPONENTS = {"PAYMENTS": "payments", "TRANSFERS": "transfers", "DISBURSEMEN
 
 def boot():
     global TOKEN, APP_TOKEN, ADMIN_TOKEN, WEB_AUTH, BOB_AUTH, BOB_PW, DB_URL, BROKER_DB_PASSWORD
-    global IKEYS, SESSION
+    global IKEYS, SESSION, CORRESPONDENT_TOKEN
     keys, other = keygen(), keygen()
+    CORRESPONDENT_TOKEN = keys.get("CORRESPONDENT_TOKEN", "")
+    check("keygen issues a correspondent token (32+ characters, fresh each time)",
+          len(CORRESPONDENT_TOKEN) >= 32 and CORRESPONDENT_TOKEN != other.get("CORRESPONDENT_TOKEN"))
     IKEYS = identity_keygen()
     BROKER_DB_PASSWORD = keys["BROKER_DB_PASSWORD"]
     out = broker_migrate(BROKER_DB_PASSWORD)
@@ -452,15 +456,17 @@ def boot():
     # The MOCK correspondent bank, with rates held still so the sums can be checked.
     launch("correspondent", "correspondent-mock", dict(PORT=str(P["correspondent"]), MOCK_FX_FIXED="true",
                                                        MOCK_RESULT_SECONDS="2",
-                                                       CORRESPONDENT_TOKEN=CORRESPONDENT_TOKEN))
+                                                       CORRESPONDENT_TOKEN=CORRESPONDENT_TOKEN,
+                                                       TLS_CERT=os.path.join(CERTS, "correspondent-mock.crt"),
+                                                       TLS_KEY=os.path.join(CERTS, "correspondent-mock.key")))
     check("the mock correspondent bank starts", wait_up(P["correspondent"]))
     launch("broker", "broker", dict(DATABASE_URL=DB_URL, PORT=str(P["broker"]), **tls,
                                     SEAL_PUBLIC_KEY=keys["SEAL_PUBLIC_KEY"],
                                     FINGERPRINT_KEY=keys["FINGERPRINT_KEY"], SETTLEMENT_TOKEN=TOKEN,
                                     APP_TOKEN=APP_TOKEN, ADMIN_TOKEN=ADMIN_TOKEN,
                                     IDENTITY_PUBLIC_KEY=IKEYS["IDENTITY_PUBLIC_KEY"],
-                                    CORRESPONDENT_URL=f"http://127.0.0.1:{P['correspondent']}",
-                                    CORRESPONDENT_TOKEN=CORRESPONDENT_TOKEN))
+                                    CORRESPONDENT_URL=f"https://127.0.0.1:{P['correspondent']}",
+                                    CORRESPONDENT_TOKEN=CORRESPONDENT_TOKEN, **ca))
     check("Broker starts as the broker role", wait_up(P["broker"]))
     made = [make_user("bob", bob_pw)[0], make_user("regress-bot", secrets.token_urlsafe(18))[0]]
     check("an admin adds users through the Broker", made == [201, 201], str(made))
@@ -471,7 +477,7 @@ def boot():
     web = dict(IDENTITY_URL=f"http://127.0.0.1:{P['identity']}",
                SESSION_CHECK_TOKEN=IKEYS["SESSION_CHECK_TOKEN"])
     burl = f"https://127.0.0.1:{P['broker']}"
-    corr = dict(CORRESPONDENT_URL=f"http://127.0.0.1:{P['correspondent']}",
+    corr = dict(CORRESPONDENT_URL=f"https://127.0.0.1:{P['correspondent']}",
                 CORRESPONDENT_TOKEN=CORRESPONDENT_TOKEN, CORRESPONDENT_POLL_SECONDS="1")
     launch("settlement", "settlement-app", dict(BROKER_URL=burl, PORT=str(P["settlement"]),
                                                 SEAL_PRIVATE_KEY=keys["SEAL_PRIVATE_KEY"],
@@ -1951,6 +1957,19 @@ def access_tests(R):
 
 def tls_tests():
     start("TLS")
+    # The mock correspondent bank too: HTTPS only, under its own certificate.
+    try:
+        c = http.client.HTTPConnection("127.0.0.1", P["correspondent"], timeout=10)
+        c.request("GET", "/health")
+        plain = c.getresponse().status
+    except (OSError, http.client.HTTPException) as e:
+        plain = type(e).__name__
+    check("plain HTTP to the correspondent gets no answer", plain != 200, str(plain))
+    for name in ("broker", "settlement"):
+        with open(os.path.join(WORK, f"{name}.log"), encoding="utf-8", errors="replace") as f:
+            log = f.read()
+        check(f"the {name} reaches the correspondent over HTTPS (no plain-HTTP warning)",
+              "correspondent bank at https://" in log and "CORRESPONDENT_URL http" not in log)
     # The Broker only speaks HTTPS.
     try:
         c = http.client.HTTPConnection("127.0.0.1", P["broker"], timeout=10)
