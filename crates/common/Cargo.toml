@@ -16,6 +16,8 @@ reqwest.workspace = true
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde.workspace = true
 sha2 = "0.11"
+hmac = "0.13"
+getrandom = "0.4"
 tokio.workspace = true
 tower-http.workspace = true
 # Already in the build via axum-server: named here to set its HTTP/1 limits.

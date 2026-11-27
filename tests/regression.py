@@ -81,6 +81,7 @@ def start(name):
 
 WEB_AUTH = None  # "Basic …" for the web apps, as alice; set in boot()
 BOB_AUTH = None  # the same, as bob (role user)
+BOB_PW = None  # bob's password
 ADMIN_TOKEN = None  # the Users app's token
 
 
@@ -232,6 +233,16 @@ def make_user(name, password, role="user"):
                   token=ADMIN_TOKEN, user="alice")
 
 
+def http_get_raw(port, path, headers):
+    """A GET that also returns the response headers (lower-cased): (status, headers, text)."""
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+    c.request("GET", path, headers=headers)
+    r = c.getresponse()
+    out = r.status, {k.lower(): v for k, v in r.getheaders()}, r.read().decode("utf-8", "replace")
+    c.close()
+    return out
+
+
 def basic(name, password):
     return "Basic " + base64.b64encode(f"{name}:{password}".encode()).decode()
 
@@ -243,7 +254,7 @@ def broker_migrate(password, url=None):
 
 
 def boot():
-    global TOKEN, APP_TOKEN, ADMIN_TOKEN, WEB_AUTH, BOB_AUTH, DB_URL, BROKER_DB_PASSWORD
+    global TOKEN, APP_TOKEN, ADMIN_TOKEN, WEB_AUTH, BOB_AUTH, BOB_PW, DB_URL, BROKER_DB_PASSWORD
     keys, other = keygen(), keygen()
     BROKER_DB_PASSWORD = keys["BROKER_DB_PASSWORD"]
     out = broker_migrate(BROKER_DB_PASSWORD)
@@ -267,6 +278,7 @@ def boot():
     check("... or take a short password", out.returncode != 0 and "16" in out.stderr, (out.stdout + out.stderr)[-200:])
     WEB_AUTH = basic("alice", alice_pw)
     BOB_AUTH = basic("bob", bob_pw)
+    BOB_PW = bob_pw
     web = {}
     outbox = os.path.join(WORK, "outbox")
     os.makedirs(outbox, exist_ok=True)
@@ -1309,6 +1321,79 @@ def users_tests():
     check("passwords never appear in any app's log",
           not any(pw in open(os.path.join(WORK, f), encoding="utf-8", errors="replace").read()
                   for f in os.listdir(WORK) if f.endswith(".log") for pw in (carol_pw, new_pw, own_pw)))
+    password_rule_tests(carol_id)
+    sign_in_limit_tests()
+
+
+def password_rule_tests(carol_id):
+    start("Password rules")
+    for pw, why in (("aaaaaaaaaaaaaaaaaaaa", "different characters"),
+                    ("horsebatteryhorsebattery", "repeated"),
+                    ("MyPassword is plenty long", "password"),
+                    ("qwertyuiop horse battery", "qwerty")):
+        s, _, page, _ = req(P["users"], "POST", "/users",
+                            form={"name": "frank", "role": "user", "password": pw, "confirm_password": pw})
+        check(f"the Users app refuses a password that's {why}", s == 400 and why in page, str(s))
+    s, js, _, _ = broker("POST", "/users", {"name": "frank", "password": "frank horse battery staple", "role": "user"},
+                         token=ADMIN_TOKEN, user="alice")
+    check("the Broker refuses a password with the user's own name in it", s == 400 and "name" in str(js), f"{s} {js}")
+    s, js, _, _ = broker("POST", f"/users/{carol_id}/password", {"password": "Carol on a long horse ride"},
+                         token=ADMIN_TOKEN, user="alice")
+    check("... also when an admin sets one (it looks the name up)", s == 400 and "name" in str(js), f"{s} {js}")
+    s, js, _, _ = broker("POST", "/auth/password",
+                         {"current_password": "whatever it is", "new_password": "password1234567890"}, user="carol")
+    check("... and when you change your own", s == 400 and "password" in str(js), f"{s} {js}")
+    out = add_admin("grace", "letmein letmein letmein")
+    check("`add-admin` refuses a common password", out.returncode != 0 and "letmein" in out.stderr,
+          (out.stdout + out.stderr)[-200:])
+    check("none of them was added", psql("SELECT count(*) FROM users WHERE name IN ('frank', 'grace')") == "0")
+
+
+def sign_in_limit_tests():
+    start("Sign-in limits")
+
+    def attempt(name, password, client):
+        return broker("POST", "/auth/sign-in", {"name": name, "password": password, "client": client}, user=None)
+
+    # One name from one address: five wrong passwords, then a pause, even for the right one.
+    wrong = [attempt("bob", f"not bob's password {i}", "203.0.113.7") for i in range(5)]
+    check("five wrong passwords for a name are just wrong (no one signed in)",
+          all(s == 200 and js is None for s, js, _, _ in wrong), str([w[0] for w in wrong]))
+    s, js, _, _ = attempt("bob", "not bob's password 6", "203.0.113.7")
+    check("the sixth from that address gets 429, saying how long to wait",
+          s == 429 and "try again in" in str(js), f"{s} {js}")
+    s, js, _, _ = attempt("bob", BOB_PW, "203.0.113.7")
+    check("... even with the right password (so guessing gains nothing)", s == 429, f"{s} {js}")
+    s, js, _, _ = attempt("bob", BOB_PW, "203.0.113.8")
+    check("bob still signs in from another address (a guesser can't lock him out)",
+          s == 200 and js and js["name"] == "bob", f"{s} {js}")
+
+    # One address, any names: thirty attempts that aren't right in a minute.
+    results = [attempt(f"nobody{i}", "not a real password", "203.0.113.9")[0] for i in range(30)]
+    check("an address gets thirty wrong sign-ins a minute, across names", results == [200] * 30, str(results))
+    s, _, _, _ = attempt("nobody-else", "not a real password", "203.0.113.9")
+    check("... then 429 for any name", s == 429, str(s))
+    s, _, _, _ = attempt("nobody-else", "not a real password", "203.0.113.10")
+    check("... while other addresses carry on", s == 200, str(s))
+    s, js, _, _ = attempt("bob", BOB_PW, "203.0.113.9")
+    check("... the right password from that address waits too", s == 429, f"{s} {js}")
+
+    # Through a web app (not behind a proxy here): X-Forwarded-For is the browser's to fake,
+    # so it's ignored, and the sixth try is a page that says to wait.
+    codes = []
+    for i in range(5):
+        codes.append(req(P["payments"], "GET", "/", headers={
+            "authorization": basic("henry", f"not henry's password {i}"),
+            "x-forwarded-for": f"198.51.100.{i}"})[0])
+    check("a web app asks again after each wrong password", codes == [401] * 5, str(codes))
+    r = http_get_raw(P["payments"], "/", {"authorization": basic("henry", "not henry's password 6"),
+                                           "x-forwarded-for": "198.51.100.99"})
+    check("... then shows 'Too many sign-in attempts' (429) instead, without asking again",
+          r[0] == 429 and "Too many sign-in attempts" in r[2] and "www-authenticate" not in r[1], str(r[0]))
+    check("... with Retry-After: 60", r[1].get("retry-after") == "60", str(r[1].get("retry-after")))
+    check("... and a made-up X-Forwarded-For didn't get around it (it's ignored here)", r[0] == 429)
+    logs = open(os.path.join(WORK, "broker.log"), encoding="utf-8", errors="replace").read()
+    check("the Broker logs refused attempts with the address", "too many attempts" in logs and "203.0.113.7" in logs)
 
 
 def database_tests(keys):

@@ -2,7 +2,9 @@
 //!
 //! - `POST /auth/sign-in` (any caller): is this name and password right? Answers who they
 //!   are (name, role), or `null`. Disabled users and unknown names get `null` too, after
-//!   the same argon2 check, so the time taken doesn't tell them apart.
+//!   the same argon2 check, so the time taken doesn't tell them apart. Too many attempts
+//!   get 429 without a check (see [`crate::throttle`]): per name and per browser address,
+//!   which the web app passes on.
 //! - `POST /auth/password` (any caller): the signed-in person changes their own password,
 //!   giving the current one.
 //! - `/users…` (the Users app's `ADMIN_TOKEN`, and only for an active admin): list, add,
@@ -10,9 +12,16 @@
 //!   can't disable or demote themselves, so there is always one admin left.
 //!
 //! Every change is in the audit log. Hashing is slow on purpose (about 19 MiB and a few
-//! tens of milliseconds each), so at most two run at once.
+//! tens of milliseconds each), so at most two run at once, and a request that can't get
+//! a turn within [`HASH_WAIT`] gets 503 rather than waiting on: a queue of them would
+//! otherwise make everyone's sign-in time out.
 
-use std::{io::IsTerminal, sync::OnceLock};
+use std::{
+    io::IsTerminal,
+    net::IpAddr,
+    sync::{LazyLock, OnceLock},
+    time::{Duration, Instant},
+};
 
 use axum::{
     Extension, Json, Router,
@@ -33,6 +42,7 @@ use crate::{
     AppState, audit,
     auth::{self, Actor},
     error::AppError,
+    throttle::Throttle,
 };
 
 pub fn routes(state: AppState) -> Router<AppState> {
@@ -55,12 +65,29 @@ pub fn routes(state: AppState) -> Router<AppState> {
 
 static HASHING: Semaphore = Semaphore::const_new(2);
 
+/// The longest a request waits for a turn to hash: under the web apps' 3-second limit
+/// for a Broker call, so they get a clear answer.
+pub const HASH_WAIT: Duration = Duration::from_secs(2);
+
+static THROTTLE: LazyLock<Throttle> = LazyLock::new(Throttle::default);
+
+/// A turn at hashing, or 503 if there isn't one within [`HASH_WAIT`].
+async fn hashing_turn() -> Result<tokio::sync::SemaphorePermit<'static>, AppError> {
+    match tokio::time::timeout(HASH_WAIT, HASHING.acquire()).await {
+        Ok(Ok(permit)) => Ok(permit),
+        Ok(Err(e)) => Err(AppError::Internal(e.to_string())),
+        Err(_) => {
+            tracing::warn!("password checks are all busy: refused one");
+            Err(AppError::Busy(
+                "too many sign-ins at once: try again in a moment".into(),
+            ))
+        }
+    }
+}
+
 /// Hash a new password (off the async threads, two at a time).
 async fn hash(password: String) -> Result<String, AppError> {
-    let _permit = HASHING
-        .acquire()
-        .await
-        .map_err(|e| AppError::Internal(e.to_string()))?;
+    let _permit = hashing_turn().await?;
     tokio::task::spawn_blocking(move || users::hash_password(&password))
         .await
         .map_err(|e| AppError::Internal(e.to_string()))?
@@ -80,10 +107,7 @@ async fn verify(hash: Option<String>, password: String) -> Result<bool, AppError
             })
             .clone(),
     };
-    let _permit = HASHING
-        .acquire()
-        .await
-        .map_err(|e| AppError::Internal(e.to_string()))?;
+    let _permit = hashing_turn().await?;
     let ok = tokio::task::spawn_blocking(move || users::verify_password(&hash, &password))
         .await
         .map_err(|e| AppError::Internal(e.to_string()))?;
@@ -137,6 +161,22 @@ async fn sign_in(
     if !valid_name(&req.name) || req.password.chars().count() > MAX_PASSWORD_LEN {
         return Ok(Json(None));
     }
+    // An address that isn't one (or none) shares one allowance with all the others.
+    let client = req
+        .client
+        .as_deref()
+        .and_then(|c| c.parse::<IpAddr>().ok())
+        .map_or_else(|| "unknown".to_string(), |ip| ip.to_string());
+    let attempt = match THROTTLE.start(&req.name, &client, Instant::now()) {
+        Ok(attempt) => attempt,
+        Err(wait) => {
+            tracing::warn!(user = %req.name, client, "sign-in refused: too many attempts");
+            return Err(AppError::TooManyRequests(format!(
+                "too many sign-in attempts: try again in {} seconds",
+                wait.as_secs().max(1)
+            )));
+        }
+    };
     let row: Option<(String, String, bool)> =
         sqlx::query_as("SELECT password_hash, role, active FROM users WHERE name = $1")
             .bind(&req.name)
@@ -148,12 +188,15 @@ async fn sign_in(
     };
     let right = verify(hash, req.password).await?;
     match role {
-        Some(role) if right && active => Ok(Json(Some(SignedIn {
-            name: req.name,
-            role,
-        }))),
+        Some(role) if right && active => {
+            THROTTLE.succeeded(attempt);
+            Ok(Json(Some(SignedIn {
+                name: req.name,
+                role,
+            })))
+        }
         _ => {
-            tracing::warn!(user = %req.name, "sign-in refused");
+            tracing::warn!(user = %req.name, client, "sign-in refused");
             Ok(Json(None))
         }
     }
@@ -166,7 +209,7 @@ async fn change_own_password(
 ) -> Result<Json<User>, AppError> {
     let name = actor.user()?.to_string();
     let req = body(payload)?;
-    users::check_new_password(&req.new_password).map_err(AppError::BadRequest)?;
+    users::check_new_password(&name, &req.new_password).map_err(AppError::BadRequest)?;
     let hash_now: Option<String> =
         sqlx::query_scalar("SELECT password_hash FROM users WHERE name = $1 AND active")
             .bind(&name)
@@ -257,7 +300,7 @@ async fn create(
             "a name is 1-64 letters, digits, '.', '_', '-' or '@'".into(),
         ));
     }
-    users::check_new_password(&req.password).map_err(AppError::BadRequest)?;
+    users::check_new_password(&req.name, &req.password).map_err(AppError::BadRequest)?;
     {
         let mut conn = s.db.acquire().await?;
         require_admin(&mut conn, &actor).await?;
@@ -372,10 +415,15 @@ async fn reset_password(
     payload: Result<Json<PasswordReset>, JsonRejection>,
 ) -> Result<Json<User>, AppError> {
     let req = body(payload)?;
-    users::check_new_password(&req.password).map_err(AppError::BadRequest)?;
     {
         let mut conn = s.db.acquire().await?;
         require_admin(&mut conn, &actor).await?;
+        let name: String = sqlx::query_scalar("SELECT name FROM users WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&mut *conn)
+            .await?
+            .ok_or(AppError::NotFound)?;
+        users::check_new_password(&name, &req.password).map_err(AppError::BadRequest)?;
     }
     let new_hash = hash(req.password).await?;
     let mut tx = s.db.begin().await?;
@@ -414,7 +462,7 @@ pub async fn add_admin(db: &PgPool, name: &str) -> anyhow::Result<()> {
         std::io::stdin().read_line(&mut line)?;
         line.trim_end_matches(['\r', '\n']).to_string()
     };
-    users::check_new_password(&password).map_err(|e| anyhow::anyhow!(e))?;
+    users::check_new_password(name, &password).map_err(|e| anyhow::anyhow!(e))?;
     let password_hash =
         tokio::task::spawn_blocking(move || users::hash_password(&password)).await??;
     let mut tx = db.begin().await?;

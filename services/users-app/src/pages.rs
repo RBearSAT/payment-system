@@ -168,7 +168,7 @@ async fn create(
     if form.password != form.confirm_password {
         return refuse("the password and its confirmation don't match".into()).await;
     }
-    if let Err(msg) = users::check_new_password(&form.password) {
+    if let Err(msg) = users::check_new_password(&form.name, &form.password) {
         return refuse(msg).await;
     }
     let new = NewUser {
@@ -238,7 +238,7 @@ async fn set_password(
     if form.password != form.confirm_password {
         return error_page(&ctx, "the password and its confirmation don't match".into()).await;
     }
-    if let Err(msg) = users::check_new_password(&form.password) {
+    if let Err(msg) = users::check_new_password("", &form.password) {
         return error_page(&ctx, msg).await;
     }
     let reset = PasswordReset {
