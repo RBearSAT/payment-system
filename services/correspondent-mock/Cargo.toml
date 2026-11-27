@@ -1,0 +1,22 @@
+[package]
+name = "correspondent-mock"
+description = "MOCK correspondent bank for testing: exchange rates, foreign payment files, results and the Bank's nostro accounts."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+common.workspace = true
+anyhow.workspace = true
+axum.workspace = true
+chrono.workspace = true
+getrandom = "0.4"
+rust_decimal.workspace = true
+serde.workspace = true
+serde_json = "1"
+sha2 = "0.11"
+tokio.workspace = true
+tracing.workspace = true
+zeroize.workspace = true
+# Reads the SEPA and wire pain.001 files (read-only, no DTDs, no entity expansion).
+roxmltree = "0.20"

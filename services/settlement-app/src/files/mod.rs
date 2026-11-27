@@ -88,7 +88,7 @@ pub fn own_account(rail: Rail, o: &Originator) -> Option<OpenedParty> {
             o.sepa_iban.clone(),
             "the Bank (EUR)",
         ),
-        Rail::Book | Rail::Ach | Rail::Card => return None,
+        Rail::Book | Rail::Ach | Rail::Card | Rail::Wire => return None,
     };
     Some(OpenedParty {
         party: SettlementParty {
@@ -137,6 +137,7 @@ pub fn build(
         Rail::Bacs => bacs::build(batch_id, items, originator, now)?,
         Rail::Sepa => sepa::build(batch_id, items, originator, now)?,
         Rail::Card => card::build(batch_id, items)?,
+        Rail::Wire => return Err("wires aren't filed yet".into()),
     };
     let extension = match rail {
         Rail::Book => "",
@@ -144,6 +145,7 @@ pub fn build(
         Rail::Bacs => "txt",
         Rail::Sepa => "xml",
         Rail::Card => "csv",
+        Rail::Wire => "xml",
     };
     Ok(File {
         name: format!(

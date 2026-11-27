@@ -14,6 +14,7 @@ members = [
     "services/bill-payment-app",
     "services/money-app",
     "services/settlement-app",
+    "services/correspondent-mock",
     "services/identity",
     "services/bank",
 ]
@@ -34,9 +35,11 @@ chrono = { version = "0.4", features = ["serde"] }
 # reqwest: only the private CA we hand it is trusted (manual roots).
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-manual-roots"] }
 serde = { version = "1", features = ["derive"] }
-sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "macros", "migrate", "chrono"] }
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "macros", "migrate", "chrono", "rust_decimal"] }
 tokio = { version = "1", features = ["full"] }
 tower-http = { version = "0.6", features = ["trace", "set-header", "timeout"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 zeroize = "1"
+# Exchange rates: fixed-point decimals (NUMERIC in Postgres), never floats.
+rust_decimal = { version = "1", default-features = false, features = ["std"] }

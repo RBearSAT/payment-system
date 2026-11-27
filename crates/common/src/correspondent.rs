@@ -1,0 +1,234 @@
+//! The correspondent bank: who pays foreign payments for the Bank, from the Bank's own
+//! accounts there (its nostro accounts, one per currency), and who sets exchange rates.
+//!
+//! For this test system it's `correspondent-mock`; `CORRESPONDENT_URL` points at it, so
+//! a real one could take its place behind the same API. Every call carries
+//! `Authorization: Bearer $CORRESPONDENT_TOKEN`; only the Broker (rates) and the
+//! Settlement app (files and results) hold it.
+//!
+//! | Method | Path                    | What                                              |
+//! |--------|-------------------------|---------------------------------------------------|
+//! | GET    | `/rates?base=USD`       | Mid-market rates ([`crate::fx::RateSheet`])       |
+//! | POST   | `/files`                | Upload a Bacs, SEPA or wire file ([`FileUpload`]); 201 [`FileAccepted`], or 400 if it's malformed |
+//! | GET    | `/files/{id}/results`   | How each payment in it went ([`FileResults`])     |
+//! | GET    | `/nostro`               | The Bank's balances there ([`NostroStatement`])   |
+
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
+
+use crate::{broker::internal_http_client, fx::RateSheet, instructions::Rail};
+
+/// Body of `POST /files`. The file holds full account numbers, so it only ever travels
+/// over TLS, and the correspondent doesn't send it back.
+#[derive(Serialize, Deserialize)]
+pub struct FileUpload {
+    pub rail: Rail,
+    pub file_name: String,
+    #[serde(with = "zeroizing_text")]
+    pub contents: Zeroizing<String>,
+}
+
+/// Serde for a [`Zeroizing`] string, so the file is wiped wherever it's dropped.
+mod zeroizing_text {
+    use serde::{Deserialize, Deserializer, Serializer};
+    use zeroize::Zeroizing;
+
+    pub fn serialize<S: Serializer>(text: &Zeroizing<String>, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(text)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Zeroizing<String>, D::Error> {
+        String::deserialize(d).map(Zeroizing::new)
+    }
+}
+
+impl std::fmt::Debug for FileUpload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FileUpload")
+            .field("rail", &self.rail)
+            .field("file_name", &self.file_name)
+            .field("contents", &"[redacted]")
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileAccepted {
+    /// The correspondent's id for it, to ask for its results.
+    pub file_id: String,
+    pub payments: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FileStatus {
+    /// Still being paid: ask again later.
+    Processing,
+    /// Every payment has its result.
+    Done,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileResults {
+    pub file_id: String,
+    pub status: FileStatus,
+    /// Empty while processing.
+    pub payments: Vec<PaymentResult>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PaymentResult {
+    /// Our instruction, from the file's own reference (`PI-12`, `PI12 …`).
+    pub instruction_id: i64,
+    pub completed: bool,
+    /// Why it failed, in words ("account closed").
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NostroStatement {
+    pub accounts: Vec<NostroAccount>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NostroAccount {
+    pub currency: String,
+    pub opening_minor: i64,
+    pub balance_minor: i64,
+    /// Newest first.
+    pub entries: Vec<NostroEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NostroEntry {
+    pub at: chrono::DateTime<chrono::Utc>,
+    pub instruction_id: i64,
+    pub amount_minor: i64,
+    pub file_id: String,
+}
+
+#[derive(Debug)]
+pub enum CorrespondentError {
+    /// It answered, and refused (the reason is its own words).
+    Refused(String),
+    /// It couldn't be reached, or answered nonsense.
+    Unavailable(String),
+}
+
+impl std::fmt::Display for CorrespondentError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refused(m) => write!(f, "the correspondent refused: {m}"),
+            Self::Unavailable(m) => write!(f, "the correspondent is unavailable: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for CorrespondentError {}
+
+/// A client for the correspondent at `CORRESPONDENT_URL`, with `CORRESPONDENT_TOKEN`.
+/// Over HTTPS it trusts only the internal CA (`BROKER_CA`), like every other hop.
+#[derive(Clone)]
+pub struct CorrespondentClient {
+    http: reqwest::Client,
+    base_url: String,
+    token: std::sync::Arc<Zeroizing<String>>,
+}
+
+impl CorrespondentClient {
+    pub fn new(base_url: &str, token: Zeroizing<String>) -> anyhow::Result<Self> {
+        let https = base_url.starts_with("https://");
+        if !https {
+            tracing::warn!(
+                "CORRESPONDENT_URL {base_url} is plain HTTP: files cross the network unencrypted"
+            );
+        }
+        Ok(Self {
+            http: internal_http_client("CORRESPONDENT_URL", https, Duration::from_secs(10))?,
+            base_url: base_url.trim_end_matches('/').to_string(),
+            token: std::sync::Arc::new(token),
+        })
+    }
+
+    /// From `CORRESPONDENT_URL` (default `http://correspondent-mock:3000`) and
+    /// `CORRESPONDENT_TOKEN` (required).
+    pub fn from_env() -> anyhow::Result<Self> {
+        let url = std::env::var("CORRESPONDENT_URL")
+            .unwrap_or_else(|_| "http://correspondent-mock:3000".into());
+        let token = std::env::var("CORRESPONDENT_TOKEN")
+            .map_err(|_| anyhow::anyhow!("CORRESPONDENT_TOKEN must be set"))?;
+        if token.len() < 32 {
+            anyhow::bail!("CORRESPONDENT_TOKEN must be at least 32 characters");
+        }
+        Self::new(&url, Zeroizing::new(token))
+    }
+
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    pub async fn rates(&self, base: &str) -> Result<RateSheet, CorrespondentError> {
+        self.send(
+            self.http
+                .get(format!("{}/rates?base={base}", self.base_url)),
+        )
+        .await
+    }
+
+    pub async fn upload(&self, file: &FileUpload) -> Result<FileAccepted, CorrespondentError> {
+        self.send(
+            self.http
+                .post(format!("{}/files", self.base_url))
+                .json(file),
+        )
+        .await
+    }
+
+    pub async fn results(&self, file_id: &str) -> Result<FileResults, CorrespondentError> {
+        let id: String = file_id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+            .collect();
+        self.send(
+            self.http
+                .get(format!("{}/files/{id}/results", self.base_url)),
+        )
+        .await
+    }
+
+    pub async fn nostro(&self) -> Result<NostroStatement, CorrespondentError> {
+        self.send(self.http.get(format!("{}/nostro", self.base_url)))
+            .await
+    }
+
+    async fn send<T: serde::de::DeserializeOwned>(
+        &self,
+        request: reqwest::RequestBuilder,
+    ) -> Result<T, CorrespondentError> {
+        let response = request
+            .bearer_auth(self.token.as_str())
+            .send()
+            .await
+            .map_err(|e| CorrespondentError::Unavailable(e.without_url().to_string()))?;
+        let status = response.status();
+        if status.is_success() {
+            return response
+                .json()
+                .await
+                .map_err(|e| CorrespondentError::Unavailable(format!("unexpected answer: {e}")));
+        }
+        let text = response.text().await.unwrap_or_default();
+        let message = serde_json::from_str::<serde_json::Value>(&text)
+            .ok()
+            .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_string))
+            .unwrap_or_else(|| format!("HTTP {status}"));
+        if status.is_client_error() {
+            Err(CorrespondentError::Refused(message))
+        } else {
+            Err(CorrespondentError::Unavailable(message))
+        }
+    }
+}
