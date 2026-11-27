@@ -45,7 +45,7 @@ spec:
             matchExpressions:
               - key: app.kubernetes.io/name
                 operator: In
-                values: [payment-app, transfer-app, account-app, money-app, settlement-app]
+                values: [payment-app, transfer-app, disbursement-app, bill-payment-app, account-app, external-account-app, money-app, settlement-app]
       ports:
         - port: 8080
   egress:
@@ -77,7 +77,8 @@ spec:
   podSelector: {}
   policyTypes: ["Ingress", "Egress"]
 ---
-# Payments, Transfers, Accounts and Settlement: reached by the Bank (the browser's way in)
+# Payments, Transfers, Disbursements, Bill payments, Accounts, External accounts and
+# Settlement: reached by the Bank (the browser's way in)
 # and by the Money hub's /health checks; they call only the Broker, and Identity to check
 # sessions. The Settlement app holds the private key, so it in particular can't send
 # anything elsewhere.
@@ -90,7 +91,7 @@ spec:
     matchExpressions:
       - key: app.kubernetes.io/name
         operator: In
-        values: [payment-app, transfer-app, account-app, settlement-app]
+        values: [payment-app, transfer-app, disbursement-app, bill-payment-app, account-app, external-account-app, settlement-app]
   policyTypes: ["Ingress", "Egress"]
   ingress:
     - from:
@@ -155,7 +156,7 @@ spec:
             matchExpressions:
               - key: app.kubernetes.io/name
                 operator: In
-                values: [payment-app, transfer-app, account-app, settlement-app]
+                values: [payment-app, transfer-app, disbursement-app, bill-payment-app, account-app, external-account-app, settlement-app]
       ports:
         - port: 3000
     - to:
@@ -192,7 +193,7 @@ spec:
             matchExpressions:
               - key: app.kubernetes.io/name
                 operator: In
-                values: [bank, payment-app, transfer-app, account-app, money-app, settlement-app]
+                values: [bank, payment-app, transfer-app, disbursement-app, bill-payment-app, account-app, external-account-app, money-app, settlement-app]
       ports:
         - port: 3000
   egress:
@@ -240,7 +241,7 @@ spec:
             matchExpressions:
               - key: app.kubernetes.io/name
                 operator: In
-                values: [identity, payment-app, transfer-app, account-app, money-app, settlement-app]
+                values: [identity, payment-app, transfer-app, disbursement-app, bill-payment-app, account-app, external-account-app, money-app, settlement-app]
       ports:
         - port: 3000
     - to:

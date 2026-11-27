@@ -1,9 +1,9 @@
 //! Transaction endpoints. Each kind of instruction has its own collection, `{type}` being
-//! `payments`, `transfers` or `disbursements`:
+//! `payments`, `transfers`, `disbursements` or `bill-payments`:
 //!
 //! | Method | Path                              | What                                          |
 //! |--------|-----------------------------------|-----------------------------------------------|
-//! | POST   | `/v1/{type}`                      | Create one (starts `pending`)                 |
+//! | POST   | `/v1/{type}`                      | Create one (starts `pending`; a book transfer `completed`) |
 //! | GET    | `/v1/{type}`                      | List that type, newest first; `?status=&limit=` |
 //! | GET    | `/v1/{type}/{id}`                 | Fetch one (404 if it's another type)          |
 //! | POST   | `/v1/{type}/{id}/cancel`          | Cancel a pending one                          |
@@ -147,10 +147,18 @@ async fn create(
     let rail = account_checks::check(&mut tx, &parties, Utc::now().date_naive())
         .await?
         .map_err(AppError::BadRequest)?;
+    // Between two of the Bank's own accounts there's no file to wait for: the transfer
+    // is booked now, in this transaction. (There are no balances to move yet.)
+    let status = if rail.is_filed() {
+        InstructionStatus::Pending
+    } else {
+        InstructionStatus::Completed
+    };
     let row = sqlx::query_as::<_, Row>(
         "INSERT INTO payment_instructions
-             (kind, amount_minor, currency, debtor_account, creditor_account, reference, rail)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)
+             (kind, amount_minor, currency, debtor_account, creditor_account, reference, rail,
+              status)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
          RETURNING *",
     )
     .bind(new.kind.as_str())
@@ -160,6 +168,7 @@ async fn create(
     .bind(&new.creditor_account)
     .bind(&new.reference)
     .bind(rail.as_str())
+    .bind(status.as_str())
     .fetch_one(&mut *tx)
     .await?;
     let instruction = row.into_instruction()?;
@@ -169,12 +178,17 @@ async fn create(
         "instruction.create",
         &format!("instruction {}", instruction.id),
         &format!(
-            "{} of {} {} from {} to {}",
+            "{} of {} {} from {} to {}{}",
             instruction.kind,
             common::money::format_amount(instruction.amount_minor, &instruction.currency),
             instruction.currency,
             instruction.debtor_account,
-            instruction.creditor_account
+            instruction.creditor_account,
+            if rail.is_filed() {
+                ""
+            } else {
+                ", booked at once"
+            }
         ),
     )
     .await?;
@@ -330,6 +344,11 @@ async fn change_status(
     let current = lock(&mut tx, id).await?;
     if kind.is_some_and(|k| k != current.kind) {
         return Err(AppError::NotFound);
+    }
+    if !current.rail.is_filed() {
+        return Err(AppError::Conflict(format!(
+            "instruction {id} is a book transfer: it completed when it was made and can't be changed"
+        )));
     }
     if !current.status.can_become(next) {
         return Err(AppError::Conflict(refusal(id, current.status, next)));

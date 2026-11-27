@@ -1,0 +1,88 @@
+# Disbursements web app. Reached through the Bank; talks only to the Broker.
+apiVersion: v1
+kind: Service
+metadata:
+  name: disbursement-app
+spec:
+  selector:
+    app.kubernetes.io/name: disbursement-app
+  ports:
+    - name: http
+      port: 3000
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: disbursement-app
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: disbursement-app
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: disbursement-app
+    spec:
+      # Hardening (the namespace enforces the "restricted" Pod Security standard):
+      # no Kubernetes API token (nothing here calls the API), no service-link variables,
+      # never root, and the runtime's default seccomp filter.
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: disbursement-app
+          image: paysys-disbursement-app:latest
+          imagePullPolicy: Never
+          env:
+            - name: BROKER_URL
+              value: https://broker:8080
+            - name: BROKER_CA
+              value: /certs/ca.crt
+            # Every page checks the browser's session with Identity (cached 10 s).
+            - name: IDENTITY_URL
+              value: https://identity:3000
+            - name: SESSION_CHECK_TOKEN
+              valueFrom: { secretKeyRef: { name: identity-keys, key: SESSION_CHECK_TOKEN } }
+            # Its own HTTPS certificate (from `certgen`): the Bank and the Money hub connect
+            # over TLS.
+            - name: TLS_CERT
+              value: /certs/disbursement-app.crt
+            - name: TLS_KEY
+              value: /certs/disbursement-app.key
+            - name: RUST_LOG
+              value: info
+            # The Broker token (web-keys). Sign-ins are checked by the Broker.
+            - name: APP_TOKEN
+              valueFrom: { secretKeyRef: { name: web-keys, key: APP_TOKEN } }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+          ports:
+            - name: http
+              containerPort: 3000
+          volumeMounts:
+            # Its own certificate and key, and the CA (to check the Broker's).
+            - name: certs
+              mountPath: /certs
+              readOnly: true
+          readinessProbe:
+            httpGet: { path: /health, port: http, scheme: HTTPS }
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: { path: /health, port: http, scheme: HTTPS }
+            periodSeconds: 20
+          resources:
+            requests: { cpu: 50m, memory: 32Mi }
+            limits: { memory: 128Mi }
+      volumes:
+        - name: certs
+          projected:
+            sources:
+              - secret: { name: disbursement-app-tls }
+              - configMap: { name: internal-ca }

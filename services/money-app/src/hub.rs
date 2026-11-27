@@ -9,7 +9,10 @@
 //! |-----------|---------------------|---------------------------------|
 //! | Payments  | `/money/payments`   | `http://payment-app:3000`       |
 //! | Transfers | `/money/transfers`  | `http://transfer-app:3000`      |
+//! | Disbursements | `/money/disbursements` | `http://disbursement-app:3000` |
+//! | Bill payments | `/money/bill-payments` | `http://bill-payment-app:3000` |
 //! | Accounts  | `/accounts`         | `http://account-app:3000`       |
+//! | External accounts | `/money/accounts` | `http://external-account-app:3000` |
 //! | Settlement | `/money/settlement` | `http://settlement-app:3000`   |
 //!
 //! `GET /money/summary.json` gives the Bank's home page Money's headline numbers.
@@ -26,7 +29,7 @@ use std::{
 use askama::Template;
 use axum::{Json, Router, extract::State, response::Html, routing::get};
 use common::{
-    accounts::AccountStatus,
+    accounts::{AccountFamily, AccountStatus},
     broker::{BrokerStatus, Summary},
     instructions::{InstructionKind, InstructionStatus},
     money,
@@ -47,13 +50,15 @@ struct Component {
 
 enum Shows {
     Instructions(InstructionKind),
-    Accounts,
+    /// Accounts of these families (EXT- and BIL- share the External accounts card).
+    Accounts(&'static [AccountFamily]),
     Settlement,
 }
 
 struct Hub {
-    /// Payments, Transfers, Accounts, Settlement: in that order.
-    components: [Component; 4],
+    /// Payments, Transfers, Disbursements, Bill payments, Accounts, External accounts,
+    /// Settlement: in that order.
+    components: [Component; 7],
     http: reqwest::Client,
 }
 
@@ -91,13 +96,40 @@ pub fn routes() -> anyhow::Result<Router<AppContext>> {
             Shows::Instructions(InstructionKind::Transfer),
         ),
         component(
+            "Disbursements",
+            "disbursements",
+            "Pay money out: refunds, payroll, loan payouts.",
+            "DISBURSEMENTS",
+            "/money/disbursements",
+            "http://disbursement-app:3000",
+            Shows::Instructions(InstructionKind::Disbursement),
+        ),
+        component(
+            "Bill payments",
+            "bill-payments",
+            "Pay bills from the Bank's own accounts.",
+            "BILL_PAYMENTS",
+            "/money/bill-payments",
+            "http://bill-payment-app:3000",
+            Shows::Instructions(InstructionKind::BillPayment),
+        ),
+        component(
             "Accounts",
             "accounts",
             "Open and manage accounts.",
             "ACCOUNTS",
             "/accounts",
             "http://account-app:3000",
-            Shows::Accounts,
+            Shows::Accounts(&[AccountFamily::Bank]),
+        ),
+        component(
+            "External accounts",
+            "external-accounts",
+            "Accounts at other banks, cards and billers.",
+            "EXTERNAL_ACCOUNTS",
+            "/money/accounts",
+            "http://external-account-app:3000",
+            Shows::Accounts(&[AccountFamily::External, AccountFamily::Billing]),
         ),
         component(
             "Settlement",
@@ -175,13 +207,16 @@ struct Card {
 }
 
 async fn page(hub: Arc<Hub>, ctx: AppContext) -> Result<Html<String>, PageError> {
-    // Ask everything at once: four health checks, the Broker's numbers and its status.
-    let [payments, transfers, accounts, settlement] = &hub.components;
-    let (h1, h2, h3, h4, summary, status) = tokio::join!(
-        health(&hub.http, &payments.health_url),
-        health(&hub.http, &transfers.health_url),
-        health(&hub.http, &accounts.health_url),
-        health(&hub.http, &settlement.health_url),
+    // Ask everything at once: the health checks, the Broker's numbers and its status.
+    let [c1, c2, c3, c4, c5, c6, c7] = &hub.components;
+    let (h1, h2, h3, h4, h5, h6, h7, summary, status) = tokio::join!(
+        health(&hub.http, &c1.health_url),
+        health(&hub.http, &c2.health_url),
+        health(&hub.http, &c3.health_url),
+        health(&hub.http, &c4.health_url),
+        health(&hub.http, &c5.health_url),
+        health(&hub.http, &c6.health_url),
+        health(&hub.http, &c7.health_url),
         ctx.broker.summary(),
         ctx.broker.status(),
     );
@@ -200,7 +235,7 @@ async fn page(hub: Arc<Hub>, ctx: AppContext) -> Result<Html<String>, PageError>
     let cards = hub
         .components
         .iter()
-        .zip([h1, h2, h3, h4])
+        .zip([h1, h2, h3, h4, h5, h6, h7])
         .map(|(c, h)| card(c, h, summary.as_ref()))
         .collect();
 
@@ -246,14 +281,22 @@ fn card(c: &Component, health: Option<Duration>, summary: Option<&Summary>) -> C
                 })
                 .collect(),
         ),
-        (Some(s), Shows::Accounts) => (
-            vec![
-                ("Active", s.account_count(AccountStatus::Active).to_string()),
-                ("Frozen", s.account_count(AccountStatus::Frozen).to_string()),
-                ("Closed", s.account_count(AccountStatus::Closed).to_string()),
-            ],
-            Vec::new(),
-        ),
+        (Some(s), Shows::Accounts(families)) => {
+            let count = |status| -> i64 {
+                families
+                    .iter()
+                    .map(|f| s.account_count(Some(*f), status))
+                    .sum()
+            };
+            (
+                vec![
+                    ("Active", count(AccountStatus::Active).to_string()),
+                    ("Frozen", count(AccountStatus::Frozen).to_string()),
+                    ("Closed", count(AccountStatus::Closed).to_string()),
+                ],
+                Vec::new(),
+            )
+        }
         (Some(s), Shows::Settlement) => (
             vec![
                 (

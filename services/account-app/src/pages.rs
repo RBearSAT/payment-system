@@ -1,16 +1,18 @@
-//! The Accounts pages:
+//! The Account Management pages, for the Bank's own accounts (ACC-):
 //!
 //! | Method | Path                     | What                                                |
 //! |--------|--------------------------|-----------------------------------------------------|
-//! | GET    | `/`                      | Account list (`?status=` tabs) + open-account form (`?new=card` etc. picks the kind) |
+//! | GET    | `/`                      | Account list (`?status=` tabs) + open-account form (`?new=credit_card` picks the kind) |
 //! | POST   | `/accounts`              | Open an account, then back to the list              |
 //! | POST   | `/accounts/{id}/status`  | Freeze / unfreeze / close, then back to the list    |
 //!
+//! The Bank issues each account's number (and a credit card's card number and expiry)
+//! itself, so the form only asks for the holder and the kind. Accounts at other banks
+//! and billers are under Money, at `/money/accounts`. Numbers are only ever shown
+//! masked: this app never sees a full one.
+//!
 //! Every write ends in a redirect (Post/Redirect/Get), so refreshing never resubmits a
-//! form. A rejected form is re-shown with the user's input and the reason, **except**
-//! the account number, IBAN or card number: those are never echoed back into a page.
-//! Accounts are shown by reference with masked numbers; this app never sees a full
-//! number again after sending it to the Broker.
+//! form.
 
 use askama::Template;
 use axum::{
@@ -20,11 +22,14 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
 };
-use chrono::Utc;
 use common::{
-    accounts::{Account, AccountKind, AccountStatus, NewAccount, NewAccountDetails, UsAccountType},
+    accounts::{
+        Account, AccountFamily, AccountKind, AccountStatus, NewBankAccount, NewBankAccountDetails,
+        UsAccountType,
+    },
+    bank_identity::CURRENCY,
     broker::BrokerError,
-    sensitive::Sensitive,
+    money::{format_amount, parse_amount},
     webapp::{
         AppContext, AppInfo, HomeLine, HomeSummary, Notice, PageError, Tab, capitalize, render,
     },
@@ -33,6 +38,9 @@ use serde::Deserialize;
 
 /// How many accounts the list shows (newest first).
 const LIST_LIMIT: i64 = 50;
+
+/// The kinds the Bank opens.
+const KINDS: [AccountKind; 2] = [AccountKind::Deposit, AccountKind::CreditCard];
 
 pub fn routes() -> Router<AppContext> {
     Router::new()
@@ -47,7 +55,9 @@ async fn summary_json(State(ctx): State<AppContext>) -> Result<axum::Json<HomeSu
     let s = ctx.broker.summary().await?;
     let line = |label: &str, status| HomeLine {
         label: label.into(),
-        value: s.account_count(status).to_string(),
+        value: s
+            .account_count(Some(AccountFamily::Bank), status)
+            .to_string(),
     };
     Ok(axum::Json(HomeSummary {
         lines: vec![
@@ -82,11 +92,13 @@ struct Row {
     account_ref: String,
     name: String,
     kind: String,
-    /// Routing number, sort code or BIC, in full ("" for cards).
-    bank_code: String,
-    bank_code_label: &'static str,
-    /// Always masked, e.g. "XXXXX6789".
+    /// Deposit: the routing number; credit card: its expiry.
+    detail_label: &'static str,
+    detail: String,
+    /// Always masked, e.g. "XXXXXX0007".
     number: String,
+    /// A credit card's limit, e.g. "5,000.00"; "" for deposits.
+    limit: String,
     currency: String,
     status: AccountStatus,
     opened: String,
@@ -98,17 +110,21 @@ struct Row {
 impl From<Account> for Row {
     fn from(a: Account) -> Self {
         let s = a.status;
+        let d = &a.details;
+        let (detail_label, detail) = match (a.kind, d.card_exp_month, d.card_exp_year) {
+            (AccountKind::CreditCard, Some(m), Some(y)) => ("Expires", format!("{m:02}/{y}")),
+            _ => ("Routing", d.routing_number.clone().unwrap_or_default()),
+        };
         Self {
             id: a.id,
             kind: a.kind_label(),
-            bank_code: a.bank_code().unwrap_or_default(),
-            bank_code_label: match a.kind {
-                AccountKind::UsBank => "Routing",
-                AccountKind::UkBank => "Sort code",
-                AccountKind::EuBank => "BIC",
-                AccountKind::Card => "",
-            },
+            detail_label,
+            detail,
             number: a.number_display(),
+            limit: d
+                .credit_limit_minor
+                .map(|l| format_amount(l, &a.currency))
+                .unwrap_or_default(),
             opened: a.created_at.format("%Y-%m-%d").to_string(),
             account_ref: a.account_ref,
             name: a.name,
@@ -124,7 +140,7 @@ impl From<Account> for Row {
 fn tabs(active: Option<AccountStatus>) -> Vec<Tab> {
     let all = Tab {
         label: "All",
-        href: "/".into(),
+        href: common::webapp::base().into(),
         active: active.is_none(),
     };
     let by_status = AccountStatus::ALL.into_iter().map(|s| Tab {
@@ -140,7 +156,7 @@ fn tabs(active: Option<AccountStatus>) -> Vec<Tab> {
 }
 
 fn kind_tabs(active: AccountKind) -> Vec<Tab> {
-    AccountKind::ALL
+    KINDS
         .into_iter()
         .map(|k| Tab {
             label: k.label(),
@@ -164,6 +180,18 @@ fn parse_filter(raw: Option<&str>) -> Result<Option<AccountStatus>, PageError> {
     }
 }
 
+fn parse_kind(raw: &str) -> Result<AccountKind, PageError> {
+    let kind: AccountKind = raw.parse().map_err(PageError::BadRequest)?;
+    if KINDS.contains(&kind) {
+        Ok(kind)
+    } else {
+        Err(PageError::BadRequest(format!(
+            "the Bank doesn't open {} accounts here: accounts at other banks are under Money",
+            kind.label()
+        )))
+    }
+}
+
 /// What to say at the top of the list after a redirect.
 enum Done {
     Opened(i64),
@@ -179,7 +207,10 @@ async fn list_page(
     form_error: Option<String>,
     form_open: bool,
 ) -> Result<Response, PageError> {
-    let accounts = ctx.broker.list_accounts(filter, LIST_LIMIT).await?;
+    let accounts = ctx
+        .broker
+        .list_accounts(&[AccountFamily::Bank], filter, LIST_LIMIT)
+        .await?;
 
     // Name the account by its reference, looked up from the list (not echoed from the URL).
     let label = |id: i64| {
@@ -233,8 +264,8 @@ async fn list(
 ) -> Result<Response, PageError> {
     let filter = parse_filter(q.status.as_deref())?;
     let (kind, form_open) = match q.new.as_deref() {
-        None | Some("") => (AccountKind::UsBank, false),
-        Some(k) => (k.parse().map_err(PageError::BadRequest)?, true),
+        None | Some("") => (AccountKind::Deposit, false),
+        Some(k) => (parse_kind(k)?, true),
     };
     let done = match (q.opened, q.changed, q.to.as_deref().map(str::parse)) {
         (Some(id), _, _) => Some(Done::Opened(id)),
@@ -255,9 +286,8 @@ async fn list(
 
 // ---- POST /accounts ----
 
-/// The open-account form as posted. The sensitive fields are [`Sensitive`], so they
-/// can't be logged by accident, and they aren't part of [`FormValues`], so they can't be
-/// shown again.
+/// The open-account form as posted (and as shown again after a refusal: nothing in it
+/// is sensitive, the Bank issues the numbers).
 #[derive(Deserialize)]
 pub struct OpenForm {
     #[serde(default)]
@@ -265,38 +295,17 @@ pub struct OpenForm {
     #[serde(default)]
     name: String,
     #[serde(default)]
-    currency: String,
-    #[serde(default)]
-    routing_number: String,
-    #[serde(default)]
     account_type: String,
     #[serde(default)]
-    sort_code: String,
-    #[serde(default)]
-    bic: String,
-    #[serde(default)]
-    exp_month: String,
-    #[serde(default)]
-    exp_year: String,
-    #[serde(default)]
-    account_number: Sensitive,
-    #[serde(default)]
-    iban: Sensitive,
-    #[serde(default)]
-    card_number: Sensitive,
+    credit_limit: String,
 }
 
-/// What the form shows: never the account number, IBAN or card number.
 pub struct FormValues {
     kind: AccountKind,
     name: String,
-    currency: String,
-    routing_number: String,
     account_type: String,
-    sort_code: String,
-    bic: String,
-    exp_month: String,
-    exp_year: String,
+    credit_limit: String,
+    currency: &'static str,
 }
 
 impl FormValues {
@@ -304,23 +313,10 @@ impl FormValues {
         Self {
             kind,
             name: String::new(),
-            currency: kind.fixed_currency().unwrap_or("USD").into(),
-            routing_number: String::new(),
             account_type: UsAccountType::Checking.as_str().into(),
-            sort_code: String::new(),
-            bic: String::new(),
-            exp_month: String::new(),
-            exp_year: String::new(),
+            credit_limit: String::new(),
+            currency: CURRENCY,
         }
-    }
-
-    /// The currency is fixed for bank accounts (shown, not typed).
-    fn fixed_currency(&self) -> Option<&'static str> {
-        self.kind.fixed_currency()
-    }
-
-    fn number_label(&self) -> &'static str {
-        self.kind.number_label()
     }
 }
 
@@ -329,51 +325,24 @@ impl OpenForm {
         FormValues {
             kind,
             name: self.name.clone(),
-            currency: kind
-                .fixed_currency()
-                .map(str::to_string)
-                .unwrap_or_else(|| self.currency.clone()),
-            routing_number: self.routing_number.clone(),
             account_type: self.account_type.clone(),
-            sort_code: self.sort_code.clone(),
-            bic: self.bic.clone(),
-            exp_month: self.exp_month.clone(),
-            exp_year: self.exp_year.clone(),
+            credit_limit: self.credit_limit.clone(),
+            currency: CURRENCY,
         }
     }
 
-    fn to_new_account(&self, kind: AccountKind) -> Result<NewAccount, String> {
+    fn to_new_account(&self, kind: AccountKind) -> Result<NewBankAccount, String> {
         let details = match kind {
-            AccountKind::UsBank => NewAccountDetails::UsBank {
-                routing_number: self.routing_number.clone(),
-                account_number: self.account_number.clone(),
+            AccountKind::CreditCard => NewBankAccountDetails::CreditCard {
+                credit_limit_minor: parse_amount(&self.credit_limit, CURRENCY)
+                    .map_err(|e| format!("credit limit: {e}"))?,
+            },
+            _ => NewBankAccountDetails::Deposit {
                 account_type: self.account_type.parse()?,
             },
-            AccountKind::UkBank => NewAccountDetails::UkBank {
-                sort_code: self.sort_code.clone(),
-                account_number: self.account_number.clone(),
-            },
-            AccountKind::EuBank => NewAccountDetails::EuBank {
-                iban: self.iban.clone(),
-                bic: self.bic.clone(),
-            },
-            AccountKind::Card => NewAccountDetails::Card {
-                card_number: self.card_number.clone(),
-                exp_month: self
-                    .exp_month
-                    .trim()
-                    .parse()
-                    .map_err(|_| "expiry month must be a number from 1 to 12")?,
-                exp_year: self
-                    .exp_year
-                    .trim()
-                    .parse()
-                    .map_err(|_| "expiry year must have 4 digits, e.g. 2030")?,
-            },
         };
-        Ok(NewAccount {
+        Ok(NewBankAccount {
             name: self.name.clone(),
-            currency: self.currency.clone(),
             details,
         })
     }
@@ -383,7 +352,7 @@ async fn create(
     State(ctx): State<AppContext>,
     Form(form): Form<OpenForm>,
 ) -> Result<Response, PageError> {
-    let kind: AccountKind = form.kind.parse().map_err(PageError::BadRequest)?;
+    let kind = parse_kind(&form.kind)?;
     let rejected = |msg: String| {
         let values = form.values(kind);
         let ctx = ctx.clone();
@@ -395,17 +364,16 @@ async fn create(
         Err(msg) => return rejected(msg).await,
     };
     // Same rules as the Broker, so most mistakes are caught before anything is sent.
-    if let Err(msg) = new.clone().validate(Utc::now().date_naive()) {
+    if let Err(msg) = new.clone().validate() {
         return rejected(msg).await;
     }
-    match ctx.broker.create_account(&new).await {
+    match ctx.broker.create_bank_account(&new).await {
         Ok(account) => {
             Ok(
                 Redirect::to(&format!("{}?opened={}", common::webapp::base(), account.id))
                     .into_response(),
             )
         }
-        // E.g. it's already open: show the reason on the form.
         Err(BrokerError::Rejected(msg)) => rejected(msg).await,
         Err(e) => Err(e.into()),
     }
@@ -429,7 +397,11 @@ async fn change_status(
     let filter = parse_filter(Some(&form.filter))?;
     let next: AccountStatus = form.status.parse().map_err(PageError::BadRequest)?;
 
-    match ctx.broker.change_account_status(id, next).await {
+    match ctx
+        .broker
+        .change_account_status(AccountFamily::Bank, id, next)
+        .await
+    {
         Ok(_) => {
             let back = list_url(filter);
             let sep = if back.contains('?') { '&' } else { '?' };
@@ -437,7 +409,7 @@ async fn change_status(
         }
         // E.g. it was closed in the meantime: re-show the list with the reason.
         Err(BrokerError::Rejected(_)) => {
-            let account = ctx.broker.get_account(id).await?;
+            let account = ctx.broker.get_account(AccountFamily::Bank, id).await?;
             let notice = Notice::error(if account.status == next {
                 format!(
                     "Account {} is already {}.",
@@ -460,7 +432,7 @@ async fn change_status(
                 filter,
                 None,
                 Some(notice),
-                FormValues::new(AccountKind::UsBank),
+                FormValues::new(AccountKind::Deposit),
                 None,
                 false,
             )

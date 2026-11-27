@@ -7,6 +7,8 @@
 //! | POST   | `/settlement/batches`              | Claim pending instructions on one rail  |
 //! | POST   | `/settlement/batches/{id}/written` | The file is in the outbox               |
 //! | POST   | `/settlement/batches/{id}/release` | It couldn't be written: back to pending |
+//! | GET    | `/settlement/reseal`               | Numbers still sealed under an old reference |
+//! | POST   | `/settlement/reseal`               | Swap in the new seals, all in one transaction |
 //!
 //! Claiming re-checks each instruction's accounts, moves the ones that pass to
 //! `submitted` in a new batch, and returns them with both parties' details and **sealed**
@@ -24,10 +26,12 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use common::{
+    accounts::AccountKind,
     instructions::Instruction,
     settlement::{
         Batch, BatchReleased, BatchWritten, Claim, ClaimRequest, CurrencyTotal, MAX_BATCH,
-        Overview, RailCount, SettlementItem, SettlementParty, Skipped,
+        Overview, RailCount, ResealItem, ResealList, Resealed, SettlementItem, SettlementParty,
+        Skipped,
     },
 };
 use sqlx::{AssertSqlSafe, PgConnection};
@@ -51,6 +55,7 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/settlement/batches", post(claim))
         .route("/settlement/batches/{id}/written", post(written))
         .route("/settlement/batches/{id}/release", post(release))
+        .route("/settlement/reseal", get(reseal_list).post(reseal))
         // The web apps share the Broker's network but don't have this token, so they
         // can't claim batches or receive sealed numbers.
         .route_layer(middleware::from_fn_with_state(state, auth::settlement_only))
@@ -164,12 +169,17 @@ async fn overview(State(s): State<AppState>) -> Result<Json<Overview>, AppError>
 
 // ---- POST /settlement/batches ----
 
-/// An account with its sealed number: what goes into a settlement party.
+/// An account with its sealed number (`account_seals`): what goes into a settlement
+/// party.
 #[derive(sqlx::FromRow)]
 struct SealedRow {
     #[sqlx(flatten)]
     account: accounts::Row,
+    sealed_ref: String,
     number_sealed: Vec<u8>,
+    customer_number_sealed: Option<Vec<u8>>,
+    payee_routing_number: Option<String>,
+    payee_account_type: Option<String>,
 }
 
 async fn claim(
@@ -179,6 +189,11 @@ async fn claim(
 ) -> Result<(StatusCode, Json<Claim>), AppError> {
     let req = body(payload)?;
     actor.user()?;
+    if !req.rail.is_filed() {
+        return Err(AppError::BadRequest(
+            "book transfers complete at once: there's no file to write".into(),
+        ));
+    }
     let limit = req.limit.unwrap_or(MAX_BATCH);
     if !(1..=MAX_BATCH).contains(&limit) {
         return Err(AppError::BadRequest(format!(
@@ -293,13 +308,25 @@ async fn claim(
         .collect();
     let mut parties: HashMap<String, SettlementParty> = HashMap::new();
     for row in sqlx::query_as::<_, SealedRow>(AssertSqlSafe(format!(
-        "SELECT {PUBLIC_COLUMNS}, number_sealed FROM accounts WHERE account_ref = ANY($1)"
+        "SELECT {PUBLIC_COLUMNS}, sealed_ref, number_sealed, customer_number_sealed,
+                payee_routing_number, payee_account_type
+         FROM account_directory JOIN account_seals USING (account_ref)
+         WHERE account_ref = ANY($1)"
     )))
     .bind(&party_refs)
     .fetch_all(&mut *tx)
     .await?
     {
-        let account = row.account.into_account()?;
+        let mut account = row.account.into_account()?;
+        // A biller is paid into its own bank account: the file needs that account's
+        // routing number and type (its number is the sealed one).
+        if account.kind == AccountKind::Biller {
+            account.details.routing_number = row.payee_routing_number;
+            account.details.account_type = row
+                .payee_account_type
+                .map(|t| t.parse().map_err(AppError::Internal))
+                .transpose()?;
+        }
         parties.insert(
             account.account_ref.clone(),
             SettlementParty {
@@ -308,6 +335,11 @@ async fn claim(
                 kind: account.kind,
                 details: account.details,
                 number_sealed: sealing::to_base64(&row.number_sealed),
+                sealed_ref: row.sealed_ref,
+                customer_number_sealed: row
+                    .customer_number_sealed
+                    .as_deref()
+                    .map(sealing::to_base64),
             },
         );
     }
@@ -511,4 +543,111 @@ mod tests {
             assert!(check_file(&w).is_err(), "{name}");
         }
     }
+}
+
+// ---- Re-sealing ----
+//
+// Accounts carried over from before the account families became EXT-, but their numbers
+// are still sealed under the old ACC- reference (`sealed_ref`): the Broker can't open
+// them to seal them again. The Settlement app can: it fetches them here, opens each one,
+// seals it under its new reference, checks the new seal opens to the same number, and
+// sends them all back, which swaps them in one transaction. Fingerprints aren't
+// touched, so duplicates are still recognized.
+
+#[derive(sqlx::FromRow)]
+struct ResealRow {
+    account_ref: String,
+    sealed_ref: String,
+    number_sealed: Vec<u8>,
+}
+
+async fn waiting_for_reseal(
+    conn: &mut PgConnection,
+    lock: bool,
+) -> Result<Vec<ResealRow>, AppError> {
+    let sql = if lock {
+        "SELECT account_ref, sealed_ref, number_sealed FROM external_accounts
+         WHERE sealed_ref <> account_ref ORDER BY id FOR UPDATE"
+    } else {
+        "SELECT account_ref, sealed_ref, number_sealed FROM external_accounts
+         WHERE sealed_ref <> account_ref ORDER BY id"
+    };
+    Ok(sqlx::query_as::<_, ResealRow>(sql).fetch_all(conn).await?)
+}
+
+async fn reseal_list(State(s): State<AppState>) -> Result<Json<ResealList>, AppError> {
+    let mut conn = s.db.acquire().await?;
+    let items = waiting_for_reseal(&mut conn, false)
+        .await?
+        .into_iter()
+        .map(|r| ResealItem {
+            account_ref: r.account_ref,
+            sealed_ref: r.sealed_ref,
+            number_sealed: sealing::to_base64(&r.number_sealed),
+        })
+        .collect();
+    Ok(Json(ResealList { items }))
+}
+
+async fn reseal(
+    State(s): State<AppState>,
+    Extension(caller): Extension<auth::Caller>,
+    payload: Result<Json<ResealList>, JsonRejection>,
+) -> Result<Json<Resealed>, AppError> {
+    let new = body(payload)?;
+    // Settlement does this when it starts, for no one in particular.
+    let actor = Actor::service(caller, "settlement-app");
+    let mut tx = s.db.begin().await?;
+    let waiting = waiting_for_reseal(&mut tx, true).await?;
+    // Exactly the accounts still waiting, each with the old reference it replaces: if
+    // anything changed since Settlement asked, it asks again.
+    let mut expected: Vec<(&str, &str)> = waiting
+        .iter()
+        .map(|r| (r.account_ref.as_str(), r.sealed_ref.as_str()))
+        .collect();
+    let mut sent: Vec<(&str, &str)> = new
+        .items
+        .iter()
+        .map(|i| (i.account_ref.as_str(), i.sealed_ref.as_str()))
+        .collect();
+    expected.sort_unstable();
+    sent.sort_unstable();
+    if expected != sent {
+        return Err(AppError::Conflict(format!(
+            "{} accounts are waiting to be re-sealed, and these aren't them: fetch them again",
+            expected.len()
+        )));
+    }
+    for item in &new.items {
+        let sealed = sealing::from_base64(&item.number_sealed)
+            .ok()
+            .filter(|b| b.len() > 41)
+            .ok_or_else(|| {
+                AppError::BadRequest(format!("the new seal for {} isn't valid", item.account_ref))
+            })?;
+        sqlx::query(
+            "UPDATE external_accounts
+             SET number_sealed = $1, sealed_ref = account_ref, updated_at = now()
+             WHERE account_ref = $2 AND sealed_ref = $3",
+        )
+        .bind(&sealed)
+        .bind(&item.account_ref)
+        .bind(&item.sealed_ref)
+        .execute(&mut *tx)
+        .await?;
+    }
+    let count = new.items.len();
+    if count > 0 {
+        audit::record(
+            &mut tx,
+            &actor,
+            "account.reseal",
+            "external accounts",
+            &format!("{count} account numbers sealed under their EXT- references"),
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    tracing::info!(count, "account numbers re-sealed");
+    Ok(Json(Resealed { count }))
 }

@@ -10,8 +10,13 @@
 //! ```
 //!
 //! Each instruction becomes a debit entry from the debtor's account and a credit entry
-//! to the creditor's, so the file balances. Transaction codes come from the account
-//! type: checking 27 (debit) / 22 (credit), savings 37 / 32. SEC code PPD.
+//! to the creditor's, so the file balances. The Bank's own accounts (ACC-) are entries at
+//! its own routing number. Transaction codes come from the account type: checking 27
+//! (debit) / 22 (credit), savings 37 / 32; the Bank's credit cards post like checking.
+//! SEC code PPD.
+//!
+//! The individual ID is our instruction (`PI12`), or for a bill payment the customer's
+//! account number with the biller, so the biller knows whose bill is paid.
 
 use chrono::{DateTime, Utc};
 use common::accounts::UsAccountType;
@@ -164,7 +169,11 @@ fn entry(
         .as_deref()
         .filter(|r| r.len() == 9)
         .ok_or_else(|| format!("{} has no routing number", p.party.account_ref))?;
-    let code = match (details.account_type, is_debit) {
+    let account_type = match (details.account_type, p.party.kind) {
+        (None, common::accounts::AccountKind::CreditCard) => Some(UsAccountType::Checking),
+        (t, _) => t,
+    };
+    let code = match (account_type, is_debit) {
         (Some(UsAccountType::Checking), false) => "22",
         (Some(UsAccountType::Checking), true) => "27",
         (Some(UsAccountType::Savings), false) => "32",
@@ -186,7 +195,12 @@ fn entry(
     out.push_str(&routing[8..]); // its check digit
     push_left(out, number, 17);
     push_number(out, amount_minor, 10)?;
-    push_left(out, &format!("PI{instruction_id}"), 15); // individual id: our instruction
+    match &p.customer_number {
+        // individual id: the customer's number with the biller...
+        Some(n) => push_left(out, n.expose(), 15),
+        // ...or our instruction
+        None => push_left(out, &format!("PI{instruction_id}"), 15),
+    }
     push_left(out, &bank_text(&p.party.name, ""), 22);
     push_left(out, "", 2); // discretionary data
     out.push('0'); // no addenda
@@ -321,6 +335,50 @@ mod tests {
         assert_eq!(&file_control[7..13], "000001", "blocks");
         assert_eq!(&file_control[13..21], "00000004", "entries");
         assert_eq!(&file_control[21..31], "0006400006");
+    }
+
+    #[test]
+    fn a_bill_payment_carries_the_customer_number() {
+        use common::{accounts::AccountKind, sensitive::Sensitive};
+        let mut biller = us(
+            "BIL-00001009",
+            "City Power",
+            "021000021",
+            "555000111",
+            UsAccountType::Checking,
+        );
+        biller.party.kind = AccountKind::Biller;
+        biller.customer_number = Some(Sensitive::new("98765X"));
+        let mut card = us(
+            "ACC-00001001",
+            "Jane Doe",
+            "091000019",
+            "9202611000000014",
+            UsAccountType::Checking,
+        );
+        // The Bank's own credit card: no account type of its own, posts as checking.
+        card.party.kind = AccountKind::CreditCard;
+        card.party.details.account_type = None;
+        let items = vec![item(9, Rail::Ach, 4_200, "USD", "bill", card, biller)];
+        let f = build(9, &items, &originator(), now()).unwrap();
+        let lines: Vec<&str> = f.lines().collect();
+        assert_eq!(
+            &lines[2][1..3],
+            "27",
+            "debit from the card account, as checking"
+        );
+        assert_eq!(&lines[2][39..54], "PI9            ");
+        assert_eq!(&lines[3][1..3], "22");
+        assert_eq!(
+            &lines[3][39..54],
+            "98765X         ",
+            "the biller's customer number"
+        );
+        assert_eq!(
+            &lines[3][12..29],
+            "555000111        ",
+            "into the biller's bank account"
+        );
     }
 
     #[test]

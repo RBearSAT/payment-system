@@ -6,7 +6,10 @@ use std::time::Duration;
 use common::{
     broker::BrokerError,
     instructions::{Instruction, InstructionStatus, Rail, StatusChange},
-    settlement::{AUTH_SCHEME, Batch, BatchReleased, BatchWritten, Claim, ClaimRequest, Overview},
+    settlement::{
+        AUTH_SCHEME, Batch, BatchReleased, BatchWritten, Claim, ClaimRequest, Overview, ResealList,
+        Resealed,
+    },
 };
 use reqwest::{RequestBuilder, StatusCode, header::AUTHORIZATION};
 use serde::{Deserialize, de::DeserializeOwned};
@@ -72,6 +75,18 @@ impl SettlementClient {
                 .json(&body),
         )
         .await
+    }
+
+    /// Accounts whose numbers are still sealed under an old reference.
+    pub async fn reseal_list(&self) -> Result<ResealList, BrokerError> {
+        self.send(self.http.get(self.url("/settlement/reseal")))
+            .await
+    }
+
+    /// Swap in the new seals for all of them, in one transaction.
+    pub async fn reseal(&self, list: &ResealList) -> Result<Resealed, BrokerError> {
+        self.send(self.http.post(self.url("/settlement/reseal")).json(list))
+            .await
     }
 
     /// Instructions waiting for the bank's answer (newest first, up to 200).

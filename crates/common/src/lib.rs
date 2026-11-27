@@ -48,6 +48,7 @@ macro_rules! string_enum {
 
 pub mod account_rules;
 pub mod accounts;
+pub mod bank_identity;
 pub mod broker;
 pub mod identity_token;
 pub mod instruction_pages;

@@ -11,7 +11,9 @@ Broker**, the only thing that talks to the Postgres database:
                     │  /accounts      → Account Management         │
                     │  /money         → Money (the overview)       │
                     │  /money/payments, /money/transfers,          │
-                    │  /money/settlement → their components        │
+                    │  /money/disbursements, /money/bill-payments, │
+                    │  /money/accounts, /money/settlement          │
+                    │                 → their components           │
                     └───────┬───────────────────────┬──────────────┘
                             │ session checks        │
                      ┌──────▼─────┐           ┌─────▼──────────┐     ┌──────────┐
@@ -24,12 +26,15 @@ Broker**, the only thing that talks to the Postgres database:
 |---|---|---|
 | `bank` | `services/bank/` | **The Bank**: the one public address. Routes each path to its function (`k8s/bank/functions.toml`) and serves the home page. |
 | `identity` | `services/identity/` | Sign-in, sessions and users. |
-| `broker` | `services/broker/` | JSON API. The only service that talks to the database. Manages payment instructions (payments, transfers, disbursements) and accounts. |
+| `broker` | `services/broker/` | JSON API. The only service that talks to the database. Manages payment instructions (payments, transfers, disbursements, bill payments) and the three account families. |
 | `payment-app` | `services/payment-app/` | Web interface for payments. |
 | `transfer-app` | `services/transfer-app/` | Web interface for transfers. |
-| `account-app` | `services/account-app/` | **Account Management**: opens, freezes and closes accounts. |
+| `disbursement-app` | `services/disbursement-app/` | Web interface for disbursements (refunds, payroll, loan payouts). |
+| `bill-payment-app` | `services/bill-payment-app/` | Web interface for bill payments: the Bank's accounts paying billers. |
+| `account-app` | `services/account-app/` | **Account Management**: the Bank's own accounts (ACC-): opens deposits, issues credit cards, freezes and closes them. |
+| `external-account-app` | `services/external-account-app/` | **External accounts** (`/money/accounts`): accounts at other banks and cards issued elsewhere (EXT-), and billers (BIL-). |
 | `settlement-app` | `services/settlement-app/` | Writes the transaction files sent to the banks. The only holder of the private key. |
-| `money-app` | `services/money-app/` | **Money**: the overview of Payments, Transfers and Settlement, with live status and headline numbers, and the Activity page. |
+| `money-app` | `services/money-app/` | **Money**: the overview of its components, with live status and headline numbers, and the Activity page. |
 | `common` | `crates/common/` | Shared code: server setup, the Broker client and its API types, account rules, and the web app shell. |
 | `sealing` | `crates/sealing/` | Encrypts ("seals") account numbers to a public key and opens them with the private key. |
 
@@ -37,19 +42,24 @@ All of it is Rust (axum, sqlx, askama) in one Cargo workspace.
 
 **Start at the Bank** (https://bank.localhost). Its home page has a card for each function
 you may use (Account Management, Identity, Money), each with an up/down indicator and
-headline numbers. **Money** (`/money`) has a card for Payments, Transfers, Accounts and
-Settlement, with instruction counts and completed volume per currency, account counts by
-status, or files written, plus the Broker and database status. The "Bank" header link
+headline numbers. **Money** (`/money`) has a card for Payments, Transfers, Disbursements,
+Bill payments, Accounts, External accounts and Settlement, with instruction counts and
+completed volume per currency, account counts by status, or files written, plus the
+Broker and database status. The "Bank" header link
 leads back to the home page. If the Broker is down the pages still load, just without
 numbers.
 
-**Current stage:** the Broker stores accounts (US, UK and EU bank accounts and test cards,
-with their numbers encrypted) and payment instructions. **Account Management** opens them
-and freezes, unfreezes or closes them. **Payments** and **Transfers** create instructions
-between accounts picked from a list; both are the same shared page
-(`crates/common/src/instruction_pages.rs`) set up for their kind. **Settlement** writes each
-rail's transaction file (NACHA, Bacs, SEPA, card batch) to its outbox, and then records the
-bank's answer for each instruction (Complete / Fail). **Identity** (`/identity/users`,
+**Current stage:** the Bank is a US bank. The Broker stores three families of accounts,
+with their numbers encrypted (see [Accounts](#accounts)): the Bank's own (`ACC-`: deposits
+and the credit cards it issues), external ones (`EXT-`: US, UK, EU and other foreign bank
+accounts, and test cards) and billers (`BIL-`). **Account Management** opens the Bank's
+own; **External accounts** (`/money/accounts`) adds outside accounts and billers. Both
+freeze, unfreeze and close them. **Payments**, **Transfers**, **Disbursements** and **Bill
+payments** create instructions between accounts picked from a list; all four are the same
+shared page (`crates/common/src/instruction_pages.rs`) set up for their kind. Between two of
+the Bank's own accounts money moves at once (a book transfer); everything else goes out in
+a file: **Settlement** writes each rail's transaction file (NACHA, Bacs, SEPA, card batch)
+to its outbox, and then records the bank's answer for each instruction (Complete / Fail). **Identity** (`/identity/users`,
 admins only) manages who may sign in.
 
 **Sign in** once, at Identity, with your own name and password (see
@@ -71,6 +81,7 @@ Every instruction moves money from a **debtor** account (money comes from) to a
 | `payment` | A customer paying a merchant |
 | `transfer` | Moving money between two accounts |
 | `disbursement` | Paying money out: refunds, payroll, loan payouts |
+| `bill_payment` | One of the Bank's own accounts paying a biller (`BIL-`) |
 
 - **Amounts** are whole numbers of the currency's minor unit (`amount_minor: 12550` with
   `currency: "USD"` is $125.50), so there's no floating-point rounding.
@@ -79,18 +90,37 @@ Every instruction moves money from a **debtor** account (money comes from) to a
   ```
   pending ──(Settlement writes its file)──▶ submitted ──(bank's answer)──▶ completed / failed
      └──▶ cancelled   (only before its file is written)
+
+  book transfer (ACC- to ACC-): completed at once, in the request that creates it
   ```
 
   Only the Settlement app makes an instruction `submitted`, and only it may record the
   bank's answer (`completed` / `failed`, with `SETTLEMENT_TOKEN`), once the file is in the
   outbox. Final instructions can't change (409 Conflict).
-- **Rail:** decided by the two accounts when the instruction is created: US↔US is
-  **ACH**, UK↔UK **Bacs**, EU↔EU **SEPA**, and anything with a card on either side
-  **Card**. There are no cross-border bank payments. Each rail has a maximum amount (ACH
-  $99,999,999.99, Bacs £20m, SEPA €999,999,999.99).
+- **Rail:** decided by the two accounts when the instruction is created. Every
+  instruction has one of the Bank's own accounts (`ACC-`) on at least one side: the Bank
+  never moves money between two outside accounts.
+
+  | Debtor → creditor | Rail | |
+  |---|---|---|
+  | ACC → ACC | **Book** | completed at once; no file |
+  | ACC ↔ EXT US bank | **ACH** | either way: a push to the outside account, or a pull from it |
+  | ACC ↔ EXT card | **Card** | |
+  | ACC → BIL | **ACH** | into the biller's own US bank account, with the customer number; bill payments only |
+  | ACC → EXT UK | **Bacs** | in GBP, paid from the Bank's own GBP account |
+  | ACC → EXT EU | **SEPA** | in EUR, paid from the Bank's own EUR account |
+  | ACC → EXT other foreign | — | refused for now: wires go through a correspondent bank (next phase) |
+  | EXT foreign → anything | — | refused: foreign accounts only receive |
+  | EXT ↔ EXT, or a biller paying | — | refused |
+
+  Book and ACH are in USD. Each rail has a maximum amount (ACH $99,999,999.99, Bacs £20m,
+  SEPA €999,999,999.99).
 - **No delete.** Financial records are cancelled, never removed.
-- **Accounts are checked.** Both accounts must exist and be `active`; bank accounts must
-  hold the instruction's currency (cards take any); cards mustn't have expired. This is
+- **Accounts are checked.** Both accounts must exist and be `active` (a biller's bank
+  account too); bank accounts must hold the instruction's currency (cards take any, and on
+  Bacs and SEPA the ACC- side needn't, since the Bank's own GBP or EUR account pays);
+  cards mustn't have expired. A bill payment must go to a biller, and only a bill payment
+  may. This is
   checked when the instruction is created (400 otherwise) and again when its file is
   written: an instruction whose account was frozen or closed in between is left out and
   stays pending. The check runs in the same transaction as the change, with the accounts
@@ -104,11 +134,11 @@ Every instruction moves money from a **debtor** account (money comes from) to a
 # The Broker speaks HTTPS with a certificate from our own CA (see TLS below), and every
 # call needs a token: APP_TOKEN as a web app, SETTLEMENT_TOKEN as the Settlement app.
 B=https://localhost:8080; CA="--cacert certs/ca.crt"; APP="authorization: Bearer $APP_TOKEN"
-# Each kind has its own path: /v1/payments, /v1/transfers, /v1/disbursements.
+# Each kind has its own path: /v1/payments, /v1/transfers, /v1/disbursements, /v1/bill-payments.
 # Create (the path is the kind: a body that names one is refused)
 curl $CA -X POST $B/v1/payments -H "$APP" -H 'content-type: application/json' -d '{
   "amount_minor": 12550, "currency": "USD",
-  "debtor_account": "ACC-00001001", "creditor_account": "ACC-00001002", "reference": "Invoice 42"
+  "debtor_account": "ACC-00001001", "creditor_account": "EXT-00001002", "reference": "Invoice 42"
 }'
 # List one kind (newest first; filters optional), or every kind at /v1/transactions
 curl $CA -H "$APP" "$B/v1/payments?status=pending&limit=20"
@@ -126,45 +156,79 @@ bank result), 404, 409 (not allowed in its current state) or 503 (database unava
 
 ## Accounts
 
-Every account has an **account reference** the Broker assigns (`ACC-00001001`). Every app,
-URL, log line and instruction uses it; the account's own number is never used to refer to
-it. References are unique but can have gaps (a refused open still uses one up).
+Every account has an **account reference** the Broker assigns. Every app, URL, log line
+and instruction uses it; the account's own number is never used to refer to it. The
+prefix says which **family** it belongs to, and one sequence numbers all three, so a
+number is never used twice (`ACC-00001001`, then `EXT-00001002`). References can have gaps
+(a refused open still uses one up).
 
-| Kind | Encrypted, shown masked | Plain, shown in full | Checks | Currency |
-|---|---|---|---|---|
-| `us_bank` | account number (4–17 digits) | routing number, checking/savings | ABA checksum | USD |
-| `uk_bank` | account number (8 digits) | sort code | format | GBP |
-| `eu_bank` | IBAN | BIC (optional), country | length per SEPA country, mod-97 | EUR |
-| `card` | card number | brand, expiry | Luhn, **published test cards only**, not expired | any |
+| Family | Prefix | What | Opened in |
+|---|---|---|---|
+| Bank | `ACC-` | This Bank's own accounts: deposits, and the credit cards it issues. Always USD | Account Management (`/accounts`) |
+| External | `EXT-` | Accounts at other banks, and cards issued elsewhere | External accounts (`/money/accounts`) |
+| Billing | `BIL-` | Billers the Bank's customers pay (City Power), paid by ACH into an EXT- US bank account | External accounts → Billers |
 
-- **Numbers are sealed.** When an account is opened, the Broker validates the number,
-  encrypts it to the Settlement app's public key (HPKE: X25519, HKDF-SHA256,
-  ChaCha20-Poly1305; see `crates/sealing`), and stores only that, a masked copy and a
-  keyed fingerprint. **The Broker can't decrypt it:** only the Settlement app has the
-  private key, and it decrypts only in memory, to write transaction files. A sealed number
-  is bound to its account reference, so it can't be copied onto another account.
+| Kind | Family | Encrypted, shown masked | Plain, shown in full | Checks | Currency |
+|---|---|---|---|---|---|
+| `deposit` | ACC | account number (10 digits, issued by the Broker) | the Bank's routing number, checking/savings | | USD |
+| `credit_card` | ACC | card number (16 digits in the Bank's BIN, issued) | limit, expiry (4 years on) | limit up to $10m | USD |
+| `us_bank` | EXT | account number (4–17 digits) | routing number, checking/savings | ABA checksum; not the Bank's own routing number | USD |
+| `foreign_bank` | EXT | UK account number (8 digits), IBAN, or other account number | scheme (`bacs`, `sepa` or `wire`), sort code or BIC, country | format; IBAN length per SEPA country, mod-97 | GBP (Bacs), EUR (SEPA), or CAD / MXN / CHF / JPY / AUD (wire) |
+| `card` | EXT | card number | brand, expiry | Luhn, **published test cards only**, not expired, not in the Bank's BIN | any |
+| `biller` | BIL | the customer's number with the biller (1–15 letters and digits; other characters are dropped) | the linked EXT- US bank account | | USD |
+
+The Bank's identity is `BANK_ROUTING_NUMBER` (default `091000019`) and `BANK_CARD_BIN`
+(default `92026110`): its deposits are numbered under the one, its cards under the other,
+and its ACH files are sent from that routing number. The Broker, External accounts and
+Settlement read them.
+
+- **Numbers are sealed.** When an account is opened (or a number issued), the Broker
+  validates the number, encrypts it to the Settlement app's public key (HPKE: X25519,
+  HKDF-SHA256, ChaCha20-Poly1305; see `crates/sealing`), and stores only that, a masked
+  copy and a keyed fingerprint. **The Broker can't decrypt it:** only the Settlement app has
+  the private key, and it decrypts only in memory, to write transaction files. A sealed
+  number is bound to its account reference, so it can't be copied onto another account.
 - **Masked everywhere:** all but the last 4 characters are X (`XXXXX6789`,
   `XXXX XXXX XXXX 4242`). API responses, pages and logs never carry a full number. A
-  rejected Accounts form is shown again without the number.
-- **No duplicates:** the same bank account or card can't be open twice (409, naming the
-  open one), found through an HMAC fingerprint, since the encrypted values can't be compared.
+  rejected form is shown again without the number.
+- **No duplicates:** the same bank account, card or bill can't be open twice (409, naming
+  the open one), found through an HMAC fingerprint, since the encrypted values can't be
+  compared.
 - **Test cards only:** any card number not on the published test list
   (`crates/common/src/account_rules.rs`) is refused, even if it's valid. CVVs are never
   taken or stored.
 - **Status:** `active` ⇄ `frozen`, and either can become `closed`, which is final. Other
   moves are refused with 409. No delete: accounts are closed, never removed.
-- Rules live in `crates/common/src/accounts.rs` and `account_rules.rs`; the table is created
-  by the migrations in `services/broker/migrations/`.
+- **Accounts from before the families** (one `accounts` table, all `ACC-`) became EXT-
+  accounts with the same number (`ACC-00001001` → `EXT-00001001`) in the migration
+  `20261128000000_account_families.sql`, and their instructions were rewritten to match.
+  Their numbers stay sealed under the old reference until the Settlement app, the only
+  holder of the private key, re-seals them under the new one. It does that by itself at
+  start-up (`GET` / `POST /settlement/reseal`; all at once or none, retried every minute
+  until it works). Old pending instructions between two outside accounts are left out of
+  every file from then on, since the Bank no longer moves money between them: cancel them.
+- Rules live in `crates/common/src/accounts.rs` and `account_rules.rs`; the tables are
+  created by the migrations in `services/broker/migrations/`.
 
 ```bash
-curl $CA -X POST $B/accounts -H "$APP" -H 'content-type: application/json' -d '{"name": "Jane Doe",
+# The Bank's own: a deposit, or a credit card (the Broker issues the number)
+curl $CA -X POST $B/v1/bank-accounts -H "$APP" -H 'content-type: application/json' \
+  -d '{"name": "Jane Doe", "details": {"kind": "deposit", "account_type": "checking"}}'
+#   {"kind": "credit_card", "credit_limit_minor": 500000}
+# External
+curl $CA -X POST $B/v1/external-accounts -H "$APP" -H 'content-type: application/json' -d '{"name": "Acme",
   "details": {"kind": "us_bank", "routing_number": "021000021", "account_number": "123456789", "account_type": "checking"}}'
 # Other kinds' details:
 #   {"kind": "uk_bank", "sort_code": "12-34-56", "account_number": "31415926"}
 #   {"kind": "eu_bank", "iban": "DE89 3704 0044 0532 0130 00", "bic": "COBADEFFXXX"}
+#   {"kind": "other_bank", "country": "CA", "bic": "ROYCCAT2", "account_number": "0001234567"}  (+ "currency": "CAD")
 #   {"kind": "card", "card_number": "4242 4242 4242 4242", "exp_month": 12, "exp_year": 2030}  (+ "currency")
-curl $CA -H "$APP" "$B/accounts?status=active"
-curl $CA -X PATCH $B/accounts/1 -H "$APP" -H 'content-type: application/json' -d '{"status": "frozen"}'
+# A biller, paid into an EXT- US bank account
+curl $CA -X POST $B/v1/billing-accounts -H "$APP" -H 'content-type: application/json' \
+  -d '{"name": "City Power", "linked_account": "EXT-00001002", "customer_number": "CP-1234-5678"}'
+curl $CA -H "$APP" "$B/v1/external-accounts?status=active"
+curl $CA -H "$APP" "$B/v1/accounts?family=bank,billing"     # every family at once
+curl $CA -X PATCH $B/v1/bank-accounts/1 -H "$APP" -H 'content-type: application/json' -d '{"status": "frozen"}'
 ```
 
 ## Settlement (transaction files)
@@ -188,15 +252,16 @@ of the app's own: the volume's root belongs to root and is world-writable.
 
 | Rail | File | Notes |
 |---|---|---|
-| ACH | NACHA, 94-character records in blocks of 10 | a debit entry for the debtor and a credit for the creditor; PPD; entry hash and control totals |
-| Bacs | Bacs Standard 18, 100-character records | debit (17) / credit (99) plus contra records; **header/trailer labels are simplified**, so check them against a bureau's spec before real use |
-| SEPA | ISO 20022 `pain.001.001.09` XML | one credit transfer per instruction; SEPA character set |
+| ACH | NACHA, 94-character records in blocks of 10 | a debit entry for the debtor and a credit for the creditor (the Bank's own accounts at its routing number; its credit cards post as checking); PPD; entry hash and control totals; a bill payment's individual ID is the customer number |
+| Bacs | Bacs Standard 18, 100-character records | paid from the Bank's own GBP account; debit (17) / credit (99) plus contra records; **header/trailer labels are simplified**, so check them against a bureau's spec before real use |
+| SEPA | ISO 20022 `pain.001.001.09` XML | paid from the Bank's own EUR account; one credit transfer per instruction; SEPA character set |
 | Card | CSV batch | both sides per row: card `charge` / `credit`, bank `debit` / `credit` |
 
 The page shows batches, counts, totals and file hashes, never file contents. Our own
-details at each scheme come from `ORIGINATOR_NAME`, `ACH_ODFI_ROUTING`, `ACH_ODFI_NAME`,
-`ACH_COMPANY_ID`, `BACS_SUN`, `BACS_SORT_CODE` and `BACS_ACCOUNT` (test defaults in
-`services/settlement-app/src/main.rs`).
+details at each scheme come from `ORIGINATOR_NAME`, `BANK_ROUTING_NUMBER` (the ACH
+origin), `ACH_ODFI_NAME`, `ACH_COMPANY_ID`, `BACS_SUN`, `BACS_SORT_CODE` and `BACS_ACCOUNT`
+(the Bank's GBP account), and `SEPA_IBAN` and `SEPA_BIC` (its EUR account); test defaults
+in `services/settlement-app/src/main.rs`. Book transfers have no file.
 
 ### Keys
 
@@ -560,7 +625,7 @@ FUNCTIONS_FILE=my-functions.toml IDENTITY_URL=http://localhost:3006 PORT=8000 ca
 
 ```bash
 cargo test --workspace         # unit tests (CI runs these, plus fmt and clippy)
-python tests/regression.py     # end-to-end regression: about 400 checks, a few minutes (CI runs it too)
+python tests/regression.py     # end-to-end regression: about 650 checks, a few minutes (CI runs it too)
 cargo audit                    # known vulnerabilities in dependencies (cargo install cargo-audit)
 ```
 
@@ -573,19 +638,23 @@ workspace, then starts a **throwaway** stack: its own Postgres container, every 
 and freshly generated keys. It never touches Compose or the cluster, and removes everything
 when it's done. It covers:
 
-- opening every account kind, and every validation rule and duplicate case;
-- every rail, the rails' limits, and every instruction and account status change;
+- opening every account kind in all three families (ACC-, EXT-, BIL-), and every
+  validation rule and duplicate case;
+- every rail (book, ACH, Bacs, SEPA, card, bill payments), the rails' limits, which pairs
+  of accounts are refused, and every instruction and account status change;
 - the Settlement API (token, batch rules, concurrent claims) and each file format's
   structure and totals;
 - skipped (frozen) accounts, a sealed number moved to another account, and a Settlement
   app with the wrong private key;
+- migrating a database from before the account families (built from the older
+  migrations), and the Settlement app re-sealing its numbers;
 - the web pages and the hub;
 - that full numbers appear in none of the database, the HTTP responses or the logs; only in
   the transaction files.
 
 It prints each check and exits non-zero if any fail. `--keep` keeps the logs, keys and
 outbox files for a look afterwards; `--no-build` skips the build. Postgres uses port 55433
-(`REGRESSION_DB_PORT` to change it), and the services use 18181 and 13100–13105.
+(`REGRESSION_DB_PORT` to change it), and the services use 18181–18182 and 13100–13116.
 
 ## Where things go
 
@@ -601,14 +670,16 @@ outbox files for a look afterwards; `--no-build` skips the build. Postgres uses 
 | Change which accounts an instruction may use, or rail limits | `services/broker/src/account_checks.rs`, `Rail` in `crates/common/src/instructions.rs` |
 | Change a transaction file format | `services/settlement-app/src/files/` (`nacha.rs`, `bacs.rs`, `sepa.rs`, `card.rs`) |
 | Change how batches are claimed | `services/broker/src/settlement.rs` (types: `crates/common/src/settlement.rs`) |
-| Change the Accounts page | `services/account-app/src/pages.rs`, `services/account-app/templates/accounts.html` |
+| Change Account Management (the Bank's own accounts) | `services/account-app/src/pages.rs`, `services/account-app/templates/accounts.html` |
+| Change the External accounts or Billers pages | `services/external-account-app/src/pages.rs`, `services/external-account-app/templates/` |
+| Change the Bank's routing number or card BIN, or how it numbers accounts | `crates/common/src/bank_identity.rs` (settings `BANK_ROUTING_NUMBER`, `BANK_CARD_BIN`) |
 | Change Money's overview | `services/money-app/src/hub.rs`, `services/money-app/templates/hub.html`; its numbers come from `services/broker/src/summary.rs` |
 | Change a type the Broker returns | `crates/common/src/broker.rs` (shared by the Broker and the apps) |
 | Call a new Broker endpoint from the apps | `crates/common/src/broker.rs` (`BrokerClient`) |
 | Change the shared layout, connectivity or error pages, or styles | `crates/common/templates/`, `crates/common/static/style.css` |
 | Change how amounts are typed or shown | `crates/common/src/money.rs` |
-| Change the payment / transfer pages (both at once) | `crates/common/src/instruction_pages.rs`, `crates/common/templates/instructions.html` |
-| Change one app's wording (labels, placeholders) | the `PAGES` settings in its `src/main.rs` |
+| Change the payment / transfer / disbursement / bill payment pages (all at once) | `crates/common/src/instruction_pages.rs`, `crates/common/templates/instructions.html` |
+| Change one app's wording (labels, placeholders) or which families its pickers offer | the `PAGES` settings in its `src/main.rs` |
 | Give an app pages of its own | add `src/pages.rs` + `templates/` and pass the routes to `webapp::run`. To extend the shared `base.html`, add an `askama.toml` with `[general] dirs = ["templates", "../../crates/common/templates"]` |
 | Add a function to the Bank, or move one | `k8s/bank/functions.toml` (and `services/bank/functions.compose.toml`); the component's `AppInfo.base` |
 | Change the Bank's routing, proxying or home page | `services/bank/src/` (`functions.rs`, `proxy.rs`, `pages.rs`), `services/bank/templates/` |
@@ -633,22 +704,25 @@ Without the right one: 401 (none or unknown) or 403 (the other token).
 | GET | `/health` | none | Process is up (liveness and readiness probes) |
 | GET | `/health/db` | none | 200 if the database answers, 503 if not |
 | GET | `/status` | either | Broker identity plus a live database check (JSON; always 200; the database error is only its kind, the details are in the Broker's log) |
-| POST | `/v1/{type}` | app | Create one of that type (`payments`, `transfers` or `disbursements`; body above, no `kind`); 201 |
+| POST | `/v1/{type}` | app | Create one of that type (`payments`, `transfers`, `disbursements` or `bill-payments`; body above, no `kind`); 201 (a book transfer comes back `completed`) |
 | GET | `/v1/{type}` | app, settlement | That type only, newest first. Optional `?status=`, `?limit=` (1–200, default 50) |
 | GET | `/v1/{type}/{id}` | app, settlement | Fetch one; 404 if it's another type |
 | POST | `/v1/{type}/{id}/cancel` | app | Cancel a pending one; 404 if it's another type |
 | GET | `/v1/transactions` | app, settlement | Every type, newest first. Optional `?kind=`, `?status=`, `?limit=` |
 | GET | `/v1/transactions/{id}` | app, settlement | Fetch one, whatever its type |
 | POST | `/v1/transactions/{id}/result` | settlement | `{"status": "completed"}` or `"failed"`, for a `submitted` one |
-| POST | `/accounts` | app | Open an account `{"name", "currency", "details": {"kind", …}}`; 201, or 409 if it's already open |
-| GET | `/accounts` | app | List, newest first. Optional `?status=`, `?limit=` (1–200, default 50) |
-| GET | `/accounts/{id}` | app | Fetch one |
-| PATCH | `/accounts/{id}` | app | `{"status": "active" \| "frozen" \| "closed"}`; follows the lifecycle above |
-| GET | `/summary` | app | Counts of instructions (by kind and status) and accounts (by status), completed volume per kind and currency, and files written; used by the hub |
+| POST | `/v1/{family}` | app | Open an account (`bank-accounts`, `external-accounts` or `billing-accounts`; bodies above); 201, or 409 if it's already open |
+| GET | `/v1/{family}` | app | That family, newest first. Optional `?status=`, `?limit=` (1–200, default 50) |
+| GET | `/v1/{family}/{id}` | app | Fetch one (ids are per family) |
+| PATCH | `/v1/{family}/{id}` | app | `{"status": "active" \| "frozen" \| "closed"}`; follows the lifecycle above |
+| GET | `/v1/accounts` | app | Every family, newest first. Optional `?family=bank,external`, `?status=`, `?limit=` |
+| GET | `/summary` | app | Counts of instructions (by kind and status) and accounts (by family and status), completed volume per kind and currency, and files written; used by the hub |
 | GET | `/settlement` | settlement | Pending per rail and the latest batches |
 | POST | `/settlement/batches` | settlement | `{"rail": "ach"}`: claim pending instructions; returns them with sealed numbers |
 | POST | `/settlement/batches/{id}/written` | settlement | `{"file_name", "file_sha256"}` |
 | POST | `/settlement/batches/{id}/release` | settlement | `{"error"}`: its instructions go back to pending |
+| GET | `/settlement/reseal` | settlement | Numbers still sealed under an old reference (accounts from before the families) |
+| POST | `/settlement/reseal` | settlement | `{"items": [{"account_ref", "sealed_ref", "number_sealed"}]}`: swap in the new seals, all or none (409 if any changed meanwhile) |
 
 **The Bank** (https://bank.localhost; port 3000 in the cluster)
 
@@ -681,9 +755,12 @@ Settings: `FUNCTIONS_FILE` (the list), `PUBLIC_URL` (where old hosts are sent),
 Each component's paths below are under its own path on the Bank: `/` is the component's
 page itself.
 
-**Payments** (`/money/payments`) and **Transfers** (`/money/transfers`)
+**Payments** (`/money/payments`), **Transfers** (`/money/transfers`), **Disbursements**
+(`/money/disbursements`) and **Bill payments** (`/money/bill-payments`)
 
-Same pages; `{kind}` is `payments` or `transfers`.
+Same pages; `{kind}` is `payments`, `transfers`, `disbursements` or `bill-payments`. The
+pickers offer active accounts: ACC- and EXT- for the first three; ACC- to pay from and
+billers to pay for bill payments.
 
 | Method | Path | What |
 |---|---|---|
@@ -699,18 +776,30 @@ Same pages; `{kind}` is `payments` or `transfers`.
 | GET | `/activity` | Recent changes, with who made them |
 | GET | `/summary.json` | The Bank's home-page numbers |
 
-Settings: `PAYMENTS_URL` / `TRANSFERS_URL` / `ACCOUNTS_URL` / `SETTLEMENT_URL` (links; paths
-on the Bank by default) and `PAYMENTS_INTERNAL_URL` etc. (where it checks `/health`);
-defaults suit Kubernetes.
+Settings: `PAYMENTS_URL` / `TRANSFERS_URL` / `DISBURSEMENTS_URL` / `BILL_PAYMENTS_URL` /
+`ACCOUNTS_URL` / `EXTERNAL_ACCOUNTS_URL` / `SETTLEMENT_URL` (links; paths on the Bank by
+default) and `PAYMENTS_INTERNAL_URL` etc. (where it checks `/health`); defaults suit
+Kubernetes.
 
 **Account Management** (`/accounts`)
 
 | Method | Path | What |
 |---|---|---|
-| GET | `/` | Account list (`?status=frozen` etc.) and the open-account form (`?new=us_bank` / `uk_bank` / `eu_bank` / `card`) |
-| POST | `/accounts` | Open an account, then redirect to the list |
+| GET | `/` | The Bank's own accounts (`?status=frozen` etc.) and the open-account form (`?new=deposit` / `credit_card`) |
+| POST | `/accounts` | Open a deposit or issue a credit card, then redirect to the list |
 | POST | `/accounts/{id}/status` | Freeze / unfreeze / close, then redirect |
 | GET | `/summary.json` | The Bank's home-page numbers (active and frozen accounts) |
+
+**External accounts** (`/money/accounts`)
+
+| Method | Path | What |
+|---|---|---|
+| GET | `/` | Outside accounts (`?status=` tabs) and the open-account form (`?new=us_bank` / `uk_bank` / `eu_bank` / `other_bank` / `card`) |
+| POST | `/accounts` | Open one, then redirect to the list |
+| POST | `/accounts/{id}/status` | Freeze / unfreeze / close, then redirect |
+| GET | `/billers` | Billers (`?status=` tabs) and the add-biller form |
+| POST | `/billers` | Add a biller, then redirect |
+| POST | `/billers/{id}/status` | Freeze / unfreeze / close a biller, then redirect |
 
 **Settlement** (`/money/settlement`)
 

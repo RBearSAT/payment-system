@@ -16,6 +16,7 @@ mod client;
 mod files;
 mod outbox;
 mod pages;
+mod reseal;
 
 use std::{env, sync::Arc, time::Duration};
 
@@ -70,14 +71,19 @@ async fn main() -> anyhow::Result<()> {
     let opening_key = sealing::OpeningKey::from_base64(&secret("SEAL_PRIVATE_KEY")?)?;
     let token = secret("SETTLEMENT_TOKEN")?;
     let broker_url = setting("BROKER_URL", "http://localhost:8080");
+    // The Bank's routing number: its ACH files come from it, as the originating bank.
+    let bank = common::bank_identity::BankIdentity::from_env()?;
     let originator = Originator {
         name: setting("ORIGINATOR_NAME", "Payment System Test"),
-        ach_odfi_routing: setting("ACH_ODFI_ROUTING", "091000019"),
+        ach_odfi_routing: bank.routing_number.clone(),
         ach_odfi_name: setting("ACH_ODFI_NAME", "Test Bank"),
         ach_company_id: setting("ACH_COMPANY_ID", "1234567890"),
         bacs_sun: setting("BACS_SUN", "123456"),
         bacs_sort_code: setting("BACS_SORT_CODE", "400000"),
         bacs_account: setting("BACS_ACCOUNT", "12345678"),
+        // The Bank's own EUR account, which pays SEPA transfers (test values).
+        sepa_iban: setting("SEPA_IBAN", "DE02120300000000202051"),
+        sepa_bic: setting("SEPA_BIC", "BYLADEM1001"),
     };
     check_originator(&originator)?;
     let keep_days: u64 = setting("OUTBOX_KEEP_DAYS", &DEFAULT_KEEP_DAYS.to_string())
@@ -109,6 +115,27 @@ async fn main() -> anyhow::Result<()> {
         outbox,
         originator,
     });
+    // Numbers still sealed under an old reference are re-sealed in the background, once
+    // the Broker answers.
+    let resealer = settlement.clone();
+    tokio::spawn(async move {
+        loop {
+            match reseal::run(&resealer.client, &resealer.opening_key).await {
+                Ok(0) => break,
+                Ok(count) => {
+                    tracing::info!(
+                        count,
+                        "re-sealed account numbers under their new references"
+                    );
+                    break;
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "re-sealing failed; trying again in a minute");
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                }
+            }
+        }
+    });
     webapp::run(&APP, pages::routes(settlement)).await
 }
 
@@ -131,7 +158,20 @@ async fn tidy(outbox: &Outbox) {
 fn check_originator(o: &Originator) -> anyhow::Result<()> {
     let digits = |s: &str, n: usize| s.len() == n && s.bytes().all(|b| b.is_ascii_digit());
     if common::account_rules::routing_number(&o.ach_odfi_routing).is_err() {
-        anyhow::bail!("ACH_ODFI_ROUTING must be a valid 9-digit routing number");
+        anyhow::bail!("BANK_ROUTING_NUMBER must be a valid 9-digit routing number");
+    }
+    let iban = common::sensitive::Sensitive::new(o.sepa_iban.clone());
+    match common::account_rules::iban(&iban) {
+        Ok((compact, _)) if compact.expose() == o.sepa_iban => {}
+        _ => anyhow::bail!("SEPA_IBAN must be a valid IBAN from a SEPA country, without spaces"),
+    }
+    if common::account_rules::bic(&o.sepa_bic)
+        .ok()
+        .flatten()
+        .as_deref()
+        != Some(o.sepa_bic.as_str())
+    {
+        anyhow::bail!("SEPA_BIC must be a valid BIC, in capitals");
     }
     if o.ach_company_id.len() != 10 {
         anyhow::bail!("ACH_COMPANY_ID must be 10 characters");

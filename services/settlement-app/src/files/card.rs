@@ -10,7 +10,6 @@
 //! routing number, sort code or BIC; `account_number` is the account number or IBAN.
 //! Text that could be read as a spreadsheet formula is prefixed with `'`.
 
-use common::accounts::AccountKind;
 use zeroize::Zeroizing;
 
 use super::{OpenedItem, OpenedParty};
@@ -46,9 +45,7 @@ pub fn build(batch_id: i64, items: &[OpenedItem]) -> Result<Zeroizing<String>, S
     // ---- Rows ----
     for item in items {
         let i = &item.instruction;
-        if item.debtor.party.kind != AccountKind::Card
-            && item.creditor.party.kind != AccountKind::Card
-        {
+        if !item.debtor.party.kind.is_card() && !item.creditor.party.kind.is_card() {
             return Err(format!("instruction {} has no card", i.id));
         }
         out.push_str(&batch_id.to_string());
@@ -71,7 +68,7 @@ pub fn build(batch_id: i64, items: &[OpenedItem]) -> Result<Zeroizing<String>, S
 
 fn side(out: &mut String, p: &OpenedParty, is_debtor: bool) {
     let d = &p.party.details;
-    let is_card = p.party.kind == AccountKind::Card;
+    let is_card = p.party.kind.is_card();
     let action = match (is_card, is_debtor) {
         (true, true) => "charge",
         (false, true) => "debit",
@@ -191,7 +188,7 @@ mod tests {
         );
         assert_eq!(
             lines[2],
-            "7,72,transfer,1000,EUR,'=SUM(A1),ACC-00001005,Shop GmbH,eu_bank,debit,,,COBADEFFXXX,DE89370400440532013000,ACC-00001007,Jane Doe,card,credit,4242424242424242,12/2030,,"
+            "7,72,transfer,1000,EUR,'=SUM(A1),ACC-00001005,Shop GmbH,foreign_bank,debit,,,COBADEFFXXX,DE89370400440532013000,ACC-00001007,Jane Doe,card,credit,4242424242424242,12/2030,,"
         );
     }
 

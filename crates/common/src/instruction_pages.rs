@@ -1,8 +1,9 @@
 //! A ready-made set of pages for one kind of payment instruction: a list with status
 //! tabs, a form to create one, and Cancel for pending ones.
 //!
-//! The Payments and Transfers apps are each this module plus an [`InstructionPages`]
-//! describing their kind and wording. For `slug = "transfers"` the routes are:
+//! The Payments, Transfers, Disbursements and Bill payments components are each this
+//! module plus an [`InstructionPages`] describing their kind, wording and which account
+//! families each picker offers. For `slug = "transfers"` the routes are:
 //!
 //! | Method | Path                      | What                                               |
 //! |--------|---------------------------|----------------------------------------------------|
@@ -34,7 +35,7 @@ use axum::{
 use serde::Deserialize;
 
 use crate::{
-    accounts::{Account, AccountStatus},
+    accounts::{Account, AccountFamily, AccountStatus},
     broker::BrokerError,
     instructions::{Instruction, InstructionKind, InstructionStatus, NewInstruction},
     money,
@@ -59,7 +60,13 @@ pub struct InstructionPages {
     pub from_label: &'static str,
     pub to_label: &'static str,
     pub reference_placeholder: &'static str,
+    /// Which account families the From and To pickers offer.
+    pub from_families: &'static [AccountFamily],
+    pub to_families: &'static [AccountFamily],
 }
+
+/// The pickers of most kinds: the Bank's own accounts and external ones on either side.
+pub const BANK_AND_EXTERNAL: &[AccountFamily] = &[AccountFamily::Bank, AccountFamily::External];
 
 /// The routes for `pages`, to pass to [`crate::webapp::run`].
 pub fn routes(pages: &'static InstructionPages) -> Router<AppContext> {
@@ -90,8 +97,9 @@ struct ListPage {
     /// Values for the new-instruction form (refilled after a rejected submit).
     form: NewForm,
     form_error: Option<String>,
-    /// Active accounts, for the From/To pickers.
-    choices: Vec<Choice>,
+    /// Active accounts, for the From and To pickers.
+    from_choices: Vec<Choice>,
+    to_choices: Vec<Choice>,
 }
 
 /// One option in an account picker.
@@ -197,7 +205,7 @@ async fn list_page(
     let (instructions, accounts) = tokio::join!(
         ctx.broker
             .list_instructions(Some(pages.kind), filter, LIST_LIMIT),
-        ctx.broker.list_accounts(None, ACCOUNT_LIMIT),
+        ctx.broker.list_accounts(&[], None, ACCOUNT_LIMIT),
     );
     let instructions = instructions?;
     // Only labels and pickers: if it fails, the list still shows (with references only).
@@ -209,14 +217,16 @@ async fn list_page(
         .iter()
         .map(|a| (a.account_ref.as_str(), a))
         .collect();
-    let choices = accounts
-        .iter()
-        .filter(|a| a.status == AccountStatus::Active)
-        .map(|a| Choice {
-            account_ref: a.account_ref.clone(),
-            label: a.short_label(),
-        })
-        .collect();
+    let choices = |families: &[AccountFamily]| {
+        accounts
+            .iter()
+            .filter(|a| a.status == AccountStatus::Active && families.contains(&a.family()))
+            .map(|a| Choice {
+                account_ref: a.account_ref.clone(),
+                label: a.short_label(),
+            })
+            .collect()
+    };
 
     let status = if form_error.is_some() || notice.as_ref().is_some_and(|n| n.is_error) {
         StatusCode::BAD_REQUEST
@@ -236,7 +246,8 @@ async fn list_page(
         notice,
         form,
         form_error,
-        choices,
+        from_choices: choices(pages.from_families),
+        to_choices: choices(pages.to_families),
     })?;
     Ok((status, page).into_response())
 }
@@ -256,6 +267,8 @@ struct ListQuery {
     status: Option<String>,
     /// Set after a create: show "<Noun> #N created."
     created: Option<i64>,
+    /// With `created`: it was a book transfer, completed at once.
+    booked: Option<String>,
     /// Set after a status change, together with `to`.
     changed: Option<i64>,
     to: Option<String>,
@@ -269,6 +282,10 @@ async fn list(
     let filter = parse_filter(q.status.as_deref())?;
     // Only fixed wording plus parsed numbers/statuses, so nothing in the URL is echoed raw.
     let notice = match (q.created, q.changed, q.to.as_deref().map(str::parse)) {
+        (Some(id), _, _) if q.booked.is_some() => Some(Notice::info(format!(
+            "{} #{id} completed: both accounts are at this Bank, so it was booked at once.",
+            pages.noun
+        ))),
         (Some(id), _, _) => Some(Notice::info(format!(
             "{} #{id} created. It's sent to the bank in the next transaction file.",
             pages.noun
@@ -343,10 +360,17 @@ async fn create(
     };
     match ctx.broker.create_instruction(&new).await {
         Ok(created) => {
-            Ok(
-                Redirect::to(&format!("{}?created={}", crate::webapp::base(), created.id))
-                    .into_response(),
-            )
+            let booked = if created.rail.is_filed() {
+                ""
+            } else {
+                "&booked=1"
+            };
+            Ok(Redirect::to(&format!(
+                "{}?created={}{booked}",
+                crate::webapp::base(),
+                created.id
+            ))
+            .into_response())
         }
         // Our checks passed but the Broker still refused: show its reason on the form.
         Err(BrokerError::Rejected(msg)) => {

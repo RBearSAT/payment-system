@@ -26,10 +26,13 @@ prefix = "/money"
 url = "http://money-app:3000"
 slug = "money"
 summary = "/money/summary.json"
-description = "Payments, transfers and settlement with the banks."
+description = "Payments, transfers, bills and settlement with the banks."
 links = [
   { label = "Payments", href = "/money/payments" },
   { label = "Transfers", href = "/money/transfers" },
+  { label = "Disbursements", href = "/money/disbursements" },
+  { label = "Bill payments", href = "/money/bill-payments" },
+  { label = "External accounts", href = "/money/accounts" },
   { label = "Settlement", href = "/money/settlement" },
   { label = "Activity", href = "/money/activity" },
 ]
@@ -50,6 +53,24 @@ prefix = "/money/transfers"
 url = "http://transfer-app:3000"
 card = false
 old_hosts = ["transfers.localhost"]
+
+[[function]]
+name = "Disbursements"
+prefix = "/money/disbursements"
+url = "http://disbursement-app:3000"
+card = false
+
+[[function]]
+name = "Bill payments"
+prefix = "/money/bill-payments"
+url = "http://bill-payment-app:3000"
+card = false
+
+[[function]]
+name = "External accounts"
+prefix = "/money/accounts"
+url = "http://external-account-app:3000"
+card = false
 
 [[function]]
 name = "Settlement"

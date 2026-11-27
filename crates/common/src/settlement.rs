@@ -12,6 +12,8 @@
 //! | POST   | `/settlement/batches`                     | [`ClaimRequest`] → [`Claim`] |
 //! | POST   | `/settlement/batches/{id}/written`        | [`BatchWritten`] → [`Batch`] |
 //! | POST   | `/settlement/batches/{id}/release`        | [`BatchReleased`] → [`Batch`] |
+//! | GET    | `/settlement/reseal`                      | [`ResealList`]: numbers sealed under an old reference |
+//! | POST   | `/settlement/reseal`                      | [`ResealList`] → [`Resealed`]: swap in the new seals |
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -43,9 +45,17 @@ pub struct SettlementParty {
     pub name: String,
     pub kind: AccountKind,
     pub details: AccountDetails,
-    /// The account number, IBAN or card number, sealed (base64). Bound to
-    /// `account_ref`: it only opens for this account.
+    /// The account number, IBAN or card number, sealed (base64). For a biller, the
+    /// biller's own bank account number.
     pub number_sealed: String,
+    /// The reference `number_sealed` is bound to: it opens only with it. That's
+    /// `account_ref`, except for a biller (its linked EXT- account's) and an account
+    /// renamed from ACC- to EXT- that Settlement hasn't re-sealed yet (its old reference).
+    pub sealed_ref: String,
+    /// Biller only: the customer's account number with the biller, sealed and bound to
+    /// `account_ref`.
+    #[serde(default)]
+    pub customer_number_sealed: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -161,4 +171,25 @@ impl Overview {
             .map(|c| c.count)
             .sum()
     }
+}
+
+/// One account whose number is still sealed under an old reference (`GET` and `POST
+/// /settlement/reseal`): `number_sealed` is bound to `sealed_ref`. In a `POST`, it's the
+/// new seal, bound to `account_ref`, with the old `sealed_ref` it replaces.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResealItem {
+    pub account_ref: String,
+    pub sealed_ref: String,
+    pub number_sealed: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ResealList {
+    pub items: Vec<ResealItem>,
+}
+
+/// Response of `POST /settlement/reseal`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Resealed {
+    pub count: usize,
 }

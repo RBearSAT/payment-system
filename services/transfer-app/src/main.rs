@@ -29,6 +29,8 @@ static PAGES: InstructionPages = InstructionPages {
     from_label: "From account",
     to_label: "To account",
     reference_placeholder: "e.g. Monthly savings",
+    from_families: instruction_pages::BANK_AND_EXTERNAL,
+    to_families: instruction_pages::BANK_AND_EXTERNAL,
 };
 
 #[tokio::main]

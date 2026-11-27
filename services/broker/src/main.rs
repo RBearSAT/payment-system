@@ -96,6 +96,8 @@ impl Keys {
 pub struct AppState {
     pub db: PgPool,
     pub keys: Arc<Keys>,
+    /// The Bank's routing number and card BIN: its own numbers are issued under them.
+    pub bank: Arc<common::bank_identity::BankIdentity>,
     hostname: Arc<str>,
     /// Where we connect, without credentials, e.g. "db:5432/payments".
     db_target: Arc<str>,
@@ -166,9 +168,12 @@ async fn main() -> anyhow::Result<()> {
     // exits; Kubernetes restarts it.
     database::check_runtime(&db).await?;
 
+    let bank = common::bank_identity::BankIdentity::from_env()?;
+    tracing::info!(routing = %bank.routing_number, bin = %bank.card_bin, "the Bank's identity");
     let state = AppState {
         db,
         keys,
+        bank: Arc::new(bank),
         hostname: server::hostname().into(),
         db_target: db_target.into(),
     };

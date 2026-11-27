@@ -1,12 +1,25 @@
-//! The rule that ties instructions to accounts. Both the debtor ("from") and creditor
-//! ("to") accounts must:
+//! The rules that tie instructions to accounts: which pairs of accounts may move money,
+//! and on which rail.
 //!
-//! - exist and be active;
-//! - hold the instruction's currency, if they're bank accounts (a card takes any);
-//! - not have expired, if they're cards;
+//! The two accounts decide the rail. Every instruction involves at least one of the
+//! Bank's own accounts (ACC-): the Bank never moves money between two outside accounts.
 //!
-//! and there must be a payment rail between them (US↔US, UK↔UK, EU↔EU, or a card on
-//! either side), with the amount within that rail's limit.
+//! | Debtor → Creditor          | Rail | |
+//! |----------------------------|------|-|
+//! | ACC → ACC                  | Book | completed at once, in the transaction that creates it |
+//! | ACC ↔ EXT US bank          | ACH  | pending, then a NACHA file |
+//! | ACC ↔ EXT card             | Card | pending, then a card batch |
+//! | ACC → BIL                  | ACH  | to the biller's linked bank account; bill payments only |
+//! | ACC → EXT foreign, UK      | Bacs | paid from the Bank's own GBP account |
+//! | ACC → EXT foreign, SEPA    | SEPA | paid from the Bank's own EUR account |
+//! | ACC → EXT foreign, other   | —    | refused until wires through the correspondent bank |
+//! | EXT foreign → anything     | —    | refused: foreign accounts only receive |
+//! | EXT ↔ EXT, BIL as debtor   | —    | refused |
+//!
+//! Both accounts must also exist and be active (a biller's bank account too), cards must
+//! not have expired, and the amount must be within the rail's limit. Book transfers and
+//! ACH are in USD; Bacs and SEPA in the foreign account's currency. Otherwise each
+//! account that isn't a card must hold the instruction's currency.
 //!
 //! It's checked when an instruction is created and again when its transaction file is
 //! about to be written (an account may have been frozen or closed in between). Once an
@@ -21,7 +34,7 @@ use std::collections::HashMap;
 use chrono::NaiveDate;
 use common::{
     account_rules::card_expired,
-    accounts::{AccountKind, AccountStatus},
+    accounts::{AccountFamily, AccountKind, AccountStatus, ForeignScheme},
     instructions::{InstructionKind, Rail},
     money,
 };
@@ -37,6 +50,10 @@ pub struct PartyAccount {
     pub status: AccountStatus,
     /// Cards only: (month, year).
     pub card_expiry: Option<(u8, u16)>,
+    /// Foreign bank accounts only.
+    pub scheme: Option<ForeignScheme>,
+    /// Billers only: why their bank account can't be paid right now, if it can't.
+    pub payee_problem: Option<String>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -47,53 +64,108 @@ struct AccountRow {
     status: String,
     card_exp_month: Option<i16>,
     card_exp_year: Option<i16>,
+    scheme: Option<String>,
+    linked_account: Option<String>,
 }
 
-/// Load and lock (`FOR SHARE`) the accounts with these references. Missing ones are
-/// simply absent from the map.
+/// Load and lock (`FOR SHARE`) the accounts with these references, whatever their
+/// family, plus the bank accounts billers are paid into. Missing ones are simply absent
+/// from the map.
 pub async fn load(
     conn: &mut PgConnection,
     refs: &[&str],
 ) -> Result<HashMap<String, PartyAccount>, AppError> {
-    // ORDER BY: always lock rows in the same order, so concurrent requests can't deadlock.
-    let rows = sqlx::query_as::<_, AccountRow>(
-        "SELECT account_ref, kind, currency, status, card_exp_month, card_exp_year
-         FROM accounts
+    // Always lock in the same order (billing, bank, external; by reference within each),
+    // so concurrent requests can't deadlock.
+    let billers = sqlx::query_as::<_, AccountRow>(
+        "SELECT account_ref, 'biller' AS kind, currency, status, NULL::smallint AS card_exp_month,
+                NULL::smallint AS card_exp_year, NULL::text AS scheme, linked_account
+         FROM billing_accounts
          WHERE account_ref = ANY($1)
          ORDER BY account_ref
          FOR SHARE",
     )
     .bind(refs)
-    .fetch_all(conn)
+    .fetch_all(&mut *conn)
+    .await?;
+    let bank = sqlx::query_as::<_, AccountRow>(
+        "SELECT account_ref, kind, currency, status, card_exp_month, card_exp_year,
+                NULL::text AS scheme, NULL::text AS linked_account
+         FROM bank_accounts
+         WHERE account_ref = ANY($1)
+         ORDER BY account_ref
+         FOR SHARE",
+    )
+    .bind(refs)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut external_refs: Vec<&str> = refs.to_vec();
+    external_refs.extend(billers.iter().filter_map(|b| b.linked_account.as_deref()));
+    let external = sqlx::query_as::<_, AccountRow>(
+        "SELECT account_ref, kind, currency, status, card_exp_month, card_exp_year, scheme,
+                NULL::text AS linked_account
+         FROM external_accounts
+         WHERE account_ref = ANY($1)
+         ORDER BY account_ref
+         FOR SHARE",
+    )
+    .bind(&external_refs)
+    .fetch_all(&mut *conn)
     .await?;
 
-    rows.into_iter()
-        .map(|r| {
-            // The table's CHECKs keep these in range (1-12, 2000-2100); a value outside
-            // it is refused here rather than wrapped into a different date.
-            let card_expiry = match (r.card_exp_month, r.card_exp_year) {
-                (Some(m), Some(y)) => match (u8::try_from(m), u16::try_from(y)) {
-                    (Ok(m), Ok(y)) => Some((m, y)),
-                    _ => {
-                        return Err(AppError::Internal(format!(
-                            "account {}: card expiry {m}/{y} is out of range",
-                            r.account_ref
-                        )));
-                    }
-                },
-                _ => None,
-            };
-            Ok((
-                r.account_ref,
-                PartyAccount {
-                    kind: r.kind.parse().map_err(AppError::Internal)?,
-                    currency: r.currency,
-                    status: r.status.parse().map_err(AppError::Internal)?,
-                    card_expiry,
-                },
-            ))
-        })
-        .collect()
+    let mut out = HashMap::new();
+    for r in bank.into_iter().chain(external) {
+        let (account_ref, account) = party(r, None)?;
+        out.insert(account_ref, account);
+    }
+    for r in billers {
+        let linked = r.linked_account.clone().unwrap_or_default();
+        let problem = match out.get(&linked) {
+            None => Some(format!("{linked} doesn't exist")),
+            Some(a) if a.kind != AccountKind::UsBank => {
+                Some(format!("{linked} isn't a US bank account"))
+            }
+            Some(a) if a.status != AccountStatus::Active => {
+                Some(format!("{linked} is {}", a.status))
+            }
+            Some(_) => None,
+        };
+        let (account_ref, account) = party(r, problem)?;
+        out.insert(account_ref, account);
+    }
+    Ok(out)
+}
+
+fn party(r: AccountRow, payee_problem: Option<String>) -> Result<(String, PartyAccount), AppError> {
+    // The tables' CHECKs keep these in range (1-12, 2000-2100); a value outside it is
+    // refused here rather than wrapped into a different date.
+    let card_expiry = match (r.card_exp_month, r.card_exp_year) {
+        (Some(m), Some(y)) => match (u8::try_from(m), u16::try_from(y)) {
+            (Ok(m), Ok(y)) => Some((m, y)),
+            _ => {
+                return Err(AppError::Internal(format!(
+                    "account {}: card expiry {m}/{y} is out of range",
+                    r.account_ref
+                )));
+            }
+        },
+        _ => None,
+    };
+    let scheme = r
+        .scheme
+        .map(|s| s.parse().map_err(AppError::Internal))
+        .transpose()?;
+    Ok((
+        r.account_ref,
+        PartyAccount {
+            kind: r.kind.parse().map_err(AppError::Internal)?,
+            currency: r.currency,
+            status: r.status.parse().map_err(AppError::Internal)?,
+            card_expiry,
+            scheme,
+            payee_problem,
+        },
+    ))
 }
 
 /// What the check needs to know about an instruction.
@@ -117,33 +189,66 @@ pub async fn check(
     Ok(evaluate(p, &accounts, today))
 }
 
-/// The rule itself, on accounts already loaded.
+/// The rules themselves, on accounts already loaded.
 pub fn evaluate(
     p: &Parties<'_>,
     accounts: &HashMap<String, PartyAccount>,
     today: NaiveDate,
 ) -> Result<Rail, String> {
-    let mut kinds = Vec::with_capacity(2);
+    let mut sides = Vec::with_capacity(2);
     for (side, account_ref) in [("from", p.debtor), ("to", p.creditor)] {
         let account = accounts.get(account_ref);
-        if let Some(reason) = problem(side, account_ref, account, p, today) {
+        if let Some(reason) = problem(side, account_ref, account, today) {
             return Err(reason);
         }
-        // problem() already refused a missing account.
         if let Some(a) = account {
-            kinds.push(a.kind);
+            sides.push(a);
         }
     }
-    let [debtor, creditor] = kinds[..] else {
+    let [debtor, creditor] = sides[..] else {
         return Err("an account in the request doesn't exist".into());
     };
-    let rail = Rail::between(debtor, creditor).ok_or_else(|| {
-        format!(
-            "a {} account can't pay a {} account (no cross-border payments)",
-            debtor.label(),
-            creditor.label()
-        )
-    })?;
+    let rail = rail(p, debtor, creditor)?;
+
+    // Bill payments are exactly the instructions that pay a biller.
+    let to_biller = creditor.kind == AccountKind::Biller;
+    if p.kind == InstructionKind::BillPayment && !to_biller {
+        return Err(format!(
+            "a bill payment must go to a biller (BIL-), not {}",
+            p.creditor
+        ));
+    }
+    if p.kind != InstructionKind::BillPayment && to_biller {
+        return Err(format!(
+            "{} is a biller: pay it with a bill payment",
+            p.creditor
+        ));
+    }
+
+    match rail {
+        Rail::Book | Rail::Ach if p.currency != "USD" => {
+            return Err(format!(
+                "{} payments are in USD, not {}",
+                rail.label(),
+                p.currency
+            ));
+        }
+        _ => {}
+    }
+    for (side, account_ref, a) in [("from", p.debtor, debtor), ("to", p.creditor, creditor)] {
+        // Bacs and SEPA are paid from the Bank's own GBP or EUR account, whatever the
+        // ACC- account holds.
+        let paid_from_our_own = side == "from" && matches!(rail, Rail::Bacs | Rail::Sepa);
+        if !a.kind.is_card() && !paid_from_our_own && a.currency != p.currency {
+            return Err(format!(
+                "{side} account {account_ref} is in {}, but the {} is in {}",
+                a.currency,
+                p.kind.label(),
+                p.currency
+            ));
+        }
+    }
+
     let max = rail.max_amount_minor();
     if p.amount_minor > max {
         return Err(format!(
@@ -156,12 +261,43 @@ pub fn evaluate(
     Ok(rail)
 }
 
+/// The rail between two accounts that are both fine on their own.
+fn rail(p: &Parties<'_>, debtor: &PartyAccount, creditor: &PartyAccount) -> Result<Rail, String> {
+    use AccountFamily::*;
+    use AccountKind::*;
+    match (debtor.kind, creditor.kind) {
+        (Biller, _) => Err(format!("{} is a biller: billers only receive bill payments", p.debtor)),
+        (ForeignBank, _) => Err(format!(
+            "{} is a foreign account: foreign accounts only receive money",
+            p.debtor
+        )),
+        (d, Biller) if d.family() == Bank => Ok(Rail::Ach),
+        (_, Biller) => Err("only the Bank's own accounts (ACC-) can pay a biller".into()),
+        (d, c) if d.family() == Bank && c.family() == Bank => Ok(Rail::Book),
+        (d, c) if d.family() == External && c.family() == External => Err(
+            "the Bank doesn't move money between two outside accounts: one side must be one of its own (ACC-)"
+                .into(),
+        ),
+        // From here on, one side is ACC- and the other EXT-: the outside one decides.
+        (UsBank, _) | (_, UsBank) => Ok(Rail::Ach),
+        (Card, _) | (_, Card) => Ok(Rail::Card),
+        (_, ForeignBank) => match creditor.scheme {
+            Some(ForeignScheme::Bacs) => Ok(Rail::Bacs),
+            Some(ForeignScheme::Sepa) => Ok(Rail::Sepa),
+            Some(ForeignScheme::Wire) | None => Err(format!(
+                "{} is paid by wire: wires to other countries aren't available yet",
+                p.creditor
+            )),
+        },
+        (d, c) => Err(format!("a {} account can't pay a {} account", d.label(), c.label())),
+    }
+}
+
 /// Why `account_ref` can't be used on this side of an instruction, if it can't.
 fn problem(
     side: &str,
     account_ref: &str,
     account: Option<&PartyAccount>,
-    p: &Parties<'_>,
     today: NaiveDate,
 ) -> Option<String> {
     let Some(a) = account else {
@@ -172,16 +308,15 @@ fn problem(
         AccountStatus::Closed => return Some(format!("{side} account {account_ref} is closed")),
         AccountStatus::Active => {}
     }
-    if a.kind != AccountKind::Card && a.currency != p.currency {
-        return Some(format!(
-            "{side} account {account_ref} is in {}, but the {} is in {}",
-            a.currency, p.kind, p.currency
-        ));
-    }
     if let Some((month, year)) = a.card_expiry
         && card_expired(month, year, today)
     {
         return Some(format!("{side} card {account_ref} has expired"));
+    }
+    if let Some(why) = &a.payee_problem {
+        return Some(format!(
+            "biller {account_ref} can't be paid: its bank account {why}"
+        ));
     }
     None
 }
@@ -201,99 +336,211 @@ mod tests {
             kind,
             currency: currency.into(),
             status,
-            card_expiry: (kind == Card).then_some((12, 2030)),
+            card_expiry: kind.is_card().then_some((12, 2030)),
+            scheme: None,
+            payee_problem: None,
         }
     }
 
-    fn run(
+    fn foreign(scheme: ForeignScheme, currency: &str) -> PartyAccount {
+        PartyAccount {
+            scheme: Some(scheme),
+            ..account(ForeignBank, currency, Active)
+        }
+    }
+
+    fn deposit() -> PartyAccount {
+        account(Deposit, "USD", Active)
+    }
+
+    fn run_kind(
+        kind: InstructionKind,
         debtor: PartyAccount,
         creditor: PartyAccount,
         currency: &str,
         amount_minor: i64,
     ) -> Result<Rail, String> {
-        let accounts = HashMap::from([
-            ("ACC-1".to_string(), debtor),
-            ("ACC-2".to_string(), creditor),
-        ]);
+        let accounts = HashMap::from([("A-1".to_string(), debtor), ("A-2".to_string(), creditor)]);
         let p = Parties {
-            kind: InstructionKind::Transfer,
+            kind,
             currency,
             amount_minor,
-            debtor: "ACC-1",
-            creditor: "ACC-2",
+            debtor: "A-1",
+            creditor: "A-2",
         };
         evaluate(&p, &accounts, today())
+    }
+
+    fn run(debtor: PartyAccount, creditor: PartyAccount, currency: &str) -> Result<Rail, String> {
+        run_kind(InstructionKind::Transfer, debtor, creditor, currency, 100)
     }
 
     #[test]
     fn picks_the_rail() {
         let us = || account(UsBank, "USD", Active);
-        assert_eq!(run(us(), us(), "USD", 100), Ok(Rail::Ach));
-        let uk = || account(UkBank, "GBP", Active);
-        assert_eq!(run(uk(), uk(), "GBP", 100), Ok(Rail::Bacs));
-        let eu = || account(EuBank, "EUR", Active);
-        assert_eq!(run(eu(), eu(), "EUR", 100), Ok(Rail::Sepa));
-        // Cards on either side, in any currency.
+        assert_eq!(run(deposit(), deposit(), "USD"), Ok(Rail::Book));
         assert_eq!(
-            run(account(Card, "USD", Active), us(), "USD", 100),
+            run(account(CreditCard, "USD", Active), deposit(), "USD"),
+            Ok(Rail::Book)
+        );
+        assert_eq!(run(deposit(), us(), "USD"), Ok(Rail::Ach));
+        assert_eq!(
+            run(us(), deposit(), "USD"),
+            Ok(Rail::Ach),
+            "pulls from a US bank too"
+        );
+        assert_eq!(
+            run(deposit(), account(Card, "USD", Active), "USD"),
             Ok(Rail::Card)
         );
         assert_eq!(
-            run(eu(), account(Card, "USD", Active), "EUR", 100),
+            run(account(Card, "USD", Active), deposit(), "USD"),
             Ok(Rail::Card)
         );
         assert_eq!(
-            run(
-                account(Card, "USD", Active),
-                account(Card, "GBP", Active),
-                "JPY",
+            run(deposit(), foreign(ForeignScheme::Bacs, "GBP"), "GBP"),
+            Ok(Rail::Bacs)
+        );
+        assert_eq!(
+            run(deposit(), foreign(ForeignScheme::Sepa, "EUR"), "EUR"),
+            Ok(Rail::Sepa)
+        );
+        assert_eq!(
+            run_kind(
+                InstructionKind::BillPayment,
+                deposit(),
+                account(Biller, "USD", Active),
+                "USD",
                 100
             ),
-            Ok(Rail::Card)
+            Ok(Rail::Ach)
+        );
+    }
+
+    #[test]
+    fn refuses_what_the_bank_does_not_do() {
+        let us = || account(UsBank, "USD", Active);
+        let card = || account(Card, "USD", Active);
+        let biller = || account(Biller, "USD", Active);
+        for (d, c, why) in [
+            (us(), us(), "two outside accounts"),
+            (us(), card(), "two outside accounts"),
+            (
+                foreign(ForeignScheme::Bacs, "GBP"),
+                deposit(),
+                "only receive",
+            ),
+            (biller(), deposit(), "billers only receive"),
+        ] {
+            let e = run(d, c, "USD").unwrap_err();
+            assert!(e.contains(why), "{e}");
+        }
+        let e = run(deposit(), foreign(ForeignScheme::Wire, "JPY"), "JPY").unwrap_err();
+        assert!(e.contains("wire"), "{e}");
+        let e = run_kind(InstructionKind::BillPayment, us(), biller(), "USD", 100).unwrap_err();
+        assert!(e.contains("ACC-"), "{e}");
+        let e = run(deposit(), biller(), "USD").unwrap_err();
+        assert!(e.contains("bill payment"), "{e}");
+        let e = run_kind(
+            InstructionKind::BillPayment,
+            deposit(),
+            deposit(),
+            "USD",
+            100,
+        )
+        .unwrap_err();
+        assert!(e.contains("must go to a biller"), "{e}");
+    }
+
+    #[test]
+    fn currencies() {
+        assert_eq!(
+            run(deposit(), deposit(), "EUR").unwrap_err(),
+            "Book payments are in USD, not EUR"
+        );
+        assert_eq!(
+            run(deposit(), account(UsBank, "USD", Active), "GBP").unwrap_err(),
+            "ACH payments are in USD, not GBP"
+        );
+        // Bacs: the creditor's currency; the Bank pays from its own GBP account.
+        assert!(run(deposit(), foreign(ForeignScheme::Bacs, "GBP"), "USD").is_err());
+        assert_eq!(
+            run(deposit(), foreign(ForeignScheme::Bacs, "GBP"), "EUR").unwrap_err(),
+            "to account A-2 is in GBP, but the transfer is in EUR"
+        );
+        // Cards take any currency; the other side must hold it.
+        assert!(
+            run(
+                account(CreditCard, "USD", Active),
+                account(Card, "USD", Active),
+                "JPY"
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            run(deposit(), account(Card, "USD", Active), "JPY").unwrap_err(),
+            "from account A-1 is in USD, but the transfer is in JPY"
         );
     }
 
     #[test]
     fn explains_each_problem() {
-        let us = || account(UsBank, "USD", Active);
-        let accounts = HashMap::from([("ACC-1".to_string(), us())]);
+        let accounts = HashMap::from([("A-1".to_string(), deposit())]);
         let p = Parties {
             kind: InstructionKind::Transfer,
             currency: "USD",
             amount_minor: 100,
-            debtor: "ACC-1",
-            creditor: "ACC-2",
+            debtor: "A-1",
+            creditor: "A-2",
         };
         assert_eq!(
             evaluate(&p, &accounts, today()).unwrap_err(),
-            "to account ACC-2 doesn't exist"
+            "to account A-2 doesn't exist"
         );
         assert_eq!(
-            run(us(), account(UsBank, "USD", Frozen), "USD", 100).unwrap_err(),
-            "to account ACC-2 is frozen"
+            run(deposit(), account(Deposit, "USD", Frozen), "USD").unwrap_err(),
+            "to account A-2 is frozen"
         );
         assert_eq!(
-            run(account(UsBank, "USD", Closed), us(), "USD", 100).unwrap_err(),
-            "from account ACC-1 is closed"
-        );
-        assert_eq!(
-            run(us(), us(), "EUR", 100).unwrap_err(),
-            "from account ACC-1 is in USD, but the transfer is in EUR"
+            run(account(Deposit, "USD", Closed), deposit(), "USD").unwrap_err(),
+            "from account A-1 is closed"
         );
         let mut expired = account(Card, "USD", Active);
         expired.card_expiry = Some((10, 2026));
         assert_eq!(
-            run(expired, us(), "USD", 100).unwrap_err(),
-            "from card ACC-1 has expired"
+            run(expired, deposit(), "USD").unwrap_err(),
+            "from card A-1 has expired"
+        );
+        let mut biller = account(Biller, "USD", Active);
+        biller.payee_problem = Some("EXT-00000001 is frozen".into());
+        assert_eq!(
+            run_kind(InstructionKind::BillPayment, deposit(), biller, "USD", 100).unwrap_err(),
+            "biller A-2 can't be paid: its bank account EXT-00000001 is frozen"
         );
     }
 
     #[test]
     fn enforces_rail_limits() {
         let us = || account(UsBank, "USD", Active);
-        assert!(run(us(), us(), "USD", 9_999_999_999).is_ok());
+        assert!(
+            run_kind(
+                InstructionKind::Payment,
+                deposit(),
+                us(),
+                "USD",
+                9_999_999_999
+            )
+            .is_ok()
+        );
         assert_eq!(
-            run(us(), us(), "USD", 10_000_000_000).unwrap_err(),
+            run_kind(
+                InstructionKind::Payment,
+                deposit(),
+                us(),
+                "USD",
+                10_000_000_000
+            )
+            .unwrap_err(),
             "ACH payments can be at most 99,999,999.99 USD"
         );
     }

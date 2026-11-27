@@ -1,0 +1,11 @@
+[package]
+name = "disbursement-app"
+description = "Disbursements web app."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+common.workspace = true
+anyhow.workspace = true
+tokio.workspace = true

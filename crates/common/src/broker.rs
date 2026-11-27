@@ -10,7 +10,10 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use zeroize::Zeroizing;
 
 use crate::{
-    accounts::{Account, AccountStatus, AccountStatusChange, NewAccount},
+    accounts::{
+        Account, AccountFamily, AccountStatus, AccountStatusChange, NewBankAccount,
+        NewBillingAccount, NewExternalAccount,
+    },
     instructions::{
         Instruction, InstructionKind, InstructionStatus, NewInstruction, NewTransaction,
     },
@@ -66,6 +69,7 @@ pub struct CompletedVolume {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AccountCount {
+    pub family: AccountFamily,
     pub status: AccountStatus,
     pub count: i64,
 }
@@ -89,11 +93,11 @@ impl Summary {
             .sum()
     }
 
-    /// Accounts with `status` (0 if none).
-    pub fn account_count(&self, status: AccountStatus) -> i64 {
+    /// Accounts with `status` (0 if none), in `family` or any.
+    pub fn account_count(&self, family: Option<AccountFamily>, status: AccountStatus) -> i64 {
         self.accounts
             .iter()
-            .filter(|c| c.status == status)
+            .filter(|c| c.status == status && family.is_none_or(|f| f == c.family))
             .map(|c| c.count)
             .sum()
     }
@@ -298,22 +302,35 @@ impl BrokerClient {
         .await
     }
 
-    /// Newest first. `None` means any status.
+    /// Accounts of every family the `families` list names (all, if it's empty), newest
+    /// first. `None` means any status.
     pub async fn list_accounts(
         &self,
+        families: &[AccountFamily],
         status: Option<AccountStatus>,
         limit: i64,
     ) -> Result<Vec<Account>, BrokerError> {
-        let mut path = format!("/accounts?limit={limit}");
+        let mut path = format!("/v1/accounts?limit={limit}");
         if let Some(s) = status {
             path.push_str(&format!("&status={s}"));
+        }
+        if !families.is_empty() {
+            let names: Vec<_> = families.iter().map(|f| f.as_str()).collect();
+            path.push_str(&format!("&family={}", names.join(",")));
         }
         self.send(self.http.get(self.url(&path))).await
     }
 
-    pub async fn get_account(&self, id: i64) -> Result<Account, BrokerError> {
-        self.send(self.http.get(self.url(&format!("/accounts/{id}"))))
-            .await
+    pub async fn get_account(
+        &self,
+        family: AccountFamily,
+        id: i64,
+    ) -> Result<Account, BrokerError> {
+        self.send(
+            self.http
+                .get(self.url(&format!("/v1/{}/{id}", family.path()))),
+        )
+        .await
     }
 
     /// Check a name and password: who they are if right, `None` if not. `client` is the
@@ -372,22 +389,41 @@ impl BrokerClient {
         .await
     }
 
-    /// Opens an account. Invalid details, or a bank account or card that's already open,
-    /// come back as `BrokerError::Rejected`.
-    pub async fn create_account(&self, new: &NewAccount) -> Result<Account, BrokerError> {
-        self.send(self.http.post(self.url("/accounts")).json(new))
+    /// Opens one of the Bank's own accounts (ACC-); the Broker issues its number.
+    pub async fn create_bank_account(&self, new: &NewBankAccount) -> Result<Account, BrokerError> {
+        self.send(self.http.post(self.url("/v1/bank-accounts")).json(new))
+            .await
+    }
+
+    /// Opens an external account (EXT-). Invalid details, or a bank account or card
+    /// that's already open, come back as `BrokerError::Rejected`.
+    pub async fn create_external_account(
+        &self,
+        new: &NewExternalAccount,
+    ) -> Result<Account, BrokerError> {
+        self.send(self.http.post(self.url("/v1/external-accounts")).json(new))
+            .await
+    }
+
+    /// Adds a biller (BIL-).
+    pub async fn create_billing_account(
+        &self,
+        new: &NewBillingAccount,
+    ) -> Result<Account, BrokerError> {
+        self.send(self.http.post(self.url("/v1/billing-accounts")).json(new))
             .await
     }
 
     pub async fn change_account_status(
         &self,
+        family: AccountFamily,
         id: i64,
         status: AccountStatus,
     ) -> Result<Account, BrokerError> {
         let body = AccountStatusChange { status };
         self.send(
             self.http
-                .patch(self.url(&format!("/accounts/{id}")))
+                .patch(self.url(&format!("/v1/{}/{id}", family.path())))
                 .json(&body),
         )
         .await

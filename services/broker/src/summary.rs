@@ -46,18 +46,20 @@ async fn summary(State(s): State<AppState>) -> Result<Json<Summary>, AppError> {
     })
     .collect::<Result<_, AppError>>()?;
 
-    let accounts =
-        sqlx::query_as::<_, (String, i64)>("SELECT status, COUNT(*) FROM accounts GROUP BY status")
-            .fetch_all(&s.db)
-            .await?
-            .into_iter()
-            .map(|(status, count)| {
-                Ok(AccountCount {
-                    status: parse(status)?,
-                    count,
-                })
-            })
-            .collect::<Result<_, AppError>>()?;
+    let accounts = sqlx::query_as::<_, (String, String, i64)>(
+        "SELECT family, status, COUNT(*) FROM account_directory GROUP BY family, status",
+    )
+    .fetch_all(&s.db)
+    .await?
+    .into_iter()
+    .map(|(family, status, count)| {
+        Ok(AccountCount {
+            family: parse(family)?,
+            status: parse(status)?,
+            count,
+        })
+    })
+    .collect::<Result<_, AppError>>()?;
 
     let files_written = sqlx::query_scalar::<_, i64>(
         "SELECT COUNT(*) FROM settlement_batches WHERE status = 'written'",

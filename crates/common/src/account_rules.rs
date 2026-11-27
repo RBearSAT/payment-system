@@ -177,6 +177,56 @@ pub fn bic(input: &str) -> Result<Option<String>, String> {
     Ok(Some(b))
 }
 
+/// An account number at a bank outside the UK and SEPA, paid by wire: 4 to 34 letters
+/// and digits (spaces and dashes are ignored), uppercased.
+pub fn foreign_account_number(input: &Sensitive) -> Result<Sensitive, String> {
+    let n = Sensitive::new(
+        input
+            .compact()
+            .expose()
+            .replace('-', "")
+            .to_ascii_uppercase(),
+    );
+    let s = n.expose();
+    if !(4..=34).contains(&s.len()) || !s.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return Err("account number must be 4 to 34 letters and digits".into());
+    }
+    Ok(n)
+}
+
+/// A country code for a wire: two letters, not the US (that's ACH), the UK (Bacs) or a
+/// SEPA country (SEPA). Returns it uppercased.
+pub fn wire_country(input: &str) -> Result<String, String> {
+    let c = input.trim().to_ascii_uppercase();
+    if c.len() != 2 || !c.bytes().all(|b| b.is_ascii_uppercase()) {
+        return Err("country must be a 2-letter code, e.g. JP".into());
+    }
+    if c == "US" {
+        return Err("US accounts are paid by ACH: open a US bank account instead".into());
+    }
+    if c == "GB" {
+        return Err("UK accounts are paid by Bacs: open a UK bank account instead".into());
+    }
+    if SEPA_IBAN_LENGTHS.iter().any(|(sepa, _)| *sepa == c) {
+        return Err(format!(
+            "{c} is a SEPA country: open an EU bank account (with its IBAN) instead"
+        ));
+    }
+    Ok(c)
+}
+
+/// A wire needs the beneficiary bank's BIC, in the account's country.
+pub fn wire_bic(input: &str, country: &str) -> Result<String, String> {
+    let b = bic(input)?.ok_or("a wire needs the bank's BIC (SWIFT code)")?;
+    if &b[4..6] != country {
+        return Err(format!(
+            "that BIC is for a bank in {}, not {country}",
+            &b[4..6]
+        ));
+    }
+    Ok(b)
+}
+
 /// Card networks, from the number's leading digits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -185,10 +235,18 @@ pub enum CardBrand {
     Mastercard,
     Amex,
     Discover,
+    /// The Bank's own network: the cards it issues (see `bank_identity`).
+    Bank,
 }
 
 impl CardBrand {
-    pub const ALL: [Self; 4] = [Self::Visa, Self::Mastercard, Self::Amex, Self::Discover];
+    pub const ALL: [Self; 5] = [
+        Self::Visa,
+        Self::Mastercard,
+        Self::Amex,
+        Self::Discover,
+        Self::Bank,
+    ];
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -196,6 +254,7 @@ impl CardBrand {
             Self::Mastercard => "mastercard",
             Self::Amex => "amex",
             Self::Discover => "discover",
+            Self::Bank => "bank",
         }
     }
 
@@ -205,6 +264,7 @@ impl CardBrand {
             Self::Mastercard => "Mastercard",
             Self::Amex => "American Express",
             Self::Discover => "Discover",
+            Self::Bank => "Bank card",
         }
     }
 
@@ -259,6 +319,19 @@ pub fn card_number(input: &Sensitive) -> Result<(Sensitive, CardBrand), String> 
     }
     let brand = CardBrand::detect(s).ok_or("card network isn't supported")?;
     Ok((pan, brand))
+}
+
+/// Whether a string of digits passes the Luhn (mod 10) check.
+pub fn luhn_valid(digits: &str) -> bool {
+    all_digits(digits) && luhn(digits)
+}
+
+/// The digit that makes `partial` + it pass the Luhn check (for issuing card numbers).
+pub fn luhn_check_digit(partial: &str) -> char {
+    (b'0'..=b'9')
+        .map(char::from)
+        .find(|d| luhn(&format!("{partial}{d}")))
+        .unwrap_or('0')
 }
 
 /// The Luhn (mod 10) check used by card numbers.

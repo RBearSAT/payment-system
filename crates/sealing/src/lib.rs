@@ -225,6 +225,11 @@ pub fn to_base64(bytes: &[u8]) -> String {
     BASE64.encode(bytes)
 }
 
+/// The bytes of a sealed value sent as base64 (see [`to_base64`]).
+pub fn from_base64(text: &str) -> Result<Vec<u8>, SealError> {
+    BASE64.decode(text).map_err(|_| SealError::Malformed)
+}
+
 /// Fresh keys for every setting, as `NAME=value` lines (printed by
 /// `settlement-app keygen`).
 pub struct GeneratedKeys {

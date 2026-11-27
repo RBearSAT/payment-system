@@ -2,7 +2,8 @@
 # system locally without Kubernetes (`docker compose up -d`).
 #
 #   browser -> bank (http://localhost:8000) -> identity, money-app, payment-app,
-#              transfer-app, account-app, settlement-app -> broker -> db
+#              transfer-app, disbursement-app, bill-payment-app, account-app,
+#              external-account-app, settlement-app -> broker -> db
 #
 # Only the Bank publishes a port (on 127.0.0.1, so it's reachable from this machine but
 # not from the rest of the network); it routes each path to its component
@@ -73,6 +74,9 @@ services:
       SESSION_CHECK_TOKEN: ${SESSION_CHECK_TOKEN}
       PAYMENTS_INTERNAL_URL: http://payment-app:3000
       TRANSFERS_INTERNAL_URL: http://transfer-app:3000
+      DISBURSEMENTS_INTERNAL_URL: http://disbursement-app:3000
+      BILL_PAYMENTS_INTERNAL_URL: http://bill-payment-app:3000
+      EXTERNAL_ACCOUNTS_INTERNAL_URL: http://external-account-app:3000
       ACCOUNTS_INTERNAL_URL: http://account-app:3000
       SETTLEMENT_INTERNAL_URL: http://settlement-app:3000
       RUST_LOG: ${RUST_LOG:-info}
@@ -98,6 +102,21 @@ services:
     <<: *web-app
     build: { context: ., args: { SERVICE: account-app } }
     image: paysys-account-app:latest
+
+  external-account-app:
+    <<: *web-app
+    build: { context: ., args: { SERVICE: external-account-app } }
+    image: paysys-external-account-app:latest
+
+  disbursement-app:
+    <<: *web-app
+    build: { context: ., args: { SERVICE: disbursement-app } }
+    image: paysys-disbursement-app:latest
+
+  bill-payment-app:
+    <<: *web-app
+    build: { context: ., args: { SERVICE: bill-payment-app } }
+    image: paysys-bill-payment-app:latest
 
   # The only holder of the private key; writes transaction files to its own volume.
   settlement-app:

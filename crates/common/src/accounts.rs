@@ -1,26 +1,105 @@
-//! Accounts: shared by the Broker (which stores them) and the Account app (which opens
-//! and manages them).
+//! Accounts: shared by the Broker (which stores them) and the components that open and
+//! manage them.
 //!
-//! An account is a US, UK or EU (SEPA) bank account, or a card. Every app refers to it
-//! by its **account reference** (e.g. `ACC-00001001`), which the Broker assigns; payments
-//! and transfers use it in their debtor/creditor fields.
+//! Accounts come in three **families**, each with its own reference prefix, Broker
+//! table and endpoint:
 //!
-//! The account number, IBAN or card number is sensitive. It arrives once, in
-//! [`NewAccount`], when the account is opened; the Broker validates and seals it and
-//! from then on only ever returns it masked (`XXXXX6789`). Bank codes (routing numbers,
-//! sort codes, BICs) are public and returned in full.
+//! | Prefix | Family | Managed at | Kinds |
+//! |--------|--------|------------|-------|
+//! | `ACC-` | this Bank's own accounts | Account Management | deposit (checking or savings), credit card |
+//! | `EXT-` | external funding accounts | Money → External accounts | US bank, foreign bank (UK, EU, other), card |
+//! | `BIL-` | billing accounts | Money → External accounts | a biller, paid through a linked EXT- US bank account |
+//!
+//! Every component refers to an account by its **reference** (`ACC-00001001`), which the
+//! Broker assigns. One sequence numbers all three families, so a number is never reused
+//! under another prefix.
+//!
+//! Account numbers, IBANs, card numbers and a customer's number with a biller are
+//! sensitive. The Bank's own numbers are issued by the Broker; the others arrive once,
+//! when the account is opened. Either way the Broker seals them, and only ever returns
+//! them masked (`XXXXX6789`). Bank codes (routing numbers, sort codes, BICs) are public
+//! and returned in full.
 
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::{
     account_rules::{self, CardBrand, format_sort_code},
+    bank_identity::{self, BankIdentity},
     instructions::check_currency,
     sensitive::Sensitive,
 };
 
-/// Longest holder name.
+/// Longest holder or biller name.
 pub const MAX_NAME_LEN: usize = 100;
+/// Currencies an account at a bank outside the UK and SEPA may hold (paid by wire).
+pub const WIRE_CURRENCIES: [&str; 5] = ["CAD", "MXN", "CHF", "JPY", "AUD"];
+/// Largest credit limit, in cents ($10 million).
+pub const MAX_CREDIT_LIMIT_MINOR: i64 = 1_000_000_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AccountFamily {
+    /// `ACC-`: issued by this Bank.
+    Bank,
+    /// `EXT-`: held at other banks, or cards issued elsewhere.
+    External,
+    /// `BIL-`: billers the Bank's customers pay.
+    Billing,
+}
+
+impl AccountFamily {
+    pub const ALL: [Self; 3] = [Self::Bank, Self::External, Self::Billing];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Bank => "bank",
+            Self::External => "external",
+            Self::Billing => "billing",
+        }
+    }
+
+    pub fn prefix(self) -> &'static str {
+        match self {
+            Self::Bank => "ACC",
+            Self::External => "EXT",
+            Self::Billing => "BIL",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Bank => "Bank account",
+            Self::External => "External account",
+            Self::Billing => "Billing account",
+        }
+    }
+
+    /// Its collection in the Broker's API: `/v1/bank-accounts`.
+    pub fn path(self) -> &'static str {
+        match self {
+            Self::Bank => "bank-accounts",
+            Self::External => "external-accounts",
+            Self::Billing => "billing-accounts",
+        }
+    }
+
+    /// The family a reference belongs to, from its prefix.
+    pub fn of_ref(account_ref: &str) -> Option<Self> {
+        let (prefix, number) = account_ref.split_once('-')?;
+        if number.len() < 8 || !number.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        Self::ALL.into_iter().find(|f| f.prefix() == prefix)
+    }
+
+    /// Its reference for number `n`: `ACC-00001001`.
+    pub fn reference(self, n: i64) -> String {
+        format!("{}-{n:08}", self.prefix())
+    }
+}
+
+string_enum!(AccountFamily, "account family");
 
 /// Lifecycle:
 ///
@@ -70,61 +149,117 @@ impl AccountStatus {
 
 string_enum!(AccountStatus, "account status");
 
-/// What kind of account it is. Bank accounts hold one currency each; a card can be
-/// charged or paid in any currency.
+/// What kind of account it is. Each kind belongs to one family.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AccountKind {
+    /// ACC-: a checking or savings account at this Bank, in USD.
+    Deposit,
+    /// ACC-: a credit card this Bank issued, in USD, with a credit limit.
+    CreditCard,
+    /// EXT-: an account at another US bank.
     UsBank,
-    UkBank,
-    EuBank,
+    /// EXT-: an account at a bank abroad: UK (Bacs), EU (SEPA) or elsewhere (wire).
+    /// Foreign accounts only receive money.
+    ForeignBank,
+    /// EXT-: a card issued elsewhere (published test cards only). Takes any currency.
     Card,
+    /// BIL-: a biller, paid through a linked EXT- US bank account.
+    Biller,
 }
 
 impl AccountKind {
-    pub const ALL: [Self; 4] = [Self::UsBank, Self::UkBank, Self::EuBank, Self::Card];
+    pub const ALL: [Self; 6] = [
+        Self::Deposit,
+        Self::CreditCard,
+        Self::UsBank,
+        Self::ForeignBank,
+        Self::Card,
+        Self::Biller,
+    ];
 
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Deposit => "deposit",
+            Self::CreditCard => "credit_card",
             Self::UsBank => "us_bank",
-            Self::UkBank => "uk_bank",
-            Self::EuBank => "eu_bank",
+            Self::ForeignBank => "foreign_bank",
             Self::Card => "card",
+            Self::Biller => "biller",
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
+            Self::Deposit => "Deposit",
+            Self::CreditCard => "Credit card",
             Self::UsBank => "US bank",
-            Self::UkBank => "UK bank",
-            Self::EuBank => "EU bank (SEPA)",
+            Self::ForeignBank => "Foreign bank",
             Self::Card => "Card",
+            Self::Biller => "Biller",
         }
     }
 
-    /// The one currency a bank account of this kind holds; `None` for cards.
-    pub fn fixed_currency(self) -> Option<&'static str> {
+    pub fn family(self) -> AccountFamily {
         match self {
-            Self::UsBank => Some("USD"),
-            Self::UkBank => Some("GBP"),
-            Self::EuBank => Some("EUR"),
-            Self::Card => None,
+            Self::Deposit | Self::CreditCard => AccountFamily::Bank,
+            Self::UsBank | Self::ForeignBank | Self::Card => AccountFamily::External,
+            Self::Biller => AccountFamily::Billing,
         }
+    }
+
+    /// A card, issued here or elsewhere.
+    pub fn is_card(self) -> bool {
+        matches!(self, Self::CreditCard | Self::Card)
     }
 
     /// What the sensitive number is called.
     pub fn number_label(self) -> &'static str {
         match self {
-            Self::UsBank | Self::UkBank => "Account number",
-            Self::EuBank => "IBAN",
-            Self::Card => "Card number",
+            Self::Deposit | Self::UsBank | Self::ForeignBank => "Account number",
+            Self::CreditCard | Self::Card => "Card number",
+            Self::Biller => "Your account number with the biller",
         }
     }
 }
 
 string_enum!(AccountKind, "account kind");
 
-/// A US bank account is a checking or a savings account (ACH needs to know which).
+/// How a foreign bank account is paid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ForeignScheme {
+    /// UK: sort code and account number, in GBP.
+    Bacs,
+    /// A SEPA country: IBAN (and BIC), in EUR.
+    Sepa,
+    /// Anywhere else: the bank's BIC and an account number, in a wire currency.
+    Wire,
+}
+
+impl ForeignScheme {
+    pub const ALL: [Self; 3] = [Self::Bacs, Self::Sepa, Self::Wire];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Bacs => "bacs",
+            Self::Sepa => "sepa",
+            Self::Wire => "wire",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Bacs => "UK",
+            Self::Sepa => "EU (SEPA)",
+            Self::Wire => "Wire",
+        }
+    }
+}
+
+string_enum!(ForeignScheme, "foreign scheme");
+
+/// A checking or a savings account (ACH needs to know which).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum UsAccountType {
@@ -156,32 +291,42 @@ string_enum!(UsAccountType, "account type");
 /// stores in plain columns and returns. Only the fields for the account's kind are set.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountDetails {
-    /// US: 9-digit ABA routing number.
+    /// Deposit and US bank: the 9-digit ABA routing number (the Bank's own for deposits).
     pub routing_number: Option<String>,
-    /// US: checking or savings.
+    /// Deposit and US bank: checking or savings.
     pub account_type: Option<UsAccountType>,
+    /// Foreign bank: how it's paid.
+    #[serde(default)]
+    pub scheme: Option<ForeignScheme>,
     /// UK: 6-digit sort code, without dashes.
     pub sort_code: Option<String>,
-    /// EU: the bank's BIC, if given.
+    /// SEPA (if given) and wire: the bank's BIC.
     pub bic: Option<String>,
-    /// EU: the IBAN's country, e.g. "DE".
+    /// SEPA and wire: the account's country, e.g. "DE".
     pub country: Option<String>,
     pub card_brand: Option<CardBrand>,
     pub card_exp_month: Option<u8>,
     pub card_exp_year: Option<u16>,
-    /// The account number, IBAN or card number with all but the last 4 characters
-    /// replaced by X, e.g. "XXXXX6789".
+    /// Credit card: its limit, in cents.
+    #[serde(default)]
+    pub credit_limit_minor: Option<i64>,
+    /// Biller: the EXT- US bank account the money goes to.
+    #[serde(default)]
+    pub linked_account: Option<String>,
+    /// The account number, IBAN, card number or customer number with all but the last 4
+    /// characters replaced by X, e.g. "XXXXX6789".
     pub number_masked: String,
 }
 
 /// A stored account, as the Broker returns it. It never holds the full number.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Account {
+    /// Its id within its family's table.
     pub id: i64,
-    /// How every app refers to the account, e.g. "ACC-00001001". Unique; assigned by
-    /// the Broker.
+    /// How every component refers to the account, e.g. "ACC-00001001". Unique; assigned
+    /// by the Broker.
     pub account_ref: String,
-    /// The account holder, e.g. "Jane Doe".
+    /// The account holder ("Jane Doe") or the biller ("City Power").
     pub name: String,
     pub currency: String,
     pub status: AccountStatus,
@@ -192,19 +337,30 @@ pub struct Account {
 }
 
 impl Account {
-    /// "US bank · Checking", "Card · Visa · exp 12/2030", "EU bank (SEPA) · DE".
+    pub fn family(&self) -> AccountFamily {
+        self.kind.family()
+    }
+
+    /// "Deposit · Checking", "Card · Visa · exp 12/2030", "Foreign bank · EU (SEPA) · DE".
     pub fn kind_label(&self) -> String {
         let d = &self.details;
-        let extra = match self.kind {
-            AccountKind::UsBank => d.account_type.map(|t| t.label().to_string()),
-            AccountKind::UkBank => None,
-            AccountKind::EuBank => d.country.clone(),
-            AccountKind::Card => d
-                .card_brand
+        let card = || {
+            d.card_brand
                 .map(|b| match (d.card_exp_month, d.card_exp_year) {
                     (Some(m), Some(y)) => format!("{} · exp {m:02}/{y}", b.label()),
                     _ => b.label().to_string(),
-                }),
+                })
+        };
+        let extra = match self.kind {
+            AccountKind::Deposit | AccountKind::UsBank => {
+                d.account_type.map(|t| t.label().to_string())
+            }
+            AccountKind::CreditCard | AccountKind::Card => card(),
+            AccountKind::ForeignBank => d.scheme.map(|s| match (s, &d.country) {
+                (ForeignScheme::Bacs, _) | (_, None) => s.label().to_string(),
+                (_, Some(c)) => format!("{} · {c}", s.label()),
+            }),
+            AccountKind::Biller => d.linked_account.as_ref().map(|l| format!("paid to {l}")),
         };
         match extra {
             Some(e) => format!("{} · {e}", self.kind.label()),
@@ -216,10 +372,12 @@ impl Account {
     pub fn bank_code(&self) -> Option<String> {
         let d = &self.details;
         match self.kind {
-            AccountKind::UsBank => d.routing_number.clone(),
-            AccountKind::UkBank => d.sort_code.as_deref().map(format_sort_code),
-            AccountKind::EuBank => d.bic.clone(),
-            AccountKind::Card => None,
+            AccountKind::Deposit | AccountKind::UsBank => d.routing_number.clone(),
+            AccountKind::ForeignBank => match d.scheme {
+                Some(ForeignScheme::Bacs) => d.sort_code.as_deref().map(format_sort_code),
+                _ => d.bic.clone(),
+            },
+            AccountKind::CreditCard | AccountKind::Card | AccountKind::Biller => None,
         }
     }
 
@@ -227,13 +385,15 @@ impl Account {
     /// "XXXX XXXX XXXX 1111". Grouping never reveals more characters.
     pub fn number_display(&self) -> String {
         let masked = &self.details.number_masked;
-        match self.kind {
-            AccountKind::Card | AccountKind::EuBank => group4(masked),
-            _ => masked.clone(),
+        let grouped = self.kind.is_card() || self.details.scheme == Some(ForeignScheme::Sepa);
+        if grouped {
+            group4(masked)
+        } else {
+            masked.clone()
         }
     }
 
-    /// One line for pickers: "ACC-00001001 · Jane Doe · US bank XXXXX6789 · USD".
+    /// One line for pickers: "ACC-00001001 · Jane Doe · Deposit XXXXX6789 · USD".
     pub fn short_label(&self) -> String {
         let card_note = if self.kind == AccountKind::Card {
             " · any currency"
@@ -260,18 +420,91 @@ fn group4(s: &str) -> String {
         .join(" ")
 }
 
-/// Body of `POST /accounts`. New accounts start `active`.
+/// Collapse runs of spaces ("Jane   Doe" → "Jane Doe") and check the length.
+fn clean_name(name: &str) -> Result<String, String> {
+    let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    if name.is_empty() {
+        return Err("name must not be empty".into());
+    }
+    if name.chars().count() > MAX_NAME_LEN {
+        return Err(format!("name must be at most {MAX_NAME_LEN} characters"));
+    }
+    Ok(name)
+}
+
+// ---- ACC-: the Bank's own accounts ----
+
+/// Body of `POST /v1/bank-accounts`. The Broker issues the number; new accounts start
+/// `active`, in USD.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct NewAccount {
+pub struct NewBankAccount {
+    pub name: String,
+    pub details: NewBankAccountDetails,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum NewBankAccountDetails {
+    Deposit { account_type: UsAccountType },
+    CreditCard { credit_limit_minor: i64 },
+}
+
+/// A new Bank account that passed every check.
+#[derive(Debug, Clone)]
+pub struct ValidBankAccount {
+    pub name: String,
+    pub details: NewBankAccountDetails,
+}
+
+impl ValidBankAccount {
+    pub fn kind(&self) -> AccountKind {
+        match self.details {
+            NewBankAccountDetails::Deposit { .. } => AccountKind::Deposit,
+            NewBankAccountDetails::CreditCard { .. } => AccountKind::CreditCard,
+        }
+    }
+}
+
+impl NewBankAccount {
+    pub fn validate(self) -> Result<ValidBankAccount, String> {
+        let name = clean_name(&self.name)?;
+        if let NewBankAccountDetails::CreditCard { credit_limit_minor } = self.details
+            && !(1..=MAX_CREDIT_LIMIT_MINOR).contains(&credit_limit_minor)
+        {
+            return Err("credit limit must be more than 0 and at most 10,000,000.00".into());
+        }
+        Ok(ValidBankAccount {
+            name,
+            details: self.details,
+        })
+    }
+}
+
+/// When a card issued `today` expires: the same month, [`bank_identity::CARD_YEARS`]
+/// years on.
+pub fn issued_card_expiry(today: NaiveDate) -> (u8, u16) {
+    use chrono::Datelike;
+    let month = u8::try_from(today.month()).unwrap_or(12);
+    let year = u16::try_from(today.year()).unwrap_or(2000) + bank_identity::CARD_YEARS;
+    (month, year)
+}
+
+// ---- EXT-: external funding accounts ----
+
+/// Body of `POST /v1/external-accounts`. New accounts start `active`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NewExternalAccount {
     pub name: String,
     /// ISO 4217 code. Bank accounts must hold their kind's currency (it's filled in if
-    /// empty); a card's currency is its default. Lowercase is accepted.
+    /// empty; a wire account picks one of [`WIRE_CURRENCIES`]); a card's currency is its
+    /// default. Lowercase is accepted.
     #[serde(default)]
     pub currency: String,
     pub details: NewAccountDetails,
 }
 
-/// The kind-specific part of a new account, tagged by `"kind"`.
+/// The kind-specific part of a new external account, tagged by `"kind"`. UK, EU and
+/// other foreign accounts are all stored as `foreign_bank`, with their scheme.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum NewAccountDetails {
@@ -289,6 +522,11 @@ pub enum NewAccountDetails {
         #[serde(default)]
         bic: String,
     },
+    OtherBank {
+        country: String,
+        bic: String,
+        account_number: Sensitive,
+    },
     Card {
         card_number: Sensitive,
         exp_month: u8,
@@ -300,14 +538,24 @@ impl NewAccountDetails {
     pub fn kind(&self) -> AccountKind {
         match self {
             Self::UsBank { .. } => AccountKind::UsBank,
-            Self::UkBank { .. } => AccountKind::UkBank,
-            Self::EuBank { .. } => AccountKind::EuBank,
+            Self::UkBank { .. } | Self::EuBank { .. } | Self::OtherBank { .. } => {
+                AccountKind::ForeignBank
+            }
             Self::Card { .. } => AccountKind::Card,
+        }
+    }
+
+    pub fn scheme(&self) -> Option<ForeignScheme> {
+        match self {
+            Self::UkBank { .. } => Some(ForeignScheme::Bacs),
+            Self::EuBank { .. } => Some(ForeignScheme::Sepa),
+            Self::OtherBank { .. } => Some(ForeignScheme::Wire),
+            Self::UsBank { .. } | Self::Card { .. } => None,
         }
     }
 }
 
-/// A new account that passed every check, normalized: what the Broker stores.
+/// A new external account that passed every check, normalized: what the Broker stores.
 /// (`Debug` shows the sensitive fields as `[redacted]`.)
 #[derive(Debug)]
 pub struct ValidAccount {
@@ -323,31 +571,49 @@ pub struct ValidAccount {
     pub identity: Sensitive,
 }
 
-impl NewAccount {
-    /// Normalize and check everything. `today` decides whether a card has expired. The
-    /// Broker enforces this on every open; the Account app calls it too, to check its
-    /// form before sending it.
-    pub fn validate(self, today: NaiveDate) -> Result<ValidAccount, String> {
-        // Collapse runs of spaces in names ("Jane   Doe" → "Jane Doe").
-        let name = self.name.split_whitespace().collect::<Vec<_>>().join(" ");
-        if name.is_empty() {
-            return Err("name must not be empty".into());
-        }
-        if name.chars().count() > MAX_NAME_LEN {
-            return Err(format!("name must be at most {MAX_NAME_LEN} characters"));
-        }
-
+impl NewExternalAccount {
+    /// Normalize and check everything. `today` decides whether a card has expired;
+    /// `bank` says which cards are the Bank's own (refused here). The Broker enforces
+    /// this on every open; the component calls it too, to check its form first.
+    pub fn validate(self, today: NaiveDate, bank: &BankIdentity) -> Result<ValidAccount, String> {
+        let name = clean_name(&self.name)?;
         let kind = self.details.kind();
+        let scheme = self.details.scheme();
         let mut currency = self.currency.trim().to_ascii_uppercase();
-        match kind.fixed_currency() {
+        let fixed = match (kind, scheme) {
+            (AccountKind::UsBank, _) => Some("USD"),
+            (_, Some(ForeignScheme::Bacs)) => Some("GBP"),
+            (_, Some(ForeignScheme::Sepa)) => Some("EUR"),
+            _ => None,
+        };
+        let label = match scheme {
+            Some(ForeignScheme::Bacs) => "UK bank",
+            Some(ForeignScheme::Sepa) => "EU bank",
+            _ => kind.label(),
+        };
+        match fixed {
             Some(fixed) if currency.is_empty() => currency = fixed.to_string(),
             Some(fixed) if currency != fixed => {
-                return Err(format!("{} accounts hold {fixed}", kind.label()));
+                return Err(format!("{label} accounts hold {fixed}"));
             }
-            _ => check_currency(&currency)?,
+            Some(_) => {}
+            None if scheme == Some(ForeignScheme::Wire) => {
+                if !WIRE_CURRENCIES.contains(&currency.as_str()) {
+                    return Err(format!(
+                        "wire accounts hold one of {}",
+                        WIRE_CURRENCIES.join(", ")
+                    ));
+                }
+            }
+            None => check_currency(&currency)?,
         }
 
-        let mut details = AccountDetails::default();
+        let mut details = AccountDetails {
+            scheme,
+            ..Default::default()
+        };
+        // The identity strings are the ones used before the account families, so an
+        // account carried over from then is still recognized as a duplicate.
         let (number, identity) = match self.details {
             NewAccountDetails::UsBank {
                 routing_number,
@@ -355,6 +621,12 @@ impl NewAccount {
                 account_type,
             } => {
                 let routing = account_rules::routing_number(&routing_number)?;
+                if routing == bank.routing_number {
+                    return Err(
+                        "that's this Bank's routing number: open the account in Account Management"
+                            .into(),
+                    );
+                }
                 let number = account_rules::us_account_number(&account_number)?;
                 let identity = format!("us_bank:{routing}:{}", number.expose());
                 details.routing_number = Some(routing);
@@ -378,11 +650,29 @@ impl NewAccount {
                 let identity = format!("eu_bank:{}", iban.expose());
                 (iban, identity)
             }
+            NewAccountDetails::OtherBank {
+                country,
+                bic,
+                account_number,
+            } => {
+                let country = account_rules::wire_country(&country)?;
+                let bic = account_rules::wire_bic(&bic, &country)?;
+                let number = account_rules::foreign_account_number(&account_number)?;
+                let identity = format!("wire:{bic}:{}", number.expose());
+                details.country = Some(country);
+                details.bic = Some(bic);
+                (number, identity)
+            }
             NewAccountDetails::Card {
                 card_number,
                 exp_month,
                 exp_year,
             } => {
+                if bank.issued_card(card_number.compact().expose()) {
+                    return Err(
+                        "that's a card this Bank issued: it's already an ACC- account".into(),
+                    );
+                }
                 let (pan, brand) = account_rules::card_number(&card_number)?;
                 account_rules::card_expiry(exp_month, exp_year, today)?;
                 details.card_brand = Some(brand);
@@ -404,7 +694,70 @@ impl NewAccount {
     }
 }
 
-/// Body of `PATCH /accounts/{id}`.
+// ---- BIL-: billing accounts ----
+
+/// Body of `POST /v1/billing-accounts`: a biller the Bank's customers pay, in USD, by
+/// ACH to the biller's own US bank account (an EXT- account).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NewBillingAccount {
+    /// The biller, e.g. "City Power".
+    pub name: String,
+    /// The EXT- US bank account the money goes to.
+    pub linked_account: String,
+    /// The customer's account number with the biller: it goes in the ACH entry so the
+    /// biller knows whose bill is paid.
+    pub customer_number: Sensitive,
+}
+
+/// The longest customer number: the NACHA individual ID field.
+pub const MAX_CUSTOMER_NUMBER_LEN: usize = 15;
+
+/// A new billing account that passed every check.
+#[derive(Debug)]
+pub struct ValidBillingAccount {
+    pub name: String,
+    pub linked_account: String,
+    pub number: Sensitive,
+    pub number_masked: String,
+    /// The biller's bank account and the customer's number: a keyed hash of it refuses
+    /// the same bill twice.
+    pub identity: Sensitive,
+}
+
+impl NewBillingAccount {
+    pub fn validate(self) -> Result<ValidBillingAccount, String> {
+        let name = clean_name(&self.name)?;
+        let linked_account = self.linked_account.trim().to_string();
+        if AccountFamily::of_ref(&linked_account) != Some(AccountFamily::External) {
+            return Err("the biller's bank account must be an EXT- account".into());
+        }
+        let number = Sensitive::new(
+            self.customer_number
+                .compact()
+                .expose()
+                .replace('-', "")
+                .to_ascii_uppercase(),
+        );
+        let n = number.expose();
+        if !(1..=MAX_CUSTOMER_NUMBER_LEN).contains(&n.len())
+            || !n.bytes().all(|b| b.is_ascii_alphanumeric())
+        {
+            return Err(format!(
+                "the customer number must be 1 to {MAX_CUSTOMER_NUMBER_LEN} letters and digits"
+            ));
+        }
+        let identity = Sensitive::new(format!("biller:{linked_account}:{n}"));
+        Ok(ValidBillingAccount {
+            name,
+            linked_account,
+            number_masked: number.masked(),
+            number,
+            identity,
+        })
+    }
+}
+
+/// Body of `PATCH /v1/{family}/{id}`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AccountStatusChange {
     pub status: AccountStatus,
@@ -418,8 +771,12 @@ mod tests {
         NaiveDate::from_ymd_opt(2026, 11, 26).unwrap()
     }
 
-    fn us() -> NewAccount {
-        NewAccount {
+    fn bank() -> BankIdentity {
+        BankIdentity::default()
+    }
+
+    fn us() -> NewExternalAccount {
+        NewExternalAccount {
             name: "  Jane   Doe ".into(),
             currency: "".into(),
             details: NewAccountDetails::UsBank {
@@ -431,8 +788,37 @@ mod tests {
     }
 
     #[test]
+    fn families_from_references() {
+        assert_eq!(
+            AccountFamily::of_ref("ACC-00001001"),
+            Some(AccountFamily::Bank)
+        );
+        assert_eq!(
+            AccountFamily::of_ref("EXT-00001001"),
+            Some(AccountFamily::External)
+        );
+        assert_eq!(
+            AccountFamily::of_ref("BIL-000010011"),
+            Some(AccountFamily::Billing)
+        );
+        for bad in [
+            "ACC-1001",
+            "XYZ-00001001",
+            "ACC00001001",
+            "ACC-0000100a",
+            "",
+        ] {
+            assert_eq!(AccountFamily::of_ref(bad), None, "{bad}");
+        }
+        assert_eq!(AccountFamily::Billing.reference(42), "BIL-00000042");
+        for k in AccountKind::ALL {
+            assert!(AccountFamily::ALL.contains(&k.family()));
+        }
+    }
+
+    #[test]
     fn validates_a_us_account() {
-        let a = us().validate(today()).unwrap();
+        let a = us().validate(today(), &bank()).unwrap();
         assert_eq!(a.name, "Jane Doe");
         assert_eq!(a.currency, "USD", "filled in from the kind");
         assert_eq!(a.kind, AccountKind::UsBank);
@@ -443,21 +829,51 @@ mod tests {
     }
 
     #[test]
+    fn refuses_the_bank_s_own_routing_number_and_cards() {
+        let mut a = us();
+        a.details = NewAccountDetails::UsBank {
+            routing_number: bank_identity::DEFAULT_ROUTING_NUMBER.into(),
+            account_number: Sensitive::new("123456789"),
+            account_type: UsAccountType::Checking,
+        };
+        assert!(
+            a.validate(today(), &bank())
+                .unwrap_err()
+                .contains("Account Management")
+        );
+        let pan = bank().card_number(7).unwrap();
+        let card = NewExternalAccount {
+            name: "Jane".into(),
+            currency: "USD".into(),
+            details: NewAccountDetails::Card {
+                card_number: Sensitive::new(pan),
+                exp_month: 12,
+                exp_year: 2030,
+            },
+        };
+        assert!(
+            card.validate(today(), &bank())
+                .unwrap_err()
+                .contains("this Bank issued")
+        );
+    }
+
+    #[test]
     fn bank_accounts_hold_their_kind_s_currency() {
         let mut a = us();
         a.currency = "eur".into();
         assert_eq!(
-            a.validate(today()).unwrap_err(),
+            a.validate(today(), &bank()).unwrap_err(),
             "US bank accounts hold USD"
         );
         let mut a = us();
         a.currency = "usd".into();
-        assert!(a.validate(today()).is_ok());
+        assert!(a.validate(today(), &bank()).is_ok());
     }
 
     #[test]
-    fn validates_uk_eu_and_card_accounts() {
-        let uk = NewAccount {
+    fn validates_foreign_and_card_accounts() {
+        let uk = NewExternalAccount {
             name: "Sam Smith".into(),
             currency: "GBP".into(),
             details: NewAccountDetails::UkBank {
@@ -465,12 +881,15 @@ mod tests {
                 account_number: Sensitive::new("31415926"),
             },
         }
-        .validate(today())
+        .validate(today(), &bank())
         .unwrap();
+        assert_eq!(uk.kind, AccountKind::ForeignBank);
+        assert_eq!(uk.details.scheme, Some(ForeignScheme::Bacs));
         assert_eq!(uk.details.sort_code.as_deref(), Some("123456"));
         assert_eq!(uk.details.number_masked, "XXXX5926");
+        assert_eq!(uk.identity.expose(), "uk_bank:123456:31415926");
 
-        let eu = NewAccount {
+        let eu = NewExternalAccount {
             name: "Max Mustermann".into(),
             currency: String::new(),
             details: NewAccountDetails::EuBank {
@@ -478,14 +897,50 @@ mod tests {
                 bic: "cobadeffxxx".into(),
             },
         }
-        .validate(today())
+        .validate(today(), &bank())
         .unwrap();
         assert_eq!(eu.currency, "EUR");
+        assert_eq!(eu.details.scheme, Some(ForeignScheme::Sepa));
         assert_eq!(eu.details.country.as_deref(), Some("DE"));
         assert_eq!(eu.details.bic.as_deref(), Some("COBADEFFXXX"));
-        assert_eq!(eu.details.number_masked, "XXXXXXXXXXXXXXXXXX3000");
 
-        let card = NewAccount {
+        let wire = || NewExternalAccount {
+            name: "Tanaka Taro".into(),
+            currency: "jpy".into(),
+            details: NewAccountDetails::OtherBank {
+                country: "jp".into(),
+                bic: "MHCBJPJT".into(),
+                account_number: Sensitive::new("1234-5678901"),
+            },
+        };
+        let w = wire().validate(today(), &bank()).unwrap();
+        assert_eq!(w.currency, "JPY");
+        assert_eq!(w.details.scheme, Some(ForeignScheme::Wire));
+        assert_eq!(w.details.country.as_deref(), Some("JP"));
+        assert_eq!(w.number.expose(), "12345678901");
+        let mut bad = wire();
+        bad.currency = "USD".into();
+        assert!(bad.validate(today(), &bank()).unwrap_err().contains("CAD"));
+        let mut bad = wire();
+        bad.details = NewAccountDetails::OtherBank {
+            country: "CA".into(),
+            bic: "MHCBJPJT".into(),
+            account_number: Sensitive::new("12345678"),
+        };
+        assert!(
+            bad.validate(today(), &bank())
+                .unwrap_err()
+                .contains("not CA")
+        );
+        let mut bad = wire();
+        bad.details = NewAccountDetails::OtherBank {
+            country: "DE".into(),
+            bic: "COBADEFF".into(),
+            account_number: Sensitive::new("12345678"),
+        };
+        assert!(bad.validate(today(), &bank()).unwrap_err().contains("SEPA"));
+
+        let card = NewExternalAccount {
             name: "Jane Doe".into(),
             currency: "jpy".into(),
             details: NewAccountDetails::Card {
@@ -494,7 +949,7 @@ mod tests {
                 exp_year: 2030,
             },
         }
-        .validate(today())
+        .validate(today(), &bank())
         .unwrap();
         assert_eq!(card.currency, "JPY");
         assert_eq!(card.details.card_brand, Some(CardBrand::Visa));
@@ -503,7 +958,7 @@ mod tests {
 
     #[test]
     fn rejects_bad_input() {
-        let cases: [fn(&mut NewAccount); 4] = [
+        let cases: [fn(&mut NewExternalAccount); 4] = [
             |a| a.name = "   ".into(),
             |a| a.name = "A".repeat(MAX_NAME_LEN + 1),
             |a| a.currency = "DOLLARS".into(),
@@ -518,16 +973,67 @@ mod tests {
         for (i, break_it) in cases.into_iter().enumerate() {
             let mut a = us();
             break_it(&mut a);
-            assert!(a.validate(today()).is_err(), "case {i} should be rejected");
+            assert!(
+                a.validate(today(), &bank()).is_err(),
+                "case {i} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn validates_bank_and_billing_accounts() {
+        let ok = NewBankAccount {
+            name: " Jane  Doe".into(),
+            details: NewBankAccountDetails::CreditCard {
+                credit_limit_minor: 500_000,
+            },
+        }
+        .validate()
+        .unwrap();
+        assert_eq!(ok.name, "Jane Doe");
+        assert_eq!(ok.kind(), AccountKind::CreditCard);
+        for limit in [0, -1, MAX_CREDIT_LIMIT_MINOR + 1] {
+            let bad = NewBankAccount {
+                name: "Jane".into(),
+                details: NewBankAccountDetails::CreditCard {
+                    credit_limit_minor: limit,
+                },
+            };
+            assert!(bad.validate().is_err(), "{limit}");
+        }
+        assert_eq!(issued_card_expiry(today()), (11, 2030));
+
+        let bill = NewBillingAccount {
+            name: "City Power".into(),
+            linked_account: " EXT-00001001 ".into(),
+            customer_number: Sensitive::new("98-7654 321"),
+        }
+        .validate()
+        .unwrap();
+        assert_eq!(bill.linked_account, "EXT-00001001");
+        assert_eq!(bill.number.expose(), "987654321");
+        assert_eq!(bill.number_masked, "XXXXX4321");
+        assert_eq!(bill.identity.expose(), "biller:EXT-00001001:987654321");
+        for (linked, number) in [
+            ("ACC-00001001", "123"),
+            ("EXT-00001001", ""),
+            ("EXT-00001001", "1234567890123456"),
+        ] {
+            let bad = NewBillingAccount {
+                name: "City Power".into(),
+                linked_account: linked.into(),
+                customer_number: Sensitive::new(number),
+            };
+            assert!(bad.validate().is_err(), "{linked} {number}");
         }
     }
 
     #[test]
     fn displays() {
-        let v = us().validate(today()).unwrap();
+        let v = us().validate(today(), &bank()).unwrap();
         let a = Account {
             id: 1,
-            account_ref: "ACC-00001001".into(),
+            account_ref: "EXT-00001001".into(),
             name: v.name,
             currency: v.currency,
             status: AccountStatus::Active,
@@ -539,14 +1045,15 @@ mod tests {
         assert_eq!(a.kind_label(), "US bank · Checking");
         assert_eq!(a.bank_code().as_deref(), Some("021000021"));
         assert_eq!(a.number_display(), "XXXXX6789");
+        assert_eq!(a.family(), AccountFamily::External);
         assert_eq!(
             a.short_label(),
-            "ACC-00001001 · Jane Doe · US bank XXXXX6789 · USD"
+            "EXT-00001001 · Jane Doe · US bank XXXXX6789 · USD"
         );
         assert_eq!(group4("XXXXXXXXXXXX1111"), "XXXX XXXX XXXX 1111");
     }
 
-    /// The JSON the Account app sends, for every kind (the Broker decodes exactly this).
+    /// The JSON the components send, for every kind (the Broker decodes exactly this).
     #[test]
     fn decodes_every_kind_from_json() {
         let bodies = [
@@ -554,14 +1061,23 @@ mod tests {
             r#"{"name":"A","details":{"kind":"uk_bank","sort_code":"12-34-56","account_number":"31415926"}}"#,
             r#"{"name":"Jürgen","details":{"kind":"eu_bank","iban":"DE89 3704 0044 0532 0130 00","bic":"COBADEFFXXX"}}"#,
             r#"{"name":"Café Lumière","details":{"kind":"eu_bank","iban":"FR1420041010050500013M02606"}}"#,
-            r#"{"name":"A","details":{"kind":"eu_bank","iban":"FR1420041010050500013M02606"}}"#,
+            r#"{"name":"A","currency":"CAD","details":{"kind":"other_bank","country":"CA","bic":"ROYCCAT2","account_number":"0001234567"}}"#,
             r#"{"name":"A","currency":"USD","details":{"kind":"card","card_number":"4242424242424242","exp_month":12,"exp_year":2030}}"#,
         ];
         for body in bodies {
-            let new: NewAccount =
+            let new: NewExternalAccount =
                 serde_json::from_str(body).unwrap_or_else(|e| panic!("{body}: {e}"));
-            new.validate(today())
+            new.validate(today(), &bank())
                 .unwrap_or_else(|e| panic!("{body}: {e}"));
+        }
+        let bank_bodies = [
+            r#"{"name":"A","details":{"kind":"deposit","account_type":"savings"}}"#,
+            r#"{"name":"A","details":{"kind":"credit_card","credit_limit_minor":100000}}"#,
+        ];
+        for body in bank_bodies {
+            let new: NewBankAccount =
+                serde_json::from_str(body).unwrap_or_else(|e| panic!("{body}: {e}"));
+            new.validate().unwrap_or_else(|e| panic!("{body}: {e}"));
         }
     }
 
@@ -591,6 +1107,12 @@ mod tests {
         }
         for t in UsAccountType::ALL {
             assert_eq!(t.as_str().parse::<UsAccountType>().unwrap(), t);
+        }
+        for f in AccountFamily::ALL {
+            assert_eq!(f.as_str().parse::<AccountFamily>().unwrap(), f);
+        }
+        for s in ForeignScheme::ALL {
+            assert_eq!(s.as_str().parse::<ForeignScheme>().unwrap(), s);
         }
     }
 }

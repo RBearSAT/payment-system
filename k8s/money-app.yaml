@@ -55,6 +55,12 @@ spec:
               value: https://payment-app:3000
             - name: TRANSFERS_INTERNAL_URL
               value: https://transfer-app:3000
+            - name: DISBURSEMENTS_INTERNAL_URL
+              value: https://disbursement-app:3000
+            - name: BILL_PAYMENTS_INTERNAL_URL
+              value: https://bill-payment-app:3000
+            - name: EXTERNAL_ACCOUNTS_INTERNAL_URL
+              value: https://external-account-app:3000
             - name: ACCOUNTS_INTERNAL_URL
               value: https://account-app:3000
             - name: SETTLEMENT_INTERNAL_URL

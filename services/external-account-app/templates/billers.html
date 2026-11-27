@@ -1,0 +1,97 @@
+{% extends "base.html" %}
+
+{% block title %}Billers{% endblock %}
+
+{% block content %}
+<h1>Billers</h1>
+<p class="muted">Companies the Bank's own accounts pay bills to, in <a href="/money/bill-payments">Bill payments</a>.</p>
+
+{% if let Some(n) = notice %}
+  <p class="notice{% if n.is_error %} error{% endif %}" role="status">{{ n.text }}</p>
+{% endif %}
+
+<details class="card new-form" id="open"{% if form_open %} open{% endif %}>
+  <summary>+ Add biller</summary>
+  {% if let Some(msg) = form_error %}<p class="form-error">{{ msg }}</p>{% endif %}
+  {% if payees.is_empty() %}
+    <p class="muted">A biller is paid into its own bank account: first add that as a US bank account on the <a href="{{ app.base }}">Funding</a> tab.</p>
+  {% else %}
+  <form method="post" action="{{ app.base }}/billers" class="form-grid accounts-form" autocomplete="off">
+    <label>Biller name
+      <input name="name" value="{{ form.name }}" maxlength="100" placeholder="e.g. City Power &amp; Light" required>
+    </label>
+    <label>Paid into <span class="hint">the biller's US bank account</span>
+      <select name="linked_account" required>
+        {% for (r, label) in payees %}<option value="{{ r }}"{% if form.linked_account == *r %} selected{% endif %}>{{ label }}</option>{% endfor %}
+      </select>
+    </label>
+    <label>Customer number <span class="hint">your account number with the biller</span>
+      <input name="customer_number" maxlength="20" placeholder="e.g. 55012345" required autocomplete="off" class="upper">
+    </label>
+    <p class="wide muted sensitive-note">The customer number is encrypted as soon as it reaches the Broker and from then on only shown as Xs and its last 4 characters. It goes into each bill payment, so the biller knows whose bill is paid.{% if form_error.is_some() %} For your safety it isn't filled in again: please re-type it.{% endif %}</p>
+    <div class="wide"><button type="submit">Add biller</button></div>
+  </form>
+  {% endif %}
+</details>
+
+<nav class="tabs" aria-label="Filter by status">
+  {% for tab in tabs %}
+    <a href="{{ tab.href }}"{% if tab.active %} class="active" aria-current="page"{% endif %}>{{ tab.label }}</a>
+  {% endfor %}
+</nav>
+
+<section class="card flush">
+  {% if rows.is_empty() %}
+    <p class="empty muted">
+      {% if let Some(s) = filter %}No {{ s }} accounts.{% else %}No billers yet. Use "+ Add biller" above to add one.{% endif %}
+    </p>
+  {% else %}
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Reference</th><th>Holder</th><th>Kind</th><th>Paid into</th><th>Number</th>
+            <th>Currency</th><th>Opened</th><th>Status</th><th><span class="sr-only">Actions</span></th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for a in rows %}
+            <tr>
+              <td><code>{{ a.account_ref }}</code></td>
+              <td>{{ a.name }}</td>
+              <td>{{ a.kind }}</td>
+              <td class="nowrap">{% if !a.bank_code.is_empty() %}<span class="muted">{{ a.bank_code_label }}</span> <code>{{ a.bank_code }}</code>{% endif %}</td>
+              <td><span class="masked">{{ a.number }}</span></td>
+              <td>{{ a.currency }}</td>
+              <td class="nowrap">{{ a.opened }}</td>
+              <td><span class="status status-{{ a.status }}">{{ a.status }}</span></td>
+              <td class="row-actions">
+                {% if a.can_freeze || a.can_unfreeze || a.can_close %}
+                  <form method="post" action="{{ app.base }}/billers/{{ a.id }}/status">
+                    <input type="hidden" name="filter" value="{% if let Some(s) = filter %}{{ s }}{% endif %}">
+                    {% if a.can_freeze %}<button name="status" value="frozen" class="small secondary">Freeze</button>{% endif %}
+                    {% if a.can_unfreeze %}<button name="status" value="active" class="small">Unfreeze</button>{% endif %}
+                    {% if a.can_close %}
+                      {# Closing is permanent, so it takes a second click. #}
+                      <details class="confirm">
+                        <summary class="small danger">Close…</summary>
+                        <div class="confirm-box">
+                          <span>Close <code>{{ a.account_ref }}</code> for good?</span>
+                          <button name="status" value="closed" class="small danger-solid">Yes, close</button>
+                        </div>
+                      </details>
+                    {% endif %}
+                  </form>
+                {% endif %}
+              </td>
+            </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% if rows.len() as i64 >= limit %}
+      <p class="muted table-note">Showing the latest {{ limit }}.</p>
+    {% endif %}
+  {% endif %}
+</section>
+{% endblock %}

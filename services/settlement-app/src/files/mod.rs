@@ -10,6 +10,10 @@
 //! The builders get each party's number already opened ([`OpenedItem`]) and write
 //! straight into one [`Zeroizing`] buffer, so the plain text only exists in the
 //! [`Sensitive`] values and that buffer, and both are wiped from memory afterwards.
+//!
+//! The Bank's own accounts (ACC-) appear as themselves in ACH and card files (their
+//! numbers are at this Bank). Bacs and SEPA payments are paid from the Bank's own GBP or
+//! EUR account instead ([`own_account`]): that's who the foreign bank sees paying.
 
 pub mod bacs;
 pub mod card;
@@ -18,6 +22,7 @@ pub mod sepa;
 
 use chrono::{DateTime, Datelike, NaiveDate, Utc, Weekday};
 use common::{
+    accounts::{AccountDetails, AccountKind, ForeignScheme},
     instructions::{Instruction, Rail},
     sensitive::Sensitive,
     settlement::SettlementParty,
@@ -28,6 +33,8 @@ use zeroize::Zeroizing;
 pub struct OpenedParty {
     pub party: SettlementParty,
     pub number: Sensitive,
+    /// A biller's: the customer's account number with it.
+    pub customer_number: Option<Sensitive>,
 }
 
 pub struct OpenedItem {
@@ -49,9 +56,56 @@ pub struct Originator {
     pub ach_company_id: String,
     /// Bacs: our 6-digit Service User Number.
     pub bacs_sun: String,
-    /// Bacs: our own account, for the contra records that balance the file.
+    /// Bacs: our own GBP account, which pays UK accounts and takes the contra records
+    /// that balance the file.
     pub bacs_sort_code: String,
     pub bacs_account: String,
+    /// SEPA: our own EUR account, which pays EU accounts.
+    pub sepa_iban: String,
+    pub sepa_bic: String,
+}
+
+/// The Bank's own account that pays on `rail`, for the debtor side of a Bacs or SEPA
+/// payment from one of its customers' (ACC-) accounts; `None` on other rails.
+pub fn own_account(rail: Rail, o: &Originator) -> Option<OpenedParty> {
+    let (details, number, label) = match rail {
+        Rail::Bacs => (
+            AccountDetails {
+                scheme: Some(ForeignScheme::Bacs),
+                sort_code: Some(o.bacs_sort_code.clone()),
+                ..Default::default()
+            },
+            o.bacs_account.clone(),
+            "the Bank (GBP)",
+        ),
+        Rail::Sepa => (
+            AccountDetails {
+                scheme: Some(ForeignScheme::Sepa),
+                bic: Some(o.sepa_bic.clone()),
+                country: o.sepa_iban.get(..2).map(str::to_string),
+                ..Default::default()
+            },
+            o.sepa_iban.clone(),
+            "the Bank (EUR)",
+        ),
+        Rail::Book | Rail::Ach | Rail::Card => return None,
+    };
+    Some(OpenedParty {
+        party: SettlementParty {
+            account_ref: label.into(),
+            name: o.name.clone(),
+            kind: AccountKind::ForeignBank,
+            details: AccountDetails {
+                number_masked: common::sensitive::mask(&number),
+                ..details
+            },
+            number_sealed: String::new(),
+            sealed_ref: String::new(),
+            customer_number_sealed: None,
+        },
+        number: Sensitive::new(number),
+        customer_number: None,
+    })
 }
 
 /// A finished file: its name in the outbox and its contents.
@@ -78,12 +132,14 @@ pub fn build(
         ));
     }
     let contents = match rail {
+        Rail::Book => return Err("book transfers have no file".into()),
         Rail::Ach => nacha::build(batch_id, items, originator, now)?,
         Rail::Bacs => bacs::build(batch_id, items, originator, now)?,
         Rail::Sepa => sepa::build(batch_id, items, originator, now)?,
         Rail::Card => card::build(batch_id, items)?,
     };
     let extension = match rail {
+        Rail::Book => "",
         Rail::Ach => "ach",
         Rail::Bacs => "txt",
         Rail::Sepa => "xml",
@@ -195,6 +251,8 @@ pub(crate) mod test_data {
             bacs_sun: "123456".into(),
             bacs_sort_code: "400000".into(),
             bacs_account: "12345678".into(),
+            sepa_iban: "DE02120300000000202051".into(),
+            sepa_bic: "BYLADEM1001".into(),
         }
     }
 
@@ -215,8 +273,11 @@ pub(crate) mod test_data {
                     ..details
                 },
                 number_sealed: String::new(),
+                sealed_ref: account_ref.into(),
+                customer_number_sealed: None,
             },
             number: Sensitive::new(number),
+            customer_number: None,
         }
     }
 
@@ -244,8 +305,9 @@ pub(crate) mod test_data {
         party(
             account_ref,
             name,
-            AccountKind::UkBank,
+            AccountKind::ForeignBank,
             AccountDetails {
+                scheme: Some(common::accounts::ForeignScheme::Bacs),
                 sort_code: Some(sort.into()),
                 ..Default::default()
             },
@@ -257,8 +319,9 @@ pub(crate) mod test_data {
         party(
             account_ref,
             name,
-            AccountKind::EuBank,
+            AccountKind::ForeignBank,
             AccountDetails {
+                scheme: Some(common::accounts::ForeignScheme::Sepa),
                 bic: bic.map(str::to_string),
                 country: Some(iban[..2].into()),
                 ..Default::default()

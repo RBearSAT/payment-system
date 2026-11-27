@@ -117,6 +117,17 @@ impl Actor {
     }
 
     /// The person, which every change needs (400 without one).
+    /// A service acting on its own, for no one in particular (the Settlement app
+    /// re-sealing account numbers when it starts). Logged under `name`, with no check
+    /// against the users table.
+    pub fn service(caller: Caller, name: &str) -> Self {
+        Self {
+            caller,
+            user: Some(name.into()),
+            verified: true,
+        }
+    }
+
     pub fn user(&self) -> Result<&str, AppError> {
         self.user.as_deref().ok_or_else(|| {
             AppError::BadRequest(format!(

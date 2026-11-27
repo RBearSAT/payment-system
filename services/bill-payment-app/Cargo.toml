@@ -1,0 +1,11 @@
+[package]
+name = "bill-payment-app"
+description = "Bill payments web app."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+common.workspace = true
+anyhow.workspace = true
+tokio.workspace = true

@@ -5,17 +5,18 @@
 //! - **payment**: paying someone, e.g. a customer paying a merchant.
 //! - **transfer**: moving money between two accounts.
 //! - **disbursement**: paying money out, e.g. a refund, payroll or loan payout.
+//! - **bill payment**: a Bank account (ACC-) paying a biller (BIL-).
 //!
 //! Amounts are whole numbers of the currency's minor unit (cents for USD), never
 //! floating point, so there's no rounding.
 //!
-//! Each instruction travels on one payment [`Rail`], decided by its two accounts, and
-//! is sent to the banks in that rail's transaction file by the Settlement app.
+//! Each instruction travels on one payment [`Rail`], decided by its two accounts (the
+//! rules: `services/broker/src/account_checks.rs`). A book transfer between two of the
+//! Bank's own accounts completes at once; every other rail is sent to the banks in its
+//! transaction file by the Settlement app.
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-
-use crate::accounts::AccountKind;
 
 /// Largest accepted amount in minor units (just under 10 billion units of a
 /// two-decimal currency). Guards against typos and overflow.
@@ -26,15 +27,21 @@ pub const MAX_ACCOUNT_LEN: usize = 64;
 pub const MAX_REFERENCE_LEN: usize = 140;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum InstructionKind {
     Payment,
     Transfer,
     Disbursement,
+    BillPayment,
 }
 
 impl InstructionKind {
-    pub const ALL: [Self; 3] = [Self::Payment, Self::Transfer, Self::Disbursement];
+    pub const ALL: [Self; 4] = [
+        Self::Payment,
+        Self::Transfer,
+        Self::Disbursement,
+        Self::BillPayment,
+    ];
 
     /// The lowercase name used in JSON, URLs and the database.
     pub fn as_str(self) -> &'static str {
@@ -42,6 +49,17 @@ impl InstructionKind {
             Self::Payment => "payment",
             Self::Transfer => "transfer",
             Self::Disbursement => "disbursement",
+            Self::BillPayment => "bill_payment",
+        }
+    }
+
+    /// For people: "bill payment".
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Payment => "payment",
+            Self::Transfer => "transfer",
+            Self::Disbursement => "disbursement",
+            Self::BillPayment => "bill payment",
         }
     }
 
@@ -51,6 +69,7 @@ impl InstructionKind {
             Self::Payment => "payments",
             Self::Transfer => "transfers",
             Self::Disbursement => "disbursements",
+            Self::BillPayment => "bill-payments",
         }
     }
 }
@@ -121,21 +140,26 @@ impl InstructionStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Rail {
-    /// US bank to US bank: a NACHA file.
+    /// Between two of the Bank's own accounts: booked at once, no file.
+    Book,
+    /// To or from a US bank account, or to a biller: a NACHA file.
     Ach,
-    /// UK bank to UK bank: a Bacs Standard 18 file.
+    /// To a UK bank account: a Bacs Standard 18 file.
     Bacs,
-    /// EU bank to EU bank: an ISO 20022 pain.001 file.
+    /// To an EU bank account: an ISO 20022 pain.001 file.
     Sepa,
-    /// Anything with a card on either side: a card batch (CSV).
+    /// To or from a card issued elsewhere: a card batch (CSV).
     Card,
 }
 
 impl Rail {
-    pub const ALL: [Self; 4] = [Self::Ach, Self::Bacs, Self::Sepa, Self::Card];
+    pub const ALL: [Self; 5] = [Self::Book, Self::Ach, Self::Bacs, Self::Sepa, Self::Card];
+    /// The rails the Settlement app writes files for.
+    pub const FILED: [Self; 4] = [Self::Ach, Self::Bacs, Self::Sepa, Self::Card];
 
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Book => "book",
             Self::Ach => "ach",
             Self::Bacs => "bacs",
             Self::Sepa => "sepa",
@@ -145,6 +169,7 @@ impl Rail {
 
     pub fn label(self) -> &'static str {
         match self {
+            Self::Book => "Book",
             Self::Ach => "ACH",
             Self::Bacs => "Bacs",
             Self::Sepa => "SEPA",
@@ -155,6 +180,7 @@ impl Rail {
     /// The transaction file it's sent in.
     pub fn file_format(self) -> &'static str {
         match self {
+            Self::Book => "None (booked at once)",
             Self::Ach => "NACHA",
             Self::Bacs => "Bacs Standard 18",
             Self::Sepa => "ISO 20022 pain.001",
@@ -162,19 +188,9 @@ impl Rail {
         }
     }
 
-    /// The rail between a debtor and a creditor account, or `None` if there isn't one
-    /// (two bank accounts in different countries: cross-border isn't supported). In
-    /// practice the currency rule already rules that out, since each bank kind holds a
-    /// different currency.
-    pub fn between(debtor: AccountKind, creditor: AccountKind) -> Option<Self> {
-        use AccountKind::*;
-        match (debtor, creditor) {
-            (Card, _) | (_, Card) => Some(Self::Card),
-            (UsBank, UsBank) => Some(Self::Ach),
-            (UkBank, UkBank) => Some(Self::Bacs),
-            (EuBank, EuBank) => Some(Self::Sepa),
-            _ => None,
-        }
+    /// Whether the Settlement app sends it in a file (everything but book transfers).
+    pub fn is_filed(self) -> bool {
+        self != Self::Book
     }
 
     /// The largest amount, in minor units, one instruction on this rail may carry: the
@@ -187,7 +203,7 @@ impl Rail {
             Self::Bacs => 2_000_000_000,
             // SEPA credit transfers go up to €999,999,999.99.
             Self::Sepa => 99_999_999_999,
-            Self::Card => MAX_AMOUNT_MINOR,
+            Self::Book | Self::Card => MAX_AMOUNT_MINOR,
         }
     }
 }
@@ -393,14 +409,8 @@ mod tests {
 
     #[test]
     fn rails() {
-        use AccountKind::*;
-        assert_eq!(Rail::between(UsBank, UsBank), Some(Rail::Ach));
-        assert_eq!(Rail::between(UkBank, UkBank), Some(Rail::Bacs));
-        assert_eq!(Rail::between(EuBank, EuBank), Some(Rail::Sepa));
-        assert_eq!(Rail::between(Card, UsBank), Some(Rail::Card));
-        assert_eq!(Rail::between(EuBank, Card), Some(Rail::Card));
-        assert_eq!(Rail::between(Card, Card), Some(Rail::Card));
-        assert_eq!(Rail::between(UsBank, EuBank), None);
+        assert!(!Rail::Book.is_filed());
+        assert!(Rail::FILED.iter().all(|r| r.is_filed()));
         for r in Rail::ALL {
             assert_eq!(r.as_str().parse::<Rail>().unwrap(), r);
             assert!(r.max_amount_minor() <= MAX_AMOUNT_MINOR);
@@ -421,7 +431,14 @@ mod tests {
     #[test]
     fn plurals_are_distinct_paths() {
         let plurals: Vec<_> = InstructionKind::ALL.iter().map(|k| k.plural()).collect();
-        assert_eq!(plurals, ["payments", "transfers", "disbursements"]);
+        assert_eq!(
+            plurals,
+            ["payments", "transfers", "disbursements", "bill-payments"]
+        );
+        assert_eq!(
+            serde_json::to_string(&InstructionKind::BillPayment).unwrap(),
+            "\"bill_payment\""
+        );
     }
 
     #[test]

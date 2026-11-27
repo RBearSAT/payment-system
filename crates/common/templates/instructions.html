@@ -24,20 +24,20 @@
     <label class="wide">{{ pages.from_label }} <span class="hint">debtor</span>
       <select name="debtor_account" required>
         <option value="">Choose an account…</option>
-        {% for c in choices %}<option value="{{ c.account_ref }}"{% if c.account_ref == form.debtor_account %} selected{% endif %}>{{ c.label }}</option>{% endfor %}
+        {% for c in from_choices %}<option value="{{ c.account_ref }}"{% if c.account_ref == form.debtor_account %} selected{% endif %}>{{ c.label }}</option>{% endfor %}
       </select>
     </label>
     <label class="wide">{{ pages.to_label }} <span class="hint">creditor</span>
       <select name="creditor_account" required>
         <option value="">Choose an account…</option>
-        {% for c in choices %}<option value="{{ c.account_ref }}"{% if c.account_ref == form.creditor_account %} selected{% endif %}>{{ c.label }}</option>{% endfor %}
+        {% for c in to_choices %}<option value="{{ c.account_ref }}"{% if c.account_ref == form.creditor_account %} selected{% endif %}>{{ c.label }}</option>{% endfor %}
       </select>
     </label>
     <label class="wide">Reference <span class="hint">optional</span>
       <input name="reference" value="{{ form.reference }}" maxlength="140" placeholder="{{ pages.reference_placeholder }}">
     </label>
     <div class="wide"><button type="submit">Create {{ pages.noun|lower }}</button></div>
-    <p class="wide muted form-note">Both accounts must be active and hold the {{ pages.noun|lower }}'s currency (cards take any currency). US, UK and EU bank accounts can only pay accounts in the same country, or cards. {% if choices.is_empty() %}There are no active accounts yet: open some in the Accounts app.{% else %}Manage accounts in the Accounts app.{% endif %}</p>
+    <p class="wide muted form-note">Every {{ pages.noun|lower }} involves at least one of this Bank's own accounts (ACC-). Between two of them it's booked at once; to or from a US bank account it goes by ACH, to or from a card by the card network, to a biller by ACH, and to a UK or EU bank account by Bacs or SEPA. Foreign accounts only receive. Both accounts must be active; ACH and book transfers are in USD. Open the Bank's accounts in <a href="/accounts">Account Management</a> and external ones in <a href="/money/accounts">External accounts</a>.</p>
   </form>
 </details>
 

@@ -20,6 +20,7 @@
 //!
 //! The page shows file names, counts, totals and hashes, never a file's contents.
 
+use common::accounts::AccountFamily;
 use std::sync::Arc;
 
 use askama::Template;
@@ -260,7 +261,7 @@ async fn page(
         .into_iter()
         .map(|i| AwaitingRow::new(i, &overview.batches))
         .collect();
-    let rails = Rail::ALL
+    let rails = Rail::FILED
         .into_iter()
         .map(|rail| RailCard {
             rail,
@@ -399,18 +400,36 @@ fn produce(
     batch_id: i64,
     items: Vec<SettlementItem>,
 ) -> Result<(String, String), String> {
+    // Each number opens only with the reference it was sealed under: usually the
+    // account's own, a biller's linked bank account's, or an old ACC- one not yet re-sealed.
     let open = |p: common::settlement::SettlementParty| -> Result<OpenedParty, String> {
         let number = s
             .opening_key
-            .open_base64(&p.account_ref, &p.number_sealed)
+            .open_base64(&p.sealed_ref, &p.number_sealed)
             .map_err(|e| format!("account {}: {e}", p.account_ref))?;
-        Ok(OpenedParty { party: p, number })
+        let customer_number = p
+            .customer_number_sealed
+            .as_deref()
+            .map(|sealed| s.opening_key.open_base64(&p.account_ref, sealed))
+            .transpose()
+            .map_err(|e| format!("biller {}: {e}", p.account_ref))?;
+        Ok(OpenedParty {
+            party: p,
+            number,
+            customer_number,
+        })
     };
     let opened = items
         .into_iter()
         .map(|item| {
+            // Bacs and SEPA from one of the Bank's own accounts: the Bank's GBP or EUR
+            // account pays, so the customer's account number isn't needed (or opened).
+            let debtor = match files::own_account(rail, &s.originator) {
+                Some(own) if item.debtor.kind.family() == AccountFamily::Bank => own,
+                _ => open(item.debtor)?,
+            };
             Ok(OpenedItem {
-                debtor: open(item.debtor)?,
+                debtor,
                 creditor: open(item.creditor)?,
                 instruction: item.instruction,
             })
