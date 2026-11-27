@@ -1055,6 +1055,37 @@ def tls_tests():
     check("a hub with some https and some http app URLs refuses to start",
           out.returncode != 0 and "INTERNAL_URL" in (out.stdout + out.stderr), (out.stdout + out.stderr)[-200:])
 
+    # A client that never finishes its request headers ("slowloris") is cut off after the
+    # header timeout (10 s), on plain HTTP and on HTTPS. Both run at once.
+    def slow_client(port, tls, out):
+        started = time.monotonic()
+        try:
+            raw = socket.create_connection(("127.0.0.1", port), timeout=25)
+            s = ours.wrap_socket(raw, server_hostname="127.0.0.1") if tls else raw
+            s.sendall(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Slow: ")
+            reply = s.recv(64)
+            out[port] = ("closed" if reply == b"" or reply.startswith(b"HTTP/1.1 408") else repr(reply[:20]),
+                         time.monotonic() - started)
+        except socket.timeout:
+            out[port] = ("still open after 25 s", time.monotonic() - started)
+        except OSError as e:
+            out[port] = (f"closed ({type(e).__name__})", time.monotonic() - started)
+    slow = {}
+    threads = [threading.Thread(target=slow_client, args=(P["accounts"], False, slow)),
+               threading.Thread(target=slow_client, args=(P["broker"], True, slow))]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    for port, label in ((P["accounts"], "a web app"), (P["broker"], "the Broker (HTTPS)")):
+        what, secs = slow[port]
+        check(f"{label} drops a client that never finishes its headers (~10 s)",
+              what.startswith("closed") and 8 <= secs <= 20, f"{what} after {secs:.1f} s")
+    c = http.client.HTTPConnection("127.0.0.1", P["accounts"], timeout=10)
+    c.request("GET", "/health")
+    hsts = c.getresponse().getheader("strict-transport-security") or ""
+    check("the web apps tell browsers to use only HTTPS (HSTS)", hsts.startswith("max-age="), repr(hsts))
+
     # A web app told to use HTTPS without a CA won't start.
     e = dict(os.environ, BROKER_URL=f"https://127.0.0.1:{P['broker']}", PORT="13199", APP_TOKEN=APP_TOKEN,
              WEB_PASSWORD="x" * 20)

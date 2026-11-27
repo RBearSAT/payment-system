@@ -1,0 +1,8 @@
+# Keeps the commit-pinned CI actions (.github/workflows/ci.yml) up to date: a weekly pull
+# request when a new release exists, which CI then checks like any other change.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly

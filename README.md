@@ -303,11 +303,15 @@ and `k8s/network-policy.yaml` narrows that further:
 
 | Pod | May be reached by | May connect to |
 |---|---|---|
-| Broker | the five web apps, on 8080 | Postgres (5432) and DNS only: no internet, no other services, no Kubernetes API |
-| Postgres | the Broker, on 5432 | (not restricted) |
+| Payments, Transfers, Accounts, Settlement | Traefik, and the Money hub's `/health` checks, on 3000 | the Broker (8080), DNS |
+| Money hub | Traefik, on 3000 | the Broker, the four apps (3000), DNS |
+| Broker | the five web apps, on 8080 | Postgres (5432), DNS |
+| Postgres | the Broker, on 5432 | nothing |
 
-So another pod in the cluster can't even try a token on the Broker, and a compromised
-Broker can't send anything out.
+Everything else is refused by a default-deny, both ways and for any pod added later. So
+no pod can reach the internet, other services or the Kubernetes API. In particular the
+Settlement app, which holds the private key, can talk only to the Broker. Another pod
+in the cluster can't even try a token on the Broker.
 
 > **On this laptop:** Norton intercepts `kubectl`'s connection to the cluster, so run
 > `kubectl` inside Rancher's VM instead, from the project folder:
