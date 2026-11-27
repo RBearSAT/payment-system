@@ -770,6 +770,22 @@ def settlement_file_tests(R, I, outbox):
           not row["debtor_name"].startswith("=") and not row["reference"].startswith("+"),
           f"{row['debtor_name']!r} {row['reference']!r}")
 
+    # The less obvious ways in: a leading tab, leading spaces, a full-width "=".
+    def neutral(cell):
+        return cell.startswith("'") or not (cell[:1].isspace() or cell.lstrip()[:1] in "=+-@＝＋－＠")
+    s, sly, _, _ = open_acct("\t=1+1", {"kind": "card", "card_number": "5200828282828210",
+                                        "exp_month": 1, "exp_year": FAR}, "USD")
+    PLAIN.add("5200828282828210")
+    if check("an account named with a leading tab opens", s == 201, f"{s} {sly}"):
+        for ref in ("  @SUM(A1)", "＝SUM(A1)"):
+            instr("payment", 51, "USD", sly["account_ref"], R["Jane Doe"], ref)
+        s, q = write_file("card")
+        path, text = outbox_file(outbox, "card", int(q["written"]))
+        rows = list(csv.DictReader(io.StringIO(text)))
+        check("leading tabs, spaces and full-width signs are neutralised too",
+              len(rows) == 2 and all(neutral(r["debtor_name"]) and neutral(r["reference"]) for r in rows),
+              str([(r["debtor_name"], r["reference"]) for r in rows]))
+
     start("Settlement app: tampered and mismatched keys")
     # Copy one account's sealed number onto another: it must not open (bound to the ref).
     s, t1, _, _ = open_acct("Tamper Target", {"kind": "card", "card_number": "5105105105105100",
