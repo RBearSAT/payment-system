@@ -170,8 +170,8 @@ number is never used twice (`ACC-00001001`, then `EXT-00001002`). References can
 
 | Kind | Family | Encrypted, shown masked | Plain, shown in full | Checks | Currency |
 |---|---|---|---|---|---|
-| `deposit` | ACC | account number (10 digits, issued by the Broker) | the Bank's routing number, checking/savings | | USD |
-| `credit_card` | ACC | card number (16 digits in the Bank's BIN, issued) | limit, expiry (4 years on) | limit up to $10m | USD |
+| `deposit` | ACC | account number (10 random digits, issued by the Broker) | the Bank's routing number, checking/savings | | USD |
+| `credit_card` | ACC | card number (the Bank's BIN, 7 random digits and a check digit; issued) | limit, expiry (4 years on) | limit up to $10m | USD |
 | `us_bank` | EXT | account number (4–17 digits) | routing number, checking/savings | ABA checksum; not the Bank's own routing number | USD |
 | `foreign_bank` | EXT | UK account number (8 digits), IBAN, or other account number | scheme (`bacs`, `sepa` or `wire`), sort code or BIC, country | format; IBAN length per SEPA country, mod-97 | GBP (Bacs), EUR (SEPA), or CAD / MXN / CHF / JPY / AUD (wire) |
 | `card` | EXT | card number | brand, expiry | Luhn, **published test cards only**, not expired, not in the Bank's BIN | any |
@@ -179,7 +179,9 @@ number is never used twice (`ACC-00001001`, then `EXT-00001002`). References can
 
 The Bank's identity is `BANK_ROUTING_NUMBER` (default `091000019`) and `BANK_CARD_BIN`
 (default `92026110`): its deposits are numbered under the one, its cards under the other,
-and its ACH files are sent from that routing number. The Broker, External accounts and
+and its ACH files are sent from that routing number. Issued numbers are random, not
+counted up, so one says nothing about another or how many there are; a unique keyed
+fingerprint keeps them from ever being issued twice (the Broker draws again on a clash). The Broker, External accounts and
 Settlement read them.
 
 - **Numbers are sealed.** When an account is opened (or a number issued), the Broker

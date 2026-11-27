@@ -841,7 +841,7 @@ mod tests {
                 .unwrap_err()
                 .contains("Account Management")
         );
-        let pan = bank().card_number(7).unwrap();
+        let pan = bank().card_number(7);
         let card = NewExternalAccount {
             name: "Jane".into(),
             currency: "USD".into(),

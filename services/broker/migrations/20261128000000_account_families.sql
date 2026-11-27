@@ -24,10 +24,8 @@ CREATE TABLE account_refs (
 
 -- ---- ACC-: issued by this Bank, in USD ----
 
--- Deposit account numbers: 10 digits.
-CREATE SEQUENCE bank_account_number_seq START 1000000001 MAXVALUE 9999999999;
--- Card serials inside the Bank's BIN: 7 digits.
-CREATE SEQUENCE bank_card_serial_seq START 1 MAXVALUE 9999999;
+-- Deposit and card numbers are random (crates/common/src/bank_identity.rs), not counted
+-- up, so nothing here says what they are: the fingerprint keeps them unique.
 
 CREATE TABLE bank_accounts (
     id                 BIGSERIAL   PRIMARY KEY,
@@ -48,6 +46,9 @@ CREATE TABLE bank_accounts (
     -- bound to account_ref.
     number_sealed      BYTEA       NOT NULL CHECK (length(number_sealed) > 41),
     number_masked      TEXT        NOT NULL CHECK (number_masked ~ '^X*[0-9]{0,4}$'),
+    -- A keyed hash of the issued number: unique for good (closed accounts too), so a
+    -- number is never issued twice.
+    fingerprint        BYTEA       NOT NULL UNIQUE CHECK (length(fingerprint) = 32),
     created_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
     FOREIGN KEY (account_ref, family) REFERENCES account_refs (account_ref, family),

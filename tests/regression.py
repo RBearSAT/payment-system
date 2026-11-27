@@ -549,9 +549,11 @@ def accounts_tests():
     check("issue a credit card: its limit kept, expiring in 4 years, 16-digit number masked", good,
           f"{s} {text[:200]}")
     A["Carla Card"] = js if s == 201 else None
-    nums = {psql(f"SELECT number_masked FROM bank_accounts WHERE account_ref = '{a['account_ref']}'")
-            for a in A.values() if a}
-    check("every issued number is different", len(nums) == len(A), str(nums))
+    fps = psql("SELECT count(DISTINCT fingerprint) || ' ' || count(*) FROM bank_accounts").split()
+    check("every issued number is different (its fingerprint is unique)", fps[0] == fps[1] == str(len(A)), str(fps))
+    seqs = psql("SELECT count(*) FROM pg_class WHERE relkind = 'S' AND relname IN "
+                "('bank_account_number_seq', 'bank_card_serial_seq')")
+    check("... and no counter says what they are", seqs == "0", seqs)
 
     def bank_refused(label, details, name="X", contains=None):
         s, _, text, _ = open_bank(name, details)
@@ -1173,6 +1175,10 @@ def settlement_file_tests(R, I, outbox):
     for e in ours:
         ISSUED.setdefault(e[5].lower(), e[2])
         PLAIN.add(e[2])
+    deposits = [ISSUED.get(n) for n in ("jane doe", "sam saver")]
+    check("NACHA: issued numbers are random, not counted up (two opened in a row aren't neighbours)",
+          all(deposits) and abs(int(deposits[0]) - int(deposits[1])) > 1
+          and not any(d.startswith("100000000") for d in deposits), str(len([d for d in deposits if d])))
     check("NACHA: outside accounts' numbers decrypted into the file",
           "5550001" in text and "00012345678901234" in text)
     check("NACHA: savings accounts use codes 32/37", {"32", "37"} <= {e[0] for e in entries},
@@ -1244,6 +1250,8 @@ def settlement_file_tests(R, I, outbox):
             and luhn_ok(carla[0]["creditor_card_number"])
             and carla[0]["creditor_card_expiry"] == f"{TODAY.month:02d}/{TODAY.year + 4}")
     check("Card: the Bank's own card, with its issued number and expiry", good, str(carla)[:200])
+    check("Card: its number is random, not the BIN's first", len(carla) == 1
+          and carla[0]["creditor_card_number"][8:15] != "0000001")
     for r in rows:
         for side in ("debtor", "creditor"):
             if r[f"{side}_type"] in ("deposit", "credit_card"):
@@ -2544,21 +2552,12 @@ def identity_tests():
           s == 429 and "Too many sign-in attempts" in page, str(s))
 
 
-def without_sequences(dump):
-    """A dump without the sequences' definitions and positions: the Bank's account numbers
-    are issued from one (bank_account_number_seq START 1000000001), so its first number
-    appears there, though no table holds it."""
-    return "\n".join(l for l in dump.split("\n")
-                     if not (l.lstrip().startswith(("START WITH", "MINVALUE", "MAXVALUE"))
-                             or "pg_catalog.setval(" in l))
-
-
 def leak_tests(outbox):
     start("No plain numbers outside the files")
     for db, label in (("payments", "database dump has none"), ("legacy", "... nor does the migrated one's")):
         dump = subprocess.run(["docker", "exec", DB_CONTAINER, "pg_dump", "-U", "payments", db],
                               capture_output=True, text=True, encoding="utf-8").stdout
-        found = [p for p in PLAIN if p in without_sequences(dump)]
+        found = [p for p in PLAIN if p in dump]
         check(label, dump and not found, str(found))
     leaked = [p for p in PLAIN if any(p in b for b in bodies)]
     check(f"none of {len(bodies)} HTTP responses has one", not leaked, str(leaked))

@@ -232,6 +232,9 @@ async fn opened(tx: &mut PgConnection, actor: &Actor, account: &Account) -> Resu
 
 // ---- POST /v1/bank-accounts ----
 
+/// How many random numbers to try before giving up on issuing one.
+const ISSUE_ATTEMPTS: usize = 10;
+
 async fn create_bank(
     State(s): State<AppState>,
     Extension(actor): Extension<Actor>,
@@ -248,25 +251,14 @@ async fn create_bank(
 
     let mut tx = s.db.begin().await?;
     let account_ref = new_ref(&mut tx, AccountFamily::Bank).await?;
-    let (number, account_type, limit, expiry) = match new.details {
-        NewBankAccountDetails::Deposit { account_type } => {
-            let serial: i64 = sqlx::query_scalar("SELECT nextval('bank_account_number_seq')")
-                .fetch_one(&mut *tx)
-                .await?;
-            let number = BankIdentity::account_number(serial).map_err(AppError::Conflict)?;
-            (number, Some(account_type), None, None)
-        }
-        NewBankAccountDetails::CreditCard { credit_limit_minor } => {
-            let serial: i64 = sqlx::query_scalar("SELECT nextval('bank_card_serial_seq')")
-                .fetch_one(&mut *tx)
-                .await?;
-            let pan = bank.card_number(serial).map_err(AppError::Conflict)?;
-            let expiry = accounts::issued_card_expiry(Utc::now().date_naive());
-            (pan, None, Some(credit_limit_minor), Some(expiry))
-        }
+    let (account_type, limit, expiry) = match new.details {
+        NewBankAccountDetails::Deposit { account_type } => (Some(account_type), None, None),
+        NewBankAccountDetails::CreditCard { credit_limit_minor } => (
+            None,
+            Some(credit_limit_minor),
+            Some(accounts::issued_card_expiry(Utc::now().date_naive())),
+        ),
     };
-    let number = Sensitive::new(number);
-    let sealed = seal(&s, &account_ref, &number)?;
     let (month, year) = match expiry {
         Some((m, y)) => (
             Some(i16::from(m)),
@@ -274,24 +266,53 @@ async fn create_bank(
         ),
         None => (None, None),
     };
-    let id: i64 = sqlx::query_scalar(
-        "INSERT INTO bank_accounts (account_ref, name, kind, routing_number, account_type,
-             credit_limit_minor, card_exp_month, card_exp_year, number_sealed, number_masked)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-         RETURNING id",
-    )
-    .bind(&account_ref)
-    .bind(&new.name)
-    .bind(new.kind().as_str())
-    .bind(&bank.routing_number)
-    .bind(account_type.map(|t| t.as_str()))
-    .bind(limit)
-    .bind(month)
-    .bind(year)
-    .bind(&sealed)
-    .bind(number.masked())
-    .fetch_one(&mut *tx)
-    .await?;
+    // A random number, drawn again if it's already been issued (the unique fingerprint
+    // says so, without anyone seeing the number). Clashes are rare until the card BIN is
+    // nearly full; after ISSUE_ATTEMPTS in a row, give up rather than loop.
+    let mut issued = None;
+    for _ in 0..ISSUE_ATTEMPTS {
+        let number = Sensitive::new(match new.details {
+            NewBankAccountDetails::Deposit { .. } => BankIdentity::random_account_number(),
+            NewBankAccountDetails::CreditCard { .. } => bank.random_card_number(),
+        });
+        let fingerprint = s
+            .keys
+            .fingerprints
+            .fingerprint(&Sensitive::new(format!("bank:{}", number.expose())));
+        let sealed = seal(&s, &account_ref, &number)?;
+        let id: Option<i64> = sqlx::query_scalar(
+            "INSERT INTO bank_accounts (account_ref, name, kind, routing_number, account_type,
+                 credit_limit_minor, card_exp_month, card_exp_year, number_sealed, number_masked,
+                 fingerprint)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+             ON CONFLICT (fingerprint) DO NOTHING
+             RETURNING id",
+        )
+        .bind(&account_ref)
+        .bind(&new.name)
+        .bind(new.kind().as_str())
+        .bind(&bank.routing_number)
+        .bind(account_type.map(|t| t.as_str()))
+        .bind(limit)
+        .bind(month)
+        .bind(year)
+        .bind(&sealed)
+        .bind(number.masked())
+        .bind(&fingerprint)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if id.is_some() {
+            issued = id;
+            break;
+        }
+        tracing::warn!(account_ref = %account_ref, "issued number already taken; drawing another");
+    }
+    let Some(id) = issued else {
+        return Err(AppError::Conflict(format!(
+            "couldn't find a free {} number: the Bank may have run out",
+            new.kind().label()
+        )));
+    };
     let account = load(&mut tx, AccountFamily::Bank, id).await?;
     opened(&mut tx, &actor, &account).await?;
     tx.commit().await?;
