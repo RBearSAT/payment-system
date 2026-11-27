@@ -6,3 +6,4 @@ target/
 k8s/
 .env
 *.md
+certs/

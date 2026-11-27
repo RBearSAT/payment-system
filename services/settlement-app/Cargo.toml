@@ -18,4 +18,5 @@ tokio.workspace = true
 tracing.workspace = true
 zeroize.workspace = true
 deunicode = "1"
+rcgen = "0.14"
 sha2 = "0.11"

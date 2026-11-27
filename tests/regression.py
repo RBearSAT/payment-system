@@ -8,8 +8,9 @@ It starts a throwaway stack: its own Postgres (a Docker container), the Broker, 
 Payment, Transfer, Account, Settlement and Money apps, and fresh keys. Nothing touches
 Compose or the Kubernetes cluster. It then exercises every account kind, every rail, the
 instruction and account lifecycles, the Settlement API and files, the web pages, who may
-call what (tokens, sign-in, cross-site forms), and checks that full account numbers never
-appear outside the transaction files.
+call what (tokens, sign-in, cross-site forms), TLS (app -> Broker over HTTPS, Broker ->
+Postgres with verify-full, Postgres refusing plain connections), and checks that full
+account numbers never appear outside the transaction files.
 
 Needs Python 3.9+ (standard library only), Docker and cargo. Exits 0 when every check
 passes. Ports: Postgres on $REGRESSION_DB_PORT (55433), the services on 18181 and 13100-13105.
@@ -25,6 +26,8 @@ import json
 import os
 import re
 import shutil
+import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -39,13 +42,14 @@ EXE = ".exe" if os.name == "nt" else ""
 WORK = ""  # a temporary directory, set in main()
 DB_PORT = int(os.environ.get("REGRESSION_DB_PORT", "55433"))
 DB_CONTAINER = f"paysys-regression-{os.getpid()}"
-DB_URL = f"postgres://payments:regress@localhost:{DB_PORT}/payments"
+DB_URL = ""  # set in main(): TLS, verified against our CA
+CERTS = ""   # certgen output, set in main()
 # Card expiry dates are relative to today (the Broker checks against the UTC date).
 TODAY = datetime.datetime.now(datetime.timezone.utc).date()
 FAR = TODAY.year + 4
 LAST_MONTH = (TODAY.year, TODAY.month - 1) if TODAY.month > 1 else (TODAY.year - 1, 12)
 P = dict(broker=18181, money=13100, payments=13101, transfers=13102, accounts=13103,
-         settlement=13104, wrongkey=13105)
+         settlement=13104, wrongkey=13105, othercak=13106)
 
 results = []          # (section, name, ok, detail)
 section = "setup"
@@ -86,7 +90,11 @@ def req(port, method, path, body=None, headers=None, form=None, raw=None, anon=F
     elif body is not None:
         data = json.dumps(body).encode()
         h["content-type"] = "application/json"
-    c = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+    if port == P["broker"]:
+        ctx = ssl.create_default_context(cafile=os.path.join(CERTS, "ca.crt"))
+        c = http.client.HTTPSConnection("127.0.0.1", port, timeout=30, context=ctx)
+    else:
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
     c.request(method, path, body=data, headers=h)
     r = c.getresponse()
     text = r.read().decode("utf-8", "replace")
@@ -160,6 +168,13 @@ def outbox_file(root, rail, batch_id):
 
 # ---------------------------------------------------------------- stack
 
+def certgen(folder):
+    out = subprocess.run([os.path.join(BIN, "settlement-app" + EXE), "certgen", folder],
+                         capture_output=True, text=True)
+    if out.returncode != 0:
+        raise RuntimeError(out.stderr)
+
+
 def keygen():
     out = subprocess.run([os.path.join(BIN, "settlement-app" + EXE), "keygen"], capture_output=True,
                          text=True).stdout
@@ -201,29 +216,33 @@ def boot():
     outbox = os.path.join(WORK, "outbox")
     os.makedirs(outbox, exist_ok=True)
     os.makedirs(os.path.join(WORK, "outbox-wrong"), exist_ok=True)
-    launch("broker", "broker", dict(DATABASE_URL=DB_URL, PORT=str(P["broker"]),
+    tls = dict(TLS_CERT=os.path.join(CERTS, "broker.crt"), TLS_KEY=os.path.join(CERTS, "broker.key"))
+    ca = dict(BROKER_CA=os.path.join(CERTS, "ca.crt"))
+    launch("broker", "broker", dict(DATABASE_URL=DB_URL, PORT=str(P["broker"]), **tls,
                                     SEAL_PUBLIC_KEY=keys["SEAL_PUBLIC_KEY"],
                                     FINGERPRINT_KEY=keys["FINGERPRINT_KEY"], SETTLEMENT_TOKEN=TOKEN,
                                     APP_TOKEN=APP_TOKEN))
     check("Broker starts and applies migrations", wait_up(P["broker"]))
-    burl = f"http://127.0.0.1:{P['broker']}"
+    burl = f"https://127.0.0.1:{P['broker']}"
     launch("settlement", "settlement-app", dict(BROKER_URL=burl, PORT=str(P["settlement"]),
                                                 SEAL_PRIVATE_KEY=keys["SEAL_PRIVATE_KEY"],
-                                                SETTLEMENT_TOKEN=TOKEN, OUTBOX_DIR=outbox, **web))
+                                                SETTLEMENT_TOKEN=TOKEN, OUTBOX_DIR=outbox, **web, **ca))
     launch("wrongkey", "settlement-app", dict(BROKER_URL=burl, PORT=str(P["wrongkey"]),
                                               SEAL_PRIVATE_KEY=other["SEAL_PRIVATE_KEY"],
                                               SETTLEMENT_TOKEN=TOKEN,
-                                              OUTBOX_DIR=os.path.join(WORK, "outbox-wrong"), **web))
+                                              OUTBOX_DIR=os.path.join(WORK, "outbox-wrong"), **web, **ca))
     for app in ("accounts", "payments", "transfers"):
         exe = {"accounts": "account-app", "payments": "payment-app", "transfers": "transfer-app"}[app]
-        launch(app, exe, dict(BROKER_URL=burl, PORT=str(P[app]), APP_TOKEN=APP_TOKEN, **web))
+        launch(app, exe, dict(BROKER_URL=burl, PORT=str(P[app]), APP_TOKEN=APP_TOKEN, **web, **ca))
     launch("money", "money-app", dict(
-        BROKER_URL=burl, PORT=str(P["money"]), APP_TOKEN=APP_TOKEN, **web,
+        BROKER_URL=burl, PORT=str(P["money"]), APP_TOKEN=APP_TOKEN, **web, **ca,
         PAYMENTS_INTERNAL_URL=f"http://127.0.0.1:{P['payments']}",
         TRANSFERS_INTERNAL_URL=f"http://127.0.0.1:{P['transfers']}",
         ACCOUNTS_INTERNAL_URL=f"http://127.0.0.1:{P['accounts']}",
         SETTLEMENT_INTERNAL_URL=f"http://127.0.0.1:{P['settlement']}"))
-    for app in ("settlement", "wrongkey", "accounts", "payments", "transfers", "money"):
+    launch("othercak", "payment-app", dict(BROKER_URL=burl, PORT=str(P["othercak"]), APP_TOKEN=APP_TOKEN,
+                                           BROKER_CA=os.path.join(WORK, "other-certs", "ca.crt"), **web))
+    for app in ("settlement", "wrongkey", "accounts", "payments", "transfers", "money", "othercak"):
         check(f"{app} app starts", wait_up(P[app]))
     return outbox, keys
 
@@ -911,6 +930,64 @@ def access_tests(R):
     check("recording it again shows why it can't change", s == 200 and "already completed" in page, page[-300:])
 
 
+def tls_tests():
+    start("TLS")
+    # The Broker only speaks HTTPS.
+    try:
+        c = http.client.HTTPConnection("127.0.0.1", P["broker"], timeout=10)
+        c.request("GET", "/health")
+        plain = c.getresponse().status
+    except (OSError, http.client.HTTPException) as e:
+        plain = type(e).__name__
+    check("plain HTTP to the Broker gets no answer", plain != 200, str(plain))
+    # Its certificate is only trusted through our CA.
+    try:
+        c = http.client.HTTPSConnection("127.0.0.1", P["broker"], timeout=10,
+                                        context=ssl.create_default_context())
+        c.request("GET", "/health")
+        public = c.getresponse().status
+    except ssl.SSLCertVerificationError:
+        public = "verify failed"
+    check("the Broker's certificate isn't trusted without our CA", public == "verify failed", str(public))
+    ours = ssl.create_default_context(cafile=os.path.join(CERTS, "ca.crt"))
+    try:
+        with socket.create_connection(("127.0.0.1", P["broker"]), timeout=10) as raw:
+            with ours.wrap_socket(raw, server_hostname="evil.example"):
+                wrong_name = "connected"
+    except ssl.SSLCertVerificationError:
+        wrong_name = "verify failed"
+    check("nor under a name it doesn't carry", wrong_name == "verify failed", wrong_name)
+    s, js, _, _ = req(P["othercak"], "GET", "/status")
+    check("an app that trusts another CA can't reach the Broker",
+          s == 200 and js["broker"]["reachable"] is False and "certificate" in (js["broker"]["error"] or "").lower(),
+          str(js and js["broker"]))
+    s, js, _, _ = req(P["payments"], "GET", "/status")
+    check("the apps reach it over HTTPS", s == 200 and js["broker"]["reachable"]
+          and js["broker"]["url"].startswith("https://"), str(js and js["broker"]))
+    # Postgres: the Broker's connections are TLS, and plain ones are refused.
+    rows = psql("SELECT s.ssl FROM pg_stat_ssl s JOIN pg_stat_activity a USING (pid) "
+                "WHERE a.client_addr IS NOT NULL AND a.datname = 'payments'").split()
+    check("every Broker connection to Postgres uses TLS", rows and all(r == "t" for r in rows), str(rows))
+    out = subprocess.run(["docker", "exec", "-e", "PGPASSWORD=regress", DB_CONTAINER, "psql",
+                          "host=127.0.0.1 user=payments dbname=payments sslmode=disable", "-tAc", "SELECT 1"],
+                         capture_output=True, text=True, encoding="utf-8")
+    check("Postgres refuses a connection without TLS", out.returncode != 0 and "no encryption" in out.stderr,
+          out.stderr.strip()[:160])
+    out = subprocess.run(["docker", "exec", "-e", "PGPASSWORD=regress", DB_CONTAINER, "psql",
+                          "host=127.0.0.1 user=payments dbname=payments sslmode=require", "-tAc",
+                          "SELECT version FROM pg_stat_ssl WHERE pid = pg_backend_pid()"],
+                         capture_output=True, text=True, encoding="utf-8")
+    check("and takes one with TLS 1.2 or newer", out.returncode == 0 and out.stdout.strip() in ("TLSv1.2", "TLSv1.3"),
+          out.stdout.strip() or out.stderr.strip()[:160])
+    # A web app told to use HTTPS without a CA won't start.
+    e = dict(os.environ, BROKER_URL=f"https://127.0.0.1:{P['broker']}", PORT="13199", APP_TOKEN=APP_TOKEN,
+             WEB_PASSWORD="x" * 20)
+    e.pop("BROKER_CA", None)
+    out = subprocess.run([os.path.join(BIN, "payment-app" + EXE)], env=e, capture_output=True, text=True, timeout=30)
+    check("an app with an https Broker URL but no BROKER_CA refuses to start",
+          out.returncode != 0 and "BROKER_CA" in (out.stdout + out.stderr), (out.stdout + out.stderr)[-200:])
+
+
 def web_tests(R):
     start("Web apps")
     s, _, page, _ = req(P["accounts"], "GET", "/")
@@ -1003,21 +1080,29 @@ def leak_tests(outbox):
 
 
 def start_db():
+    # Postgres with TLS, started the way Compose and Kubernetes start it.
+    pg = os.path.join(REPO, "k8s", "postgres")
     subprocess.run(["docker", "run", "-d", "--rm", "--name", DB_CONTAINER, "-e", "POSTGRES_USER=payments",
                     "-e", "POSTGRES_PASSWORD=regress", "-e", "POSTGRES_DB=payments",
-                    "-p", f"{DB_PORT}:5432", "postgres:16"], check=True, stdout=subprocess.DEVNULL)
+                    "-v", f"{os.path.join(CERTS, 'db.crt')}:/certs/db.crt:ro",
+                    "-v", f"{os.path.join(CERTS, 'db.key')}:/certs/db.key:ro",
+                    "-v", f"{pg}:/etc/postgresql-custom:ro",
+                    "--entrypoint", "sh",
+                    "-p", f"{DB_PORT}:5432", "postgres:16", "/etc/postgresql-custom/start-postgres.sh"],
+                   check=True, stdout=subprocess.DEVNULL)
     for _ in range(60):
-        # Query over TCP: the image restarts once during its first start, and only
-        # listens on TCP after that.
-        if subprocess.run(["docker", "exec", DB_CONTAINER, "psql", "-U", "payments", "-h", "127.0.0.1",
-                           "payments", "-tAc", "SELECT 1"], capture_output=True).returncode == 0:
+        # Query over TCP (with TLS and the password: that's all pg_hba.conf allows): the
+        # image restarts once during its first start, and only listens on TCP after that.
+        if subprocess.run(["docker", "exec", "-e", "PGPASSWORD=regress", DB_CONTAINER, "psql",
+                           "host=127.0.0.1 user=payments dbname=payments sslmode=require",
+                           "-tAc", "SELECT 1"], capture_output=True).returncode == 0:
             return
         time.sleep(1)
     raise RuntimeError("Postgres didn't start")
 
 
 def main():
-    global WORK
+    global WORK, CERTS, DB_URL
     ap = argparse.ArgumentParser(description="End-to-end regression test for the payment system.")
     ap.add_argument("--keep", action="store_true", help="keep logs, keys and outbox files")
     ap.add_argument("--no-build", action="store_true", help="don't run cargo build first")
@@ -1026,6 +1111,12 @@ def main():
         print("building...", flush=True)
         subprocess.run(["cargo", "build", "--workspace", "--locked", "--quiet"], cwd=REPO, check=True)
     WORK = tempfile.mkdtemp(prefix="paysys-regression-")
+    CERTS = os.path.join(WORK, "certs")
+    certgen(CERTS)
+    certgen(os.path.join(WORK, "other-certs"))  # a second CA, which must not be trusted
+    ca_url = urllib.parse.quote(os.path.join(CERTS, "ca.crt").replace(os.sep, "/"), safe="/:")
+    DB_URL = (f"postgres://payments:regress@localhost:{DB_PORT}/payments"
+              f"?sslmode=verify-full&sslrootcert={ca_url}")
     print(f"starting Postgres ({DB_CONTAINER}) on port {DB_PORT}...", flush=True)
     start_db()
     try:
@@ -1035,6 +1126,7 @@ def main():
         settlement_file_tests(R, I, outbox)
         settlement_api_tests(R)
         access_tests(R)
+        tls_tests()
         web_tests(R)
         leak_tests(outbox)
     except Exception as e:  # report and stop, don't hang

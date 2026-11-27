@@ -82,15 +82,48 @@ pub fn bearer_token(headers: &axum::http::HeaderMap) -> &str {
         .unwrap_or("")
 }
 
+/// Choose rustls' crypto (ring) for the whole process. Safe to call more than once.
+pub fn install_crypto() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
 /// Serve `router` on 0.0.0.0:`port` (all interfaces, so it's reachable from outside the
 /// container) until Ctrl+C or SIGTERM, letting in-flight requests finish.
+///
+/// With `TLS_CERT` and `TLS_KEY` (PEM file paths, from `settlement-app certgen`) it
+/// serves HTTPS only; the Broker always runs this way outside `cargo run`.
 pub async fn serve(router: Router, port: u16) -> anyhow::Result<()> {
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
-    let listener = tokio::net::TcpListener::bind(addr).await?;
-    tracing::info!("listening on http://{addr}");
-    axum::serve(listener, router.layer(TraceLayer::new_for_http()))
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    let app = router.layer(TraceLayer::new_for_http());
+    match (env::var("TLS_CERT"), env::var("TLS_KEY")) {
+        (Ok(cert), Ok(key)) => {
+            install_crypto();
+            let config = axum_server::tls_rustls::RustlsConfig::from_pem_file(&cert, &key)
+                .await
+                .map_err(|e| anyhow::anyhow!("can't load TLS_CERT {cert} / TLS_KEY {key}: {e}"))?;
+            let handle = axum_server::Handle::<SocketAddr>::new();
+            tokio::spawn({
+                let handle = handle.clone();
+                async move {
+                    shutdown_signal().await;
+                    handle.graceful_shutdown(Some(std::time::Duration::from_secs(10)));
+                }
+            });
+            tracing::info!("listening on https://{addr}");
+            axum_server::bind_rustls(addr, config)
+                .handle(handle)
+                .serve(app.into_make_service())
+                .await?;
+        }
+        (Err(_), Err(_)) => {
+            let listener = tokio::net::TcpListener::bind(addr).await?;
+            tracing::info!("listening on http://{addr}");
+            axum::serve(listener, app)
+                .with_graceful_shutdown(shutdown_signal())
+                .await?;
+        }
+        _ => anyhow::bail!("set both TLS_CERT and TLS_KEY, or neither"),
+    }
     Ok(())
 }
 

@@ -31,16 +31,18 @@ spec:
           imagePullPolicy: Never
           env:
             - name: BROKER_URL
-              value: http://broker:8080
+              value: https://broker:8080
+            - name: BROKER_CA
+              value: /certs/ca.crt
             # Links the browser follows (through the Ingress)...
             - name: PAYMENTS_URL
-              value: http://payments.localhost
+              value: https://payments.localhost
             - name: TRANSFERS_URL
-              value: http://transfers.localhost
+              value: https://transfers.localhost
             - name: ACCOUNTS_URL
-              value: http://accounts.localhost
+              value: https://accounts.localhost
             - name: SETTLEMENT_URL
-              value: http://settlement.localhost
+              value: https://settlement.localhost
             # ...and where the hub checks each app is up (inside the cluster).
             - name: PAYMENTS_INTERNAL_URL
               value: http://payment-app:3000
@@ -60,6 +62,11 @@ spec:
           ports:
             - name: http
               containerPort: 3000
+          volumeMounts:
+            # The private CA, to check the Broker's certificate.
+            - name: internal-ca
+              mountPath: /certs
+              readOnly: true
           readinessProbe:
             httpGet: { path: /health, port: http }
             periodSeconds: 10
@@ -68,3 +75,7 @@ spec:
             periodSeconds: 20
           resources:
             requests: { cpu: 50m, memory: 32Mi }
+      volumes:
+        - name: internal-ca
+          configMap:
+            name: internal-ca
