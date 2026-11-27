@@ -11,7 +11,9 @@ use zeroize::Zeroizing;
 
 use crate::{
     accounts::{Account, AccountStatus, AccountStatusChange, NewAccount},
-    instructions::{Instruction, InstructionKind, InstructionStatus, NewInstruction, StatusChange},
+    instructions::{
+        Instruction, InstructionKind, InstructionStatus, NewInstruction, NewTransaction,
+    },
     users::{NewUser, PasswordChange, PasswordReset, SignInRequest, SignedIn, User, UserChange},
 };
 
@@ -240,7 +242,8 @@ impl BrokerClient {
         self.send(self.http.get(self.url("/summary"))).await
     }
 
-    /// Newest first. `None` filters mean "any".
+    /// Newest first: one kind's own collection (`/v1/payments`), or with `None` every
+    /// kind (`/v1/transactions`). `None` status means any.
     pub async fn list_instructions(
         &self,
         kind: Option<InstructionKind>,
@@ -248,39 +251,49 @@ impl BrokerClient {
         limit: i64,
     ) -> Result<Vec<Instruction>, BrokerError> {
         // The values are fixed lowercase names and a number, so no escaping is needed.
-        let mut path = format!("/instructions?limit={limit}");
-        if let Some(k) = kind {
-            path.push_str(&format!("&kind={k}"));
-        }
+        let collection = kind.map_or("transactions", InstructionKind::plural);
+        let mut path = format!("/v1/{collection}?limit={limit}");
         if let Some(s) = status {
             path.push_str(&format!("&status={s}"));
         }
         self.send(self.http.get(self.url(&path))).await
     }
 
-    pub async fn get_instruction(&self, id: i64) -> Result<Instruction, BrokerError> {
-        self.send(self.http.get(self.url(&format!("/instructions/{id}"))))
-            .await
+    /// One instruction of `kind`: one of another kind is [`BrokerError::NotFound`].
+    pub async fn get_instruction(
+        &self,
+        kind: InstructionKind,
+        id: i64,
+    ) -> Result<Instruction, BrokerError> {
+        self.send(
+            self.http
+                .get(self.url(&format!("/v1/{}/{id}", kind.plural()))),
+        )
+        .await
     }
 
+    /// Send `new` to its kind's path (`POST /v1/payments`, …).
     pub async fn create_instruction(
         &self,
         new: &NewInstruction,
     ) -> Result<Instruction, BrokerError> {
-        self.send(self.http.post(self.url("/instructions")).json(new))
-            .await
-    }
-
-    pub async fn change_status(
-        &self,
-        id: i64,
-        status: InstructionStatus,
-    ) -> Result<Instruction, BrokerError> {
-        let body = StatusChange { status };
         self.send(
             self.http
-                .patch(self.url(&format!("/instructions/{id}")))
-                .json(&body),
+                .post(self.url(&format!("/v1/{}", new.kind.plural())))
+                .json(&NewTransaction::from(new)),
+        )
+        .await
+    }
+
+    /// Cancel a pending instruction of `kind`.
+    pub async fn cancel_instruction(
+        &self,
+        kind: InstructionKind,
+        id: i64,
+    ) -> Result<Instruction, BrokerError> {
+        self.send(
+            self.http
+                .post(self.url(&format!("/v1/{}/{id}/cancel", kind.plural()))),
         )
         .await
     }

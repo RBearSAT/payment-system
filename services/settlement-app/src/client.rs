@@ -78,7 +78,7 @@ impl SettlementClient {
     pub async fn submitted(&self) -> Result<Vec<Instruction>, BrokerError> {
         self.send(
             self.http
-                .get(self.url("/instructions?status=submitted&limit=200")),
+                .get(self.url("/v1/transactions?status=submitted&limit=200")),
         )
         .await
     }
@@ -91,7 +91,7 @@ impl SettlementClient {
     ) -> Result<Instruction, BrokerError> {
         self.send(
             self.http
-                .patch(self.url(&format!("/instructions/{id}")))
+                .post(self.url(&format!("/v1/transactions/{id}/result")))
                 .json(&StatusChange { status }),
         )
         .await

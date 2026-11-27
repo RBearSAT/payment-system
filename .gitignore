@@ -8,3 +8,4 @@ k8s/users-keys.env
 .idea/
 certs/
 k8s/certs/
+__pycache__/

@@ -96,15 +96,19 @@ Every instruction moves money from a **debtor** account (money comes from) to a
 # The Broker speaks HTTPS with a certificate from our own CA (see TLS below), and every
 # call needs a token: APP_TOKEN as a web app, SETTLEMENT_TOKEN as the Settlement app.
 B=https://localhost:8080; CA="--cacert certs/ca.crt"; APP="authorization: Bearer $APP_TOKEN"
-# Create
-curl $CA -X POST $B/instructions -H "$APP" -H 'content-type: application/json' -d '{
-  "kind": "payment", "amount_minor": 12550, "currency": "USD",
+# Each kind has its own path: /v1/payments, /v1/transfers, /v1/disbursements.
+# Create (the path is the kind: a body that names one is refused)
+curl $CA -X POST $B/v1/payments -H "$APP" -H 'content-type: application/json' -d '{
+  "amount_minor": 12550, "currency": "USD",
   "debtor_account": "ACC-00001001", "creditor_account": "ACC-00001002", "reference": "Invoice 42"
 }'
-# List (newest first; all filters optional)
-curl $CA -H "$APP" "$B/instructions?kind=payment&status=pending&limit=20"
+# List one kind (newest first; filters optional), or every kind at /v1/transactions
+curl $CA -H "$APP" "$B/v1/payments?status=pending&limit=20"
+curl $CA -H "$APP" "$B/v1/transactions?kind=transfer"
+# Cancel a pending one at its own kind's path (a payment's ID under /v1/transfers is 404)
+curl $CA -X POST $B/v1/payments/1/cancel -H "$APP"
 # Once Settlement has written its file: record the bank's answer (Settlement token only)
-curl $CA -X PATCH $B/instructions/1 -H "authorization: Bearer $SETTLEMENT_TOKEN" \
+curl $CA -X POST $B/v1/transactions/1/result -H "authorization: Bearer $SETTLEMENT_TOKEN" \
   -H 'content-type: application/json' -d '{"status": "completed"}'
 ```
 
@@ -563,10 +567,13 @@ Without the right one: 401 (none or unknown) or 403 (the other token).
 | GET | `/health` | none | Process is up (liveness and readiness probes) |
 | GET | `/health/db` | none | 200 if the database answers, 503 if not |
 | GET | `/status` | either | Broker identity plus a live database check (JSON; always 200; the database error is only its kind, the details are in the Broker's log) |
-| POST | `/instructions` | app | Create an instruction (body above); 201 |
-| GET | `/instructions` | app, settlement | List, newest first. Optional `?kind=`, `?status=`, `?limit=` (1–200, default 50) |
-| GET | `/instructions/{id}` | app, settlement | Fetch one |
-| PATCH | `/instructions/{id}` | app: cancel; settlement: results | `{"status": "cancelled"}` from `pending`; `"completed"` / `"failed"` from `submitted` |
+| POST | `/v1/{type}` | app | Create one of that type (`payments`, `transfers` or `disbursements`; body above, no `kind`); 201 |
+| GET | `/v1/{type}` | app, settlement | That type only, newest first. Optional `?status=`, `?limit=` (1–200, default 50) |
+| GET | `/v1/{type}/{id}` | app, settlement | Fetch one; 404 if it's another type |
+| POST | `/v1/{type}/{id}/cancel` | app | Cancel a pending one; 404 if it's another type |
+| GET | `/v1/transactions` | app, settlement | Every type, newest first. Optional `?kind=`, `?status=`, `?limit=` |
+| GET | `/v1/transactions/{id}` | app, settlement | Fetch one, whatever its type |
+| POST | `/v1/transactions/{id}/result` | settlement | `{"status": "completed"}` or `"failed"`, for a `submitted` one |
 | POST | `/accounts` | app | Open an account `{"name", "currency", "details": {"kind", …}}`; 201, or 409 if it's already open |
 | GET | `/accounts` | app | List, newest first. Optional `?status=`, `?limit=` (1–200, default 50) |
 | GET | `/accounts/{id}` | app | Fetch one |

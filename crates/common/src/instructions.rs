@@ -44,6 +44,15 @@ impl InstructionKind {
             Self::Disbursement => "disbursement",
         }
     }
+
+    /// The plural naming its own collection in the Broker's API: `/v1/payments`.
+    pub fn plural(self) -> &'static str {
+        match self {
+            Self::Payment => "payments",
+            Self::Transfer => "transfers",
+            Self::Disbursement => "disbursements",
+        }
+    }
 }
 
 /// Lifecycle:
@@ -206,7 +215,8 @@ pub struct Instruction {
     pub updated_at: DateTime<Utc>,
 }
 
-/// Body of `POST /instructions`.
+/// An instruction to create, kind included. It travels as a [`NewTransaction`] to its
+/// kind's own path (`POST /v1/payments`, …), which supplies the kind.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NewInstruction {
     pub kind: InstructionKind,
@@ -253,6 +263,45 @@ impl NewInstruction {
     }
 }
 
+/// Body of `POST /v1/{payments|transfers|disbursements}`. There's no `kind`: the path is
+/// the kind, and a body that names one anyway is refused rather than quietly ignored.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NewTransaction {
+    pub amount_minor: i64,
+    pub currency: String,
+    pub debtor_account: String,
+    pub creditor_account: String,
+    #[serde(default)]
+    pub reference: String,
+}
+
+impl NewTransaction {
+    /// The instruction this body asks for, sent to `kind`'s path.
+    pub fn of_kind(self, kind: InstructionKind) -> NewInstruction {
+        NewInstruction {
+            kind,
+            amount_minor: self.amount_minor,
+            currency: self.currency,
+            debtor_account: self.debtor_account,
+            creditor_account: self.creditor_account,
+            reference: self.reference,
+        }
+    }
+}
+
+impl From<&NewInstruction> for NewTransaction {
+    fn from(n: &NewInstruction) -> Self {
+        Self {
+            amount_minor: n.amount_minor,
+            currency: n.currency.clone(),
+            debtor_account: n.debtor_account.clone(),
+            creditor_account: n.creditor_account.clone(),
+            reference: n.reference.clone(),
+        }
+    }
+}
+
 /// An account reference must be 1–64 characters.
 pub(crate) fn check_account(field: &str, value: &str) -> Result<(), String> {
     if value.is_empty() {
@@ -274,7 +323,8 @@ pub(crate) fn check_currency(currency: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Body of `PATCH /instructions/{id}`.
+/// Body of `POST /v1/transactions/{id}/result`: the bank's answer, `completed` or
+/// `failed` (the Settlement app only).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StatusChange {
     pub status: InstructionStatus,
@@ -366,5 +416,31 @@ mod tests {
             assert_eq!(s.as_str().parse::<InstructionStatus>().unwrap(), s);
         }
         assert!("refund".parse::<InstructionKind>().is_err());
+    }
+
+    #[test]
+    fn plurals_are_distinct_paths() {
+        let plurals: Vec<_> = InstructionKind::ALL.iter().map(|k| k.plural()).collect();
+        assert_eq!(plurals, ["payments", "transfers", "disbursements"]);
+    }
+
+    #[test]
+    fn typed_body_takes_its_kind_from_the_path() {
+        let body: NewTransaction = serde_json::from_str(
+            r#"{"amount_minor": 5, "currency": "USD", "debtor_account": "A", "creditor_account": "B"}"#,
+        )
+        .unwrap();
+        let n = body.of_kind(InstructionKind::Transfer);
+        assert_eq!(n.kind, InstructionKind::Transfer);
+        assert_eq!(n.reference, "");
+        assert_eq!(NewTransaction::from(&n).amount_minor, 5);
+    }
+
+    #[test]
+    fn typed_body_refuses_a_kind() {
+        let r = serde_json::from_str::<NewTransaction>(
+            r#"{"kind": "payment", "amount_minor": 5, "currency": "USD", "debtor_account": "A", "creditor_account": "B"}"#,
+        );
+        assert!(r.is_err());
     }
 }

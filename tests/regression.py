@@ -142,15 +142,21 @@ def open_acct(name, details, currency=None):
 
 
 def instr(kind, amount, cur, d, c, ref="regression"):
-    return broker("POST", "/instructions", {"kind": kind, "amount_minor": amount, "currency": cur,
-                                             "debtor_account": d, "creditor_account": c,
-                                             "reference": ref})
+    """Create one at its kind's own path (`/v1/payments`, ...)."""
+    return broker("POST", f"/v1/{kind}s", {"amount_minor": amount, "currency": cur,
+                                           "debtor_account": d, "creditor_account": c,
+                                           "reference": ref})
 
 
 def set_status(iid, status):
-    """Cancel as a web app; record a bank result (completed / failed) as the Settlement app."""
-    return broker("PATCH", f"/instructions/{iid}", {"status": status},
-                  auth=status in ("completed", "failed"))
+    """Cancel at the instruction's own path as a web app; anything else goes to the bank-result
+    endpoint as the Settlement app (only completed / failed are accepted there)."""
+    if status == "cancelled":
+        s, js, text, loc = broker("GET", f"/v1/transactions/{iid}")
+        if s != 200:
+            return s, js, text, loc
+        return broker("POST", f"/v1/{js['kind']}s/{iid}/cancel")
+    return broker("POST", f"/v1/transactions/{iid}/result", {"status": status}, auth=True)
 
 
 def acct_status(aid, status):
@@ -599,10 +605,14 @@ def instruction_tests(A):
     bad("closed creditor", "payment", 100, "GBP", R["Oliver Smith"], R["Close Me UK"], "closed")
     bad("reference over 140 characters", "payment", 100, "USD", R["Jane Doe"], R["Acme Supplies"], ref="r" * 141)
     bad("currency with a digit", "payment", 100, "US1", R["Jane Doe"], R["Acme Supplies"])
-    s, _, text, _ = broker("POST", "/instructions", {"kind": "refund", "amount_minor": 1, "currency": "USD",
-                                                     "debtor_account": R["Jane Doe"],
-                                                     "creditor_account": R["Acme Supplies"]})
-    check("refuse unknown kind (400)", s == 400, text[:120])
+    s, _, text, _ = broker("POST", "/v1/refunds", {"amount_minor": 1, "currency": "USD",
+                                                   "debtor_account": R["Jane Doe"],
+                                                   "creditor_account": R["Acme Supplies"]})
+    check("no path for an unknown kind (404)", s == 404, f"{s} {text[:120]}")
+    s, _, text, _ = broker("POST", "/v1/payments", {"kind": "transfer", "amount_minor": 1, "currency": "USD",
+                                                    "debtor_account": R["Jane Doe"],
+                                                    "creditor_account": R["Acme Supplies"]})
+    check("a body naming a kind is refused (400)", s == 400, f"{s} {text[:120]}")
 
     start("Instructions: lifecycle before settlement")
     iid = I["ach"][0]["id"]
@@ -623,12 +633,37 @@ def instruction_tests(A):
     check("cancelled -> cancelled refused (409)", s3 == 409)
     s, _, _, _ = set_status(999999, "cancelled")
     check("unknown instruction (404)", s == 404)
-    s, js, _, _ = broker("GET", "/instructions?kind=payment&status=cancelled")
+    s, js, _, _ = broker("GET", "/v1/transactions?kind=payment&status=cancelled")
     check("list filtered by kind and status", s == 200 and len(js) == 1 and js[0]["reference"] == "to cancel")
-    s, js, _, _ = broker("GET", "/instructions?limit=2")
+    s, js, _, _ = broker("GET", "/v1/payments?status=cancelled")
+    check("a type's own list, filtered by status", s == 200 and len(js) == 1 and js[0]["reference"] == "to cancel")
+    s, js, _, _ = broker("GET", "/v1/transfers?limit=200")
+    check("a type's list holds only that type", s == 200 and js and all(i["kind"] == "transfer" for i in js),
+          str(s))
+    s, _, _, _ = broker("GET", "/v1/payments?kind=transfer")
+    check("a kind parameter on a type's path is refused (400)", s == 400, str(s))
+    s, js, _, _ = broker("GET", "/v1/transactions?limit=2")
     check("list limit", s == 200 and len(js) == 2)
-    s, _, _, _ = broker("GET", "/instructions?limit=0")
+    s, _, _, _ = broker("GET", "/v1/transactions?limit=0")
     check("list limit 0 refused (400)", s == 400)
+    s, _, _, _ = broker("GET", "/v1/payments?limit=0")
+    check("... on a type's path too (400)", s == 400)
+
+    start("Transactions: each type's path sees only that type")
+    s, pay, _, _ = instr("payment", 444, "USD", R["Jane Doe"], R["Acme Supplies"], "typed-paths")
+    pid = pay["id"]
+    check("fetch at its own path", broker("GET", f"/v1/payments/{pid}")[0] == 200)
+    s, _, _, _ = broker("GET", f"/v1/transfers/{pid}")
+    check("a payment isn't found under /v1/transfers (404)", s == 404, str(s))
+    s, _, _, _ = broker("GET", f"/v1/disbursements/{pid}")
+    check("... nor under /v1/disbursements (404)", s == 404, str(s))
+    s, _, _, _ = broker("POST", f"/v1/transfers/{pid}/cancel")
+    check("and can't be cancelled there (404)", s == 404, str(s))
+    check("... so it's still pending", broker("GET", f"/v1/transactions/{pid}")[1]["status"] == "pending")
+    s, js, _, _ = broker("POST", f"/v1/payments/{pid}/cancel")
+    check("cancelled at its own path", s == 200 and js["status"] == "cancelled", str(s))
+    s, _, _, _ = broker("POST", f"/v1/transactions/{pid}/result", {"status": "cancelled"}, auth=True)
+    check("the bank-result endpoint doesn't cancel (400)", s == 400, str(s))
     return R, I
 
 
@@ -651,7 +686,7 @@ def settlement_api_tests(R):
     check("right token (200), with key id and pending counts",
           s == 200 and re.fullmatch(r"[0-9a-f]{16}", js["seal_key_id"])
           and {"rail": "card", "count": 1} in js["pending"], text[:200])
-    set_status([i for i in broker("GET", "/instructions?status=pending")[1] if i["reference"] == "pending-count"][0]["id"],
+    set_status([i for i in broker("GET", "/v1/transactions?status=pending")[1] if i["reference"] == "pending-count"][0]["id"],
                "cancelled")
 
     start("Settlement API: batch rules")
@@ -667,7 +702,7 @@ def settlement_api_tests(R):
     check("claim carries sealed numbers only (no plain text)",
           not any(p in text for p in PLAIN) and len(base64.b64decode(item["debtor"]["number_sealed"])) > 41)
     claimed_id = item["instruction"]["id"]
-    s, ins, _, _ = broker("GET", f"/instructions/{claimed_id}")
+    s, ins, _, _ = broker("GET", f"/v1/transactions/{claimed_id}")
     check("claimed instruction is submitted, in the batch",
           ins["status"] == "submitted" and ins["batch_id"] == batch["id"])
     s, _, text, _ = set_status(claimed_id, "completed")
@@ -689,9 +724,9 @@ def settlement_api_tests(R):
     check("written twice refused (409)", s == 409)
     s, _, _, _ = broker("POST", f"/settlement/batches/{bid}/release", {"error": "late"}, auth=True)
     check("release after written refused (409)", s == 409)
-    s, _, text, _ = broker("PATCH", f"/instructions/{claimed_id}", {"status": "completed"})
+    s, _, text, _ = broker("POST", f"/v1/transactions/{claimed_id}/result", {"status": "completed"})
     check("a web app can't record a bank result (403)", s == 403 and "Settlement app" in text, f"{s} {text[:120]}")
-    s, _, _, _ = broker("PATCH", f"/instructions/{claimed_id}", {"status": "completed"}, anon=True)
+    s, _, _, _ = broker("POST", f"/v1/transactions/{claimed_id}/result", {"status": "completed"}, anon=True)
     check("nor can a caller without a token (401)", s == 401)
     s, js, _, _ = set_status(claimed_id, "completed")
     check("complete once written (Settlement token)", s == 200 and js["status"] == "completed")
@@ -703,7 +738,7 @@ def settlement_api_tests(R):
     bid2 = js["batch"]["id"]
     s, js, _, _ = broker("POST", f"/settlement/batches/{bid2}/release", {"error": "test release"}, auth=True)
     check("release", s == 200 and js["status"] == "released")
-    s, ins, _, _ = broker("GET", f"/instructions/{other}")
+    s, ins, _, _ = broker("GET", f"/v1/transactions/{other}")
     check("released instruction is pending again, out of the batch",
           ins["status"] == "pending" and ins["batch_id"] is None)
     s, _, _, _ = broker("POST", f"/settlement/batches/{bid2}/written",
@@ -732,9 +767,9 @@ def settlement_api_tests(R):
     for c in out:
         if c["batch"]:
             broker("POST", f"/settlement/batches/{c['batch']['id']}/release", {"error": "race test"}, auth=True)
-    s, js, _, _ = broker("GET", "/instructions?status=submitted")
+    s, js, _, _ = broker("GET", "/v1/transactions?status=submitted")
     check("after releasing, nothing is left submitted", s == 200 and js == [])
-    race = [i for i in broker("GET", "/instructions?status=pending&limit=200")[1] if i["reference"].startswith("race-")]
+    race = [i for i in broker("GET", "/v1/transactions?status=pending&limit=200")[1] if i["reference"].startswith("race-")]
     for i in race:
         set_status(i["id"], "cancelled")
 
@@ -788,7 +823,7 @@ def settlement_file_tests(R, I, outbox):
     check("ACH file written, frozen-account instruction left out",
           "written" in q and q.get("skipped") == "1", str(q))
     ach_batch = int(q["written"])
-    s, ins, _, _ = broker("GET", f"/instructions/{sk['id']}")
+    s, ins, _, _ = broker("GET", f"/v1/transactions/{sk['id']}")
     check("left-out instruction is still pending", ins["status"] == "pending" and ins["batch_id"] is None)
     acct_status(sam, "active")
     s, q = write_file("ach")
@@ -901,20 +936,20 @@ def settlement_file_tests(R, I, outbox):
               b["status"] == "released" and t1["account_ref"] in (b["error"] or "")
               and not any(p in (b["error"] or "") for p in PLAIN), b["error"])
         check("no file left in the outbox for it", outbox_file(outbox, "card", b["id"])[0] is None)
-    s, ins, _, _ = broker("GET", f"/instructions/{tj['id']}")
+    s, ins, _, _ = broker("GET", f"/v1/transactions/{tj['id']}")
     check("its instruction is pending again", ins["status"] == "pending")
     s, _, page, _ = req(P["wrongkey"], "GET", "/")
     check("app with the wrong private key warns on its page",
           "seals account numbers with key" in page and "disabled" in page)
     s, q = write_file("card", port=P["wrongkey"])
     check("wrong-key app can't write a file", "written" not in q, str(q))
-    s, ins, _, _ = broker("GET", f"/instructions/{tj['id']}")
+    s, ins, _, _ = broker("GET", f"/v1/transactions/{tj['id']}")
     check("instruction still pending after the wrong-key attempt", ins["status"] == "pending")
     check("wrong-key outbox stays empty", not any(files for _, _, files in os.walk(os.path.join(WORK, "outbox-wrong"))))
     set_status(tj["id"], "cancelled")
 
     start("Instructions: lifecycle after settlement")
-    sub = broker("GET", "/instructions?status=submitted&limit=200")[1]
+    sub = broker("GET", "/v1/transactions?status=submitted&limit=200")[1]
     check("everything settled is submitted", len(sub) >= 12, str(len(sub)))
     for n, i in enumerate(sub):
         want = "failed" if n % 3 == 0 else "completed"
@@ -932,12 +967,13 @@ def settlement_file_tests(R, I, outbox):
 
 def access_tests(R):
     start("Broker: who may call what")
-    for path in ("/instructions", "/instructions/1", "/accounts", "/accounts/1", "/summary"):
+    for path in ("/v1/transactions", "/v1/transactions/1", "/v1/payments", "/v1/payments/1",
+                 "/accounts", "/accounts/1", "/summary"):
         s, _, _, _ = broker("GET", path, anon=True)
         check(f"GET {path} without a token (401)", s == 401, str(s))
-    s, _, _, _ = broker("GET", "/instructions", token="x" * 44)
+    s, _, _, _ = broker("GET", "/v1/transactions", token="x" * 44)
     check("an unknown token (401)", s == 401)
-    s, _, _, _ = req(P["broker"], "GET", "/instructions", headers={"authorization": f"Bearer{APP_TOKEN}"})
+    s, _, _, _ = req(P["broker"], "GET", "/v1/transactions", headers={"authorization": f"Bearer{APP_TOKEN}"})
     check("'Bearer' without a space (401)", s == 401)
     for path in ("/health", "/health/db"):
         check(f"{path} stays open", broker("GET", path, anon=True)[0] == 200)
@@ -957,17 +993,17 @@ def access_tests(R):
     check("the Settlement token can't list accounts (403)", s == 403)
     s, _, _, _ = broker("GET", "/summary", auth=True)
     check("the Settlement token can't read the summary (403)", s == 403)
-    s, _, _, _ = broker("POST", "/instructions", {"kind": "payment", "amount_minor": 5, "currency": "USD",
+    s, _, _, _ = broker("POST", "/v1/payments", {"amount_minor": 5, "currency": "USD",
                                                    "debtor_account": R["Jane Doe"],
                                                    "creditor_account": R["Acme Supplies"],
                                                    "reference": "as-settlement"}, auth=True)
     check("the Settlement token can't create instructions (403)", s == 403)
     s, pend, _, _ = instr("payment", 77, "USD", R["Jane Doe"], R["Acme Supplies"], "access-cancel")
-    s, _, _, _ = broker("PATCH", f"/instructions/{pend['id']}", {"status": "cancelled"}, auth=True)
+    s, _, _, _ = broker("POST", f"/v1/payments/{pend['id']}/cancel", auth=True)
     check("the Settlement token can't cancel (403)", s == 403)
-    s, js, _, _ = broker("GET", f"/instructions/{pend['id']}", auth=True)
+    s, js, _, _ = broker("GET", f"/v1/transactions/{pend['id']}", auth=True)
     check("but can read instructions", s == 200 and js["status"] == "pending")
-    s, _, _, _ = broker("PATCH", f"/instructions/{pend['id']}", {"status": "cancelled"}, anon=True)
+    s, _, _, _ = broker("POST", f"/v1/payments/{pend['id']}/cancel", anon=True)
     check("cancel without a token (401)", s == 401)
     check("cancel with the web apps' token", set_status(pend["id"], "cancelled")[0] == 200)
 
@@ -1004,7 +1040,7 @@ def access_tests(R):
     start("Web apps: cross-site forms")
     pay = {"amount": "1.00", "currency": "USD", "debtor_account": R["Jane Doe"],
            "creditor_account": R["Acme Supplies"], "reference": "csrf"}
-    before = len(broker("GET", "/instructions?status=pending&limit=200")[1])
+    before = len(broker("GET", "/v1/transactions?status=pending&limit=200")[1])
     for label, h in [("Sec-Fetch-Site: cross-site", {"sec-fetch-site": "cross-site"}),
                      ("Sec-Fetch-Site: same-site (another app)", {"sec-fetch-site": "same-site"}),
                      ("Origin of another site", {"origin": "http://evil.example"}),
@@ -1016,7 +1052,7 @@ def access_tests(R):
     s, _, _, _ = req(P["settlement"], "POST", "/files", form={"rail": "card"},
                      headers={"sec-fetch-site": "cross-site", "authorization": WEB_AUTH})
     check("a cross-site 'write file' is refused (403)", s == 403)
-    after = len(broker("GET", "/instructions?status=pending&limit=200")[1])
+    after = len(broker("GET", "/v1/transactions?status=pending&limit=200")[1])
     check("nothing was created by the refused forms", before == after, f"{before} -> {after}")
     s, _, _, loc = req(P["payments"], "POST", "/payments", form=dict(pay, reference="same-origin"),
                        headers={"sec-fetch-site": "same-origin", "authorization": WEB_AUTH})
@@ -1040,7 +1076,7 @@ def access_tests(R):
           and 'value="failed"' not in page)
     s, _, _, _ = req(P["payments"], "POST", f"/payments/{a['id']}/status", form={"status": "completed"})
     check("Payments can't record a bank result (400), and it isn't recorded",
-          s == 400 and broker("GET", f"/instructions/{a['id']}")[1]["status"] == "submitted", str(s))
+          s == 400 and broker("GET", f"/v1/transactions/{a['id']}")[1]["status"] == "submitted", str(s))
     s, _, page, _ = req(P["settlement"], "GET", "/")
     check("Settlement lists it with Complete / Fail",
           s == 200 and f'action="/results/{a["id"]}"' in page and 'value="completed"' in page)
@@ -1051,7 +1087,7 @@ def access_tests(R):
     check("a cross-site bank result is refused (403)", s == 403)
     s, _, _, loc = req(P["settlement"], "POST", f"/results/{a['id']}", form={"status": "completed"})
     check("record Complete via the Settlement page", s == 303 and f"recorded={a['id']}" in loc, f"{s} {loc}")
-    check("it's completed", broker("GET", f"/instructions/{a['id']}")[1]["status"] == "completed")
+    check("it's completed", broker("GET", f"/v1/transactions/{a['id']}")[1]["status"] == "completed")
     s, _, page, _ = req(P["settlement"], "GET", loc)
     check("the page confirms it", f"Instruction #{a['id']} recorded as completed." in page)
     s, _, page, _ = req(P["settlement"], "POST", f"/results/{a['id']}", form={"status": "failed"})
@@ -1210,16 +1246,16 @@ def audit_tests(R):
     check("files written in the Settlement app are logged as alice's", s.isdigit() and int(s) > 0, s)
 
     # The Broker refuses a change that doesn't say who it's for.
-    b = {"kind": "payment", "amount_minor": 100, "currency": "USD", "debtor_account": R["Jane Doe"],
+    b = {"amount_minor": 100, "currency": "USD", "debtor_account": R["Jane Doe"],
          "creditor_account": R["Acme Supplies"], "reference": "nobody"}
     before = psql("SELECT count(*) FROM payment_instructions")
-    s, js, _, _ = broker("POST", "/instructions", b, user=None)
+    s, js, _, _ = broker("POST", "/v1/payments", b, user=None)
     check("a change without X-Acting-User is refused (400)", s == 400 and "X-Acting-User".lower() in str(js).lower(),
           f"{s} {js}")
-    s, _, _, _ = broker("POST", "/instructions", b, user="not a name")
+    s, _, _, _ = broker("POST", "/v1/payments", b, user="not a name")
     check("... and so is one with a garbled name (400)", s == 400, str(s))
     check("... and neither was created", psql("SELECT count(*) FROM payment_instructions") == before)
-    s, js, _, _ = broker("GET", "/instructions?limit=1", user=None)
+    s, js, _, _ = broker("GET", "/v1/transactions?limit=1", user=None)
     check("reading still works without a name", s == 200, str(s))
 
     # The Money hub's Activity page.
@@ -1486,21 +1522,21 @@ def web_tests(R):
                              "creditor_account": R["Acme Supplies"], "reference": "web"})
     check("create a payment via the page", s == 303 and "created=" in loc, loc)
     pid = int(loc.split("created=")[1])
-    js = broker("GET", f"/instructions/{pid}")[1]
+    js = broker("GET", f"/v1/transactions/{pid}")[1]
     check("page amount 12.34 stored as 1234 minor units", js["amount_minor"] == 1234 and js["kind"] == "payment")
     s, _, page, _ = req(P["payments"], "GET", "/?status=pending")
     check("pending row offers Cancel, not Complete", 'value="cancelled"' in page and 'value="completed"' not in page)
     s, _, page, _ = req(P["transfers"], "GET", "/")
     check("Transfers page doesn't show payments", "web" not in re.findall(r"<td[^>]*>([^<]*)</td>", page))
     s, _, _, loc = req(P["transfers"], "POST", f"/transfers/{pid}/status", form={"status": "cancelled"})
-    check("Transfers app can't change a payment", broker("GET", f"/instructions/{pid}")[1]["status"] == "pending",
+    check("Transfers app can't change a payment", broker("GET", f"/v1/transactions/{pid}")[1]["status"] == "pending",
           f"{s} {loc}")
     s, _, _, loc = req(P["payments"], "POST", "/payments",
                        form={"amount": "1.00", "currency": "USD", "debtor_account": R["Jane Doe"],
                              "creditor_account": R["Oliver Smith"], "reference": "web"})
     check("page refuses a cross-border payment", s != 303 or "created=" not in loc)
     req(P["payments"], "POST", f"/payments/{pid}/status", form={"status": "cancelled"})
-    check("cancel via the page", broker("GET", f"/instructions/{pid}")[1]["status"] == "cancelled")
+    check("cancel via the page", broker("GET", f"/v1/transactions/{pid}")[1]["status"] == "cancelled")
     s, _, page, _ = req(P["settlement"], "GET", "/")
     check("Settlement page lists batches without numbers",
           s == 200 and "released" in page and not any(p in page for p in PLAIN))

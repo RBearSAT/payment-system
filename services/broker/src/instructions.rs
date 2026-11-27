@@ -1,14 +1,19 @@
-//! Payment-instruction endpoints:
+//! Transaction endpoints. Each kind of instruction has its own collection, `{type}` being
+//! `payments`, `transfers` or `disbursements`:
 //!
-//! | Method | Path                 | What                                             |
-//! |--------|----------------------|--------------------------------------------------|
-//! | POST   | `/instructions`      | Create one (starts `pending`)                    |
-//! | GET    | `/instructions`      | List, newest first; `?kind=&status=&limit=`      |
-//! | GET    | `/instructions/{id}` | Fetch one                                        |
-//! | PATCH  | `/instructions/{id}` | Cancel a pending one; complete / fail a submitted one |
+//! | Method | Path                              | What                                          |
+//! |--------|-----------------------------------|-----------------------------------------------|
+//! | POST   | `/v1/{type}`                      | Create one (starts `pending`)                 |
+//! | GET    | `/v1/{type}`                      | List that type, newest first; `?status=&limit=` |
+//! | GET    | `/v1/{type}/{id}`                 | Fetch one (404 if it's another type)          |
+//! | POST   | `/v1/{type}/{id}/cancel`          | Cancel a pending one                          |
+//! | GET    | `/v1/transactions`                | Every type, newest first; `?kind=&status=&limit=` |
+//! | GET    | `/v1/transactions/{id}`           | Fetch one, whatever its type                  |
+//! | POST   | `/v1/transactions/{id}/result`    | Record the bank's answer: completed / failed  |
 //!
 //! Who may (see `auth.rs`): the web apps create, list and cancel; the Settlement app
-//! lists, and records the bank's result (completed / failed). Nobody else.
+//! lists, and records the bank's result. Nobody else. Unknown query parameters are
+//! refused (400), so `/v1/payments?kind=transfer` can't quietly mean something else.
 //!
 //! There's deliberately no DELETE: financial records are cancelled, never removed.
 //!
@@ -25,11 +30,11 @@ use axum::{
     },
     http::StatusCode,
     middleware,
-    routing::get,
+    routing::{get, post},
 };
 use chrono::{DateTime, Utc};
 use common::instructions::{
-    Instruction, InstructionKind, InstructionStatus, NewInstruction, StatusChange,
+    Instruction, InstructionKind, InstructionStatus, NewTransaction, StatusChange,
 };
 use serde::Deserialize;
 use sqlx::PgConnection;
@@ -48,9 +53,26 @@ const DEFAULT_LIMIT: i64 = 50;
 const MAX_LIMIT: i64 = 200;
 
 pub fn routes(state: AppState) -> Router<AppState> {
-    Router::new()
-        .route("/instructions", get(list).post(create))
-        .route("/instructions/{id}", get(fetch).patch(change_status))
+    // One set of handlers serves every type: each type's routes carry their kind as an
+    // extension, so `/v1/payments/…` can only ever see or change payments.
+    let mut router = Router::new();
+    for kind in InstructionKind::ALL {
+        let base = format!("/v1/{}", kind.plural());
+        router = router
+            .route(&base, get(list_kind).post(create).layer(Extension(kind)))
+            .route(
+                &format!("{base}/{{id}}"),
+                get(fetch_kind).layer(Extension(kind)),
+            )
+            .route(
+                &format!("{base}/{{id}}/cancel"),
+                post(cancel).layer(Extension(kind)),
+            );
+    }
+    router
+        .route("/v1/transactions", get(list_all))
+        .route("/v1/transactions/{id}", get(fetch_any))
+        .route("/v1/transactions/{id}/result", post(record_result))
         .route_layer(middleware::from_fn_with_state(state, auth::any_caller))
 }
 
@@ -101,13 +123,17 @@ fn body<T>(payload: Result<Json<T>, JsonRejection>) -> Result<T, AppError> {
 
 async fn create(
     State(s): State<AppState>,
+    Extension(kind): Extension<InstructionKind>,
     Extension(caller): Extension<Caller>,
     Extension(actor): Extension<Actor>,
-    payload: Result<Json<NewInstruction>, JsonRejection>,
+    payload: Result<Json<NewTransaction>, JsonRejection>,
 ) -> Result<(StatusCode, Json<Instruction>), AppError> {
     caller.require(Caller::App, "create instructions")?;
     actor.user()?;
-    let new = body(payload)?.normalized().map_err(AppError::BadRequest)?;
+    let new = body(payload)?
+        .of_kind(kind)
+        .normalized()
+        .map_err(AppError::BadRequest)?;
 
     // Check the accounts and insert in one transaction, so the accounts can't change in between.
     let mut tx = s.db.begin().await?;
@@ -162,19 +188,47 @@ async fn create(
     Ok((StatusCode::CREATED, Json(instruction)))
 }
 
+/// `GET /v1/transactions`: every type, optionally one.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ListParams {
     kind: Option<InstructionKind>,
     status: Option<InstructionStatus>,
     limit: Option<i64>,
 }
 
-async fn list(
+/// `GET /v1/{type}`: the path is the kind, so there's no `kind` parameter.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KindListParams {
+    status: Option<InstructionStatus>,
+    limit: Option<i64>,
+}
+
+async fn list_kind(
+    State(s): State<AppState>,
+    Extension(kind): Extension<InstructionKind>,
+    params: Result<Query<KindListParams>, QueryRejection>,
+) -> Result<Json<Vec<Instruction>>, AppError> {
+    let Query(p) = params.map_err(|e| AppError::BadRequest(e.body_text()))?;
+    list(&s, Some(kind), p.status, p.limit).await
+}
+
+async fn list_all(
     State(s): State<AppState>,
     params: Result<Query<ListParams>, QueryRejection>,
 ) -> Result<Json<Vec<Instruction>>, AppError> {
     let Query(p) = params.map_err(|e| AppError::BadRequest(e.body_text()))?;
-    let limit = p.limit.unwrap_or(DEFAULT_LIMIT);
+    list(&s, p.kind, p.status, p.limit).await
+}
+
+async fn list(
+    s: &AppState,
+    kind: Option<InstructionKind>,
+    status: Option<InstructionStatus>,
+    limit: Option<i64>,
+) -> Result<Json<Vec<Instruction>>, AppError> {
+    let limit = limit.unwrap_or(DEFAULT_LIMIT);
     if !(1..=MAX_LIMIT).contains(&limit) {
         return Err(AppError::BadRequest(format!(
             "limit must be between 1 and {MAX_LIMIT}"
@@ -188,8 +242,8 @@ async fn list(
          ORDER BY id DESC
          LIMIT $3",
     )
-    .bind(p.kind.map(InstructionKind::as_str))
-    .bind(p.status.map(InstructionStatus::as_str))
+    .bind(kind.map(InstructionKind::as_str))
+    .bind(status.map(InstructionStatus::as_str))
     .bind(limit)
     .fetch_all(&s.db)
     .await?;
@@ -200,7 +254,21 @@ async fn list(
     Ok(Json(instructions))
 }
 
-async fn fetch(
+async fn fetch_kind(
+    State(s): State<AppState>,
+    Extension(kind): Extension<InstructionKind>,
+    Path(id): Path<i64>,
+) -> Result<Json<Instruction>, AppError> {
+    let row =
+        sqlx::query_as::<_, Row>("SELECT * FROM payment_instructions WHERE id = $1 AND kind = $2")
+            .bind(id)
+            .bind(kind.as_str())
+            .fetch_one(&s.db)
+            .await?;
+    Ok(Json(row.into_instruction()?))
+}
+
+async fn fetch_any(
     State(s): State<AppState>,
     Path(id): Path<i64>,
 ) -> Result<Json<Instruction>, AppError> {
@@ -211,35 +279,58 @@ async fn fetch(
     Ok(Json(row.into_instruction()?))
 }
 
-/// Cancel a pending instruction, or record the bank's result (completed / failed) for a
-/// submitted one. `FOR UPDATE` locks the instruction, so two concurrent requests can't
-/// both change it. Accounts aren't re-checked: the money has already moved (or not) by
-/// the time the bank replies.
-async fn change_status(
+/// `POST /v1/{type}/{id}/cancel`: a web app cancels a pending instruction of that type.
+async fn cancel(
+    State(s): State<AppState>,
+    Extension(kind): Extension<InstructionKind>,
+    Extension(caller): Extension<Caller>,
+    Extension(actor): Extension<Actor>,
+    Path(id): Path<i64>,
+) -> Result<Json<Instruction>, AppError> {
+    caller.require(Caller::App, "cancel instructions")?;
+    change_status(&s, &actor, id, Some(kind), InstructionStatus::Cancelled).await
+}
+
+/// `POST /v1/transactions/{id}/result`: the bank's answer (completed / failed) for a
+/// submitted instruction. It arrives where the file went: the Settlement app.
+async fn record_result(
     State(s): State<AppState>,
     Extension(caller): Extension<Caller>,
     Extension(actor): Extension<Actor>,
     Path(id): Path<i64>,
     payload: Result<Json<StatusChange>, JsonRejection>,
 ) -> Result<Json<Instruction>, AppError> {
+    caller.require(Caller::Settlement, "record a bank result")?;
     let next = body(payload)?.status;
-    actor.user()?;
-    match next {
-        InstructionStatus::Submitted | InstructionStatus::Pending => {
-            return Err(AppError::BadRequest(
-                "status can only be changed to cancelled, completed or failed; instructions become submitted when the Settlement app sends their file"
-                    .into(),
-            ));
-        }
-        // The bank's answer arrives where the file went: the Settlement app.
-        InstructionStatus::Completed | InstructionStatus::Failed => {
-            caller.require(Caller::Settlement, "record a bank result")?
-        }
-        InstructionStatus::Cancelled => caller.require(Caller::App, "cancel instructions")?,
+    if !matches!(
+        next,
+        InstructionStatus::Completed | InstructionStatus::Failed
+    ) {
+        return Err(AppError::BadRequest(
+            "a bank result is completed or failed; instructions are cancelled at their own path, and become submitted when the Settlement app sends their file"
+                .into(),
+        ));
     }
+    change_status(&s, &actor, id, None, next).await
+}
 
+/// Move instruction `id` (of `kind`, when given: another kind is 404) to `next`.
+/// `FOR UPDATE` locks the instruction, so two concurrent requests can't both change it.
+/// Accounts aren't re-checked: the money has already moved (or not) by the time the bank
+/// replies.
+async fn change_status(
+    s: &AppState,
+    actor: &Actor,
+    id: i64,
+    kind: Option<InstructionKind>,
+    next: InstructionStatus,
+) -> Result<Json<Instruction>, AppError> {
+    actor.user()?;
     let mut tx = s.db.begin().await?;
     let current = lock(&mut tx, id).await?;
+    if kind.is_some_and(|k| k != current.kind) {
+        return Err(AppError::NotFound);
+    }
     if !current.status.can_become(next) {
         return Err(AppError::Conflict(refusal(id, current.status, next)));
     }
@@ -263,7 +354,7 @@ async fn change_status(
     .await?;
     audit::record(
         &mut tx,
-        &actor,
+        actor,
         "instruction.status",
         &format!("instruction {id}"),
         &format!("{} → {next}", current.status),

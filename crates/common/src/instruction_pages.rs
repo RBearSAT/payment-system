@@ -376,13 +376,9 @@ async fn change_status(
         ));
     }
 
-    // Only this app's kind: the Payments app mustn't change a transfer, and vice versa.
-    let current = ctx.broker.get_instruction(id).await?;
-    if current.kind != pages.kind {
-        return Err(PageError::NotFound);
-    }
-
-    match ctx.broker.change_status(id, next).await {
+    // Only this app's kind: the Broker's path for it (`/v1/payments/{id}/cancel`) answers
+    // 404 for a transfer, so the Payments app can't change one, and vice versa.
+    match ctx.broker.cancel_instruction(pages.kind, id).await {
         Ok(_) => {
             let back = list_url(filter);
             let sep = if back.contains('?') { '&' } else { '?' };
@@ -391,7 +387,7 @@ async fn change_status(
         // E.g. it was cancelled elsewhere, or its file was written meanwhile: re-show the
         // list with the reason.
         Err(BrokerError::Rejected(msg)) => {
-            let latest = ctx.broker.get_instruction(id).await?;
+            let latest = ctx.broker.get_instruction(pages.kind, id).await?;
             let notice = if latest.status.is_final() {
                 Notice::error(format!(
                     "{} #{id} is already {} and can't be changed.",
