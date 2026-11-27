@@ -290,7 +290,16 @@ Then open:
 - https://settlement.localhost
 
 `*.localhost` always points at your own machine, so there's nothing to add to the hosts
-file. The Broker and database have no Ingress: they're reachable only inside the cluster.
+file. The Broker and database have no Ingress: they're reachable only inside the cluster,
+and `k8s/network-policy.yaml` narrows that further:
+
+| Pod | May be reached by | May connect to |
+|---|---|---|
+| Broker | the five web apps, on 8080 | Postgres (5432) and DNS only: no internet, no other services, no Kubernetes API |
+| Postgres | the Broker, on 5432 | (not restricted) |
+
+So another pod in the cluster can't even try a token on the Broker, and a compromised
+Broker can't send anything out.
 
 > **On this laptop:** Norton intercepts `kubectl`'s connection to the cluster, so run
 > `kubectl` inside Rancher's VM instead, from the project folder:
