@@ -289,6 +289,15 @@ impl BrokerClient {
         .await
     }
 
+    /// Quote a foreign payment (`POST /v1/fx/quotes`): the rate holds for two minutes.
+    pub async fn create_quote(
+        &self,
+        new: &crate::fx::NewQuote,
+    ) -> Result<crate::fx::Quote, BrokerError> {
+        self.send(self.http.post(self.url("/v1/fx/quotes")).json(new))
+            .await
+    }
+
     /// Cancel a pending instruction of `kind`.
     pub async fn cancel_instruction(
         &self,

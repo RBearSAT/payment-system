@@ -342,6 +342,7 @@ impl NewForm {
             debtor_account: self.debtor_account.clone(),
             creditor_account: self.creditor_account.clone(),
             reference: self.reference.clone(),
+            fx_quote_id: None,
         }
         .normalized()
     }

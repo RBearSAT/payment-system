@@ -10,15 +10,16 @@
 //! | ACC ↔ EXT US bank          | ACH  | pending, then a NACHA file |
 //! | ACC ↔ EXT card             | Card | pending, then a card batch |
 //! | ACC → BIL                  | ACH  | to the biller's linked bank account; bill payments only |
-//! | ACC → EXT foreign, UK      | Bacs | paid from the Bank's own GBP account |
-//! | ACC → EXT foreign, SEPA    | SEPA | paid from the Bank's own EUR account |
-//! | ACC → EXT foreign, other   | —    | refused until wires through the correspondent bank |
+//! | ACC → EXT foreign, UK      | Bacs | through the correspondent, in GBP, at a quoted rate |
+//! | ACC → EXT foreign, SEPA    | SEPA | through the correspondent, in EUR, at a quoted rate |
+//! | ACC → EXT foreign, other   | Wire | through the correspondent, in the payee's currency |
 //! | EXT foreign → anything     | —    | refused: foreign accounts only receive |
 //! | EXT ↔ EXT, BIL as debtor   | —    | refused |
 //!
 //! Both accounts must also exist and be active (a biller's bank account too), cards must
 //! not have expired, and the amount must be within the rail's limit. Book transfers and
-//! ACH are in USD; Bacs and SEPA in the foreign account's currency. Otherwise each
+//! ACH are in USD; Bacs, SEPA and wires in the foreign account's currency (the quote
+//! converts from the ACC- account's dollars, see `fx.rs`). Otherwise each
 //! account that isn't a card must hold the instruction's currency.
 //!
 //! It's checked when an instruction is created and again when its transaction file is
@@ -236,9 +237,8 @@ pub fn evaluate(
         _ => {}
     }
     for (side, account_ref, a) in [("from", p.debtor, debtor), ("to", p.creditor, creditor)] {
-        // Bacs and SEPA are paid from the Bank's own GBP or EUR account, whatever the
-        // ACC- account holds.
-        let paid_from_our_own = side == "from" && matches!(rail, Rail::Bacs | Rail::Sepa);
+        // Payments abroad are converted: the ACC- account pays in its own currency.
+        let paid_from_our_own = side == "from" && crate::fx::is_foreign(rail);
         if !a.kind.is_card() && !paid_from_our_own && a.currency != p.currency {
             return Err(format!(
                 "{side} account {account_ref} is in {}, but the {} is in {}",
@@ -284,10 +284,8 @@ fn rail(p: &Parties<'_>, debtor: &PartyAccount, creditor: &PartyAccount) -> Resu
         (_, ForeignBank) => match creditor.scheme {
             Some(ForeignScheme::Bacs) => Ok(Rail::Bacs),
             Some(ForeignScheme::Sepa) => Ok(Rail::Sepa),
-            Some(ForeignScheme::Wire) | None => Err(format!(
-                "{} is paid by wire: wires to other countries aren't available yet",
-                p.creditor
-            )),
+            Some(ForeignScheme::Wire) => Ok(Rail::Wire),
+            None => Err(format!("{} has no payment scheme", p.creditor)),
         },
         (d, c) => Err(format!("a {} account can't pay a {} account", d.label(), c.label())),
     }
@@ -406,6 +404,11 @@ mod tests {
             Ok(Rail::Sepa)
         );
         assert_eq!(
+            run(deposit(), foreign(ForeignScheme::Wire, "JPY"), "JPY"),
+            Ok(Rail::Wire),
+            "the deposit's dollars are converted: its currency needn't match"
+        );
+        assert_eq!(
             run_kind(
                 InstructionKind::BillPayment,
                 deposit(),
@@ -435,8 +438,10 @@ mod tests {
             let e = run(d, c, "USD").unwrap_err();
             assert!(e.contains(why), "{e}");
         }
-        let e = run(deposit(), foreign(ForeignScheme::Wire, "JPY"), "JPY").unwrap_err();
-        assert!(e.contains("wire"), "{e}");
+        // A wire to a foreign account isn't refused: it goes by the correspondent, but a
+        // wire account still can't pay anyone.
+        let e = run(foreign(ForeignScheme::Wire, "JPY"), deposit(), "JPY").unwrap_err();
+        assert!(e.contains("only receive"), "{e}");
         let e = run_kind(InstructionKind::BillPayment, us(), biller(), "USD", 100).unwrap_err();
         assert!(e.contains("ACC-"), "{e}");
         let e = run(deposit(), biller(), "USD").unwrap_err();

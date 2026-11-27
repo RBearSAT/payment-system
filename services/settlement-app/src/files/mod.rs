@@ -368,6 +368,7 @@ pub(crate) mod test_data {
                 reference: reference.into(),
                 rail,
                 batch_id: Some(7),
+                fx: None,
                 created_at: now(),
                 updated_at: now(),
             },

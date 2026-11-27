@@ -90,12 +90,54 @@ pub struct Row {
     reference: String,
     rail: String,
     batch_id: Option<i64>,
+    source_amount_minor: Option<i64>,
+    source_currency: Option<String>,
+    fx_rate: Option<rust_decimal::Decimal>,
+    fx_mid_rate: Option<rust_decimal::Decimal>,
+    fx_margin_bps: Option<i32>,
+    fx_quote_id: Option<String>,
+    fx_rate_source: Option<String>,
+    fx_quoted_at: Option<DateTime<Utc>>,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
 }
 
 impl Row {
     pub fn into_instruction(self) -> Result<Instruction, AppError> {
+        // The table keeps these all set or all empty.
+        let fx = match (
+            self.source_amount_minor,
+            self.source_currency,
+            self.fx_rate,
+            self.fx_mid_rate,
+            self.fx_margin_bps,
+            self.fx_quote_id,
+            self.fx_rate_source,
+            self.fx_quoted_at,
+        ) {
+            (
+                Some(source_amount_minor),
+                Some(source_currency),
+                Some(rate),
+                Some(mid),
+                Some(margin),
+                Some(quote_id),
+                Some(rate_source),
+                Some(quoted_at),
+            ) => Some(common::fx::FxDetails {
+                source_amount_minor,
+                source_currency,
+                rate: rate.normalize().to_string(),
+                mid_rate: mid.normalize().to_string(),
+                margin_bps: u32::try_from(margin).map_err(|_| {
+                    AppError::Internal(format!("instruction {}: margin {margin}", self.id))
+                })?,
+                quote_id,
+                rate_source,
+                quoted_at,
+            }),
+            _ => None,
+        };
         Ok(Instruction {
             id: self.id,
             kind: self.kind.parse().map_err(AppError::Internal)?,
@@ -107,6 +149,7 @@ impl Row {
             reference: self.reference,
             rail: self.rail.parse().map_err(AppError::Internal)?,
             batch_id: self.batch_id,
+            fx,
             created_at: self.created_at,
             updated_at: self.updated_at,
         })
@@ -149,6 +192,24 @@ async fn create(
         .map_err(AppError::BadRequest)?;
     // Between two of the Bank's own accounts there's no file to wait for: the transfer
     // is booked now, in this transaction. (There are no balances to move yet.)
+    // A payment abroad takes its quote, which fixes the rate; nothing else has one.
+    let fx = match (&new.fx_quote_id, crate::fx::is_foreign(rail)) {
+        (Some(id), true) => {
+            Some(crate::fx::take(&mut tx, &s.fx, id, actor.user()?, &new, rail).await?)
+        }
+        (None, true) => {
+            return Err(AppError::BadRequest(format!(
+                "a payment abroad ({}) needs a quote: get one from /v1/fx/quotes and send its fx_quote_id",
+                rail.label()
+            )));
+        }
+        (Some(_), false) => {
+            return Err(AppError::BadRequest(
+                "only payments abroad take a quote (fx_quote_id)".into(),
+            ));
+        }
+        (None, false) => None,
+    };
     let status = if rail.is_filed() {
         InstructionStatus::Pending
     } else {
@@ -157,8 +218,10 @@ async fn create(
     let row = sqlx::query_as::<_, Row>(
         "INSERT INTO payment_instructions
              (kind, amount_minor, currency, debtor_account, creditor_account, reference, rail,
-              status)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+              status, source_amount_minor, source_currency, fx_rate, fx_mid_rate,
+              fx_margin_bps, fx_quote_id, fx_rate_source, fx_quoted_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::numeric, $12::numeric, $13, $14,
+                 $15, $16)
          RETURNING *",
     )
     .bind(new.kind.as_str())
@@ -169,6 +232,14 @@ async fn create(
     .bind(&new.reference)
     .bind(rail.as_str())
     .bind(status.as_str())
+    .bind(fx.as_ref().map(|f| f.source_amount_minor))
+    .bind(fx.as_ref().map(|f| f.source_currency.as_str()))
+    .bind(fx.as_ref().map(|f| f.rate.as_str()))
+    .bind(fx.as_ref().map(|f| f.mid_rate.as_str()))
+    .bind(fx.as_ref().map(|f| f.margin_bps as i32))
+    .bind(fx.as_ref().map(|f| f.quote_id.as_str()))
+    .bind(fx.as_ref().map(|f| f.rate_source.as_str()))
+    .bind(fx.as_ref().map(|f| f.quoted_at))
     .fetch_one(&mut *tx)
     .await?;
     let instruction = row.into_instruction()?;
@@ -184,10 +255,16 @@ async fn create(
             instruction.currency,
             instruction.debtor_account,
             instruction.creditor_account,
-            if rail.is_filed() {
-                ""
-            } else {
-                ", booked at once"
+            match (&instruction.fx, rail.is_filed()) {
+                (Some(f), _) => format!(
+                    ", for {} {} at {} (quote {})",
+                    common::money::format_amount(f.source_amount_minor, &f.source_currency),
+                    f.source_currency,
+                    f.rate,
+                    f.quote_id
+                ),
+                (None, true) => String::new(),
+                (None, false) => ", booked at once".into(),
             }
         ),
     )

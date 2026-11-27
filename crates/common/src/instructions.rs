@@ -242,6 +242,10 @@ pub struct Instruction {
     pub rail: Rail,
     /// The settlement batch (transaction file) it was sent in, once submitted.
     pub batch_id: Option<i64>,
+    /// Paid in another currency than the account it came from: what left that account,
+    /// and the quote that fixed the rate. `amount_minor` is what the payee receives.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fx: Option<crate::fx::FxDetails>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -260,6 +264,10 @@ pub struct NewInstruction {
     pub creditor_account: String,
     #[serde(default)]
     pub reference: String,
+    /// A foreign payment's quote (`POST /v1/fx/quotes`): it fixes the rate, and the
+    /// amount and currency must be the quote's target.
+    #[serde(default)]
+    pub fx_quote_id: Option<String>,
 }
 
 impl NewInstruction {
@@ -270,6 +278,15 @@ impl NewInstruction {
         self.debtor_account = self.debtor_account.trim().to_string();
         self.creditor_account = self.creditor_account.trim().to_string();
         self.reference = self.reference.trim().to_string();
+        self.fx_quote_id = self
+            .fx_quote_id
+            .map(|q| q.trim().to_string())
+            .filter(|q| !q.is_empty());
+        if let Some(q) = &self.fx_quote_id
+            && !crate::fx::is_quote_id(q)
+        {
+            return Err("fx_quote_id isn't a quote id".into());
+        }
 
         if self.amount_minor <= 0 {
             return Err("amount must be greater than zero".into());
@@ -305,6 +322,8 @@ pub struct NewTransaction {
     pub creditor_account: String,
     #[serde(default)]
     pub reference: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fx_quote_id: Option<String>,
 }
 
 impl NewTransaction {
@@ -317,6 +336,7 @@ impl NewTransaction {
             debtor_account: self.debtor_account,
             creditor_account: self.creditor_account,
             reference: self.reference,
+            fx_quote_id: self.fx_quote_id,
         }
     }
 }
@@ -329,6 +349,7 @@ impl From<&NewInstruction> for NewTransaction {
             debtor_account: n.debtor_account.clone(),
             creditor_account: n.creditor_account.clone(),
             reference: n.reference.clone(),
+            fx_quote_id: n.fx_quote_id.clone(),
         }
     }
 }
@@ -373,6 +394,7 @@ mod tests {
             debtor_account: " ACC-1 ".into(),
             creditor_account: "ACC-2".into(),
             reference: " Invoice 42 ".into(),
+            fx_quote_id: None,
         }
     }
 

@@ -16,6 +16,7 @@ mod audit;
 mod auth;
 mod database;
 mod error;
+mod fx;
 mod instructions;
 mod settlement;
 mod summary;
@@ -98,6 +99,8 @@ pub struct AppState {
     pub keys: Arc<Keys>,
     /// The Bank's routing number and card BIN: its own numbers are issued under them.
     pub bank: Arc<common::bank_identity::BankIdentity>,
+    /// Quotes and payments abroad, through the correspondent bank.
+    pub fx: Arc<fx::FxSettings>,
     hostname: Arc<str>,
     /// Where we connect, without credentials, e.g. "db:5432/payments".
     db_target: Arc<str>,
@@ -174,6 +177,7 @@ async fn main() -> anyhow::Result<()> {
         db,
         keys,
         bank: Arc::new(bank),
+        fx: Arc::new(fx::FxSettings::from_env()?),
         hostname: server::hostname().into(),
         db_target: db_target.into(),
     };
@@ -187,6 +191,7 @@ async fn main() -> anyhow::Result<()> {
             axum::middleware::from_fn_with_state(state.clone(), auth::any_caller),
         ))
         .merge(instructions::routes(state.clone()))
+        .merge(fx::routes(state.clone()))
         .merge(accounts::routes(state.clone()))
         .merge(summary::routes(state.clone()))
         .merge(audit::routes(state.clone()))

@@ -25,6 +25,24 @@ pub const QUOTE_SECONDS: i64 = 120;
 
 const EVEN: RoundingStrategy = RoundingStrategy::MidpointNearestEven;
 
+/// A new quote id: "Q-" and 32 random hex digits (128 bits), so ids can't be guessed.
+pub fn new_quote_id() -> String {
+    let (a, b) = (
+        getrandom::u64().expect("the OS random number generator"),
+        getrandom::u64().expect("the OS random number generator"),
+    );
+    format!("Q-{a:016x}{b:016x}")
+}
+
+/// Whether `id` looks like a quote id.
+pub fn is_quote_id(id: &str) -> bool {
+    id.len() == 34
+        && id.starts_with("Q-")
+        && id[2..]
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 /// Parse a rate ("0.79123456"): positive, at most [`RATE_DP`] places, below 10^10.
 pub fn parse_rate(text: &str) -> Result<Decimal, String> {
     let rate: Decimal = text
@@ -134,6 +152,8 @@ pub struct NewQuote {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Quote {
     pub id: String,
+    /// How it will be paid: Bacs, SEPA or Wire, all through the correspondent.
+    pub rail: crate::instructions::Rail,
     pub debtor_account: String,
     pub creditor_account: String,
     pub source_amount_minor: i64,
@@ -212,6 +232,15 @@ mod tests {
         assert_eq!(customer_rate(r("0.12345678"), 100), Ok(r("0.12222221")));
         assert_eq!(customer_rate(r("0.8"), 0), Ok(r("0.8")));
         assert!(customer_rate(r("0.8"), 1_001).is_err());
+    }
+
+    #[test]
+    fn quote_ids() {
+        let id = new_quote_id();
+        assert!(is_quote_id(&id), "{id}");
+        assert_ne!(id, new_quote_id());
+        assert!(!is_quote_id("Q-123"));
+        assert!(!is_quote_id(&id.to_uppercase()));
     }
 
     #[test]

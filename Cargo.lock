@@ -380,6 +380,7 @@ dependencies = [
  "chrono",
  "common",
  "rpassword",
+ "rust_decimal",
  "sealing",
  "serde",
  "sqlx",

@@ -107,18 +107,19 @@ Every instruction moves money from a **debtor** account (money comes from) to a
   | ACC ↔ EXT US bank | **ACH** | either way: a push to the outside account, or a pull from it |
   | ACC ↔ EXT card | **Card** | |
   | ACC → BIL | **ACH** | into the biller's own US bank account, with the customer number; bill payments only |
-  | ACC → EXT UK | **Bacs** | in GBP, paid from the Bank's own GBP account |
-  | ACC → EXT EU | **SEPA** | in EUR, paid from the Bank's own EUR account |
-  | ACC → EXT other foreign | — | refused for now: wires go through a correspondent bank (next phase) |
+  | ACC → EXT UK | **Bacs** | in GBP, at a quoted rate, through the correspondent bank |
+  | ACC → EXT EU | **SEPA** | in EUR, at a quoted rate, through the correspondent bank |
+  | ACC → EXT other foreign | **Wire** | in the payee's currency, at a quoted rate, through the correspondent bank |
   | EXT foreign → anything | — | refused: foreign accounts only receive |
   | EXT ↔ EXT, or a biller paying | — | refused |
 
   Book and ACH are in USD. Each rail has a maximum amount (ACH $99,999,999.99, Bacs £20m,
-  SEPA €999,999,999.99).
+  SEPA €999,999,999.99, and a wire may cost at most `WIRE_LIMIT_USD`, $10m by default).
+  Payments abroad need a quote first: see *Payments abroad* below.
 - **No delete.** Financial records are cancelled, never removed.
 - **Accounts are checked.** Both accounts must exist and be `active` (a biller's bank
-  account too); bank accounts must hold the instruction's currency (cards take any, and on
-  Bacs and SEPA the ACC- side needn't, since the Bank's own GBP or EUR account pays);
+  account too); bank accounts must hold the instruction's currency (cards take any, and abroad
+  the ACC- side pays in its own dollars, converted at the quote's rate);
   cards mustn't have expired. A bill payment must go to a biller, and only a bill payment
   may. This is
   checked when the instruction is created (400 otherwise) and again when its file is
@@ -152,7 +153,45 @@ curl $CA -X POST $B/v1/transactions/1/result -H "authorization: Bearer $SETTLEME
 
 Errors are always JSON: `{"error": "..."}` with 400 (invalid input), 401 (no token, or an
 unknown one), 403 (a known token whose holder may not do that, e.g. a web app recording a
-bank result), 404, 409 (not allowed in its current state) or 503 (database unavailable).
+bank result), 404, 409 (not allowed in its current state) or 503 (database or
+correspondent bank unavailable).
+
+### Payments abroad
+
+Bacs, SEPA and wires all go through the **correspondent bank**, which pays them from the
+Bank's own accounts there (its *nostro* accounts, one per currency). The ACC- account
+pays in US dollars; the payee gets their own currency.
+
+1. **Quote** (`POST /v1/fx/quotes`, for the person signed in): give what you send
+   (`send_amount_minor`, USD) *or* what should arrive (`receive_amount_minor`). The Broker
+   takes the correspondent's mid-market rate, less `FX_MARGIN_BPS` (100 = 1%), and works
+   out the other amount, rounded half-to-even to the currency's minor unit (¥ have none).
+   The quote holds for **two minutes**.
+2. **Pay** with its `fx_quote_id`, for exactly its target amount and currency, between
+   the same accounts. It's refused if it has expired or been used (409), or was given to
+   someone else (403); get a new one. The instruction keeps both amounts, the rate, the
+   mid rate, the markup and the quote: the rate is never worked out again.
+
+Rates are fixed-point (`NUMERIC(18,8)`, `rust_decimal`), never floats. Currencies:
+GBP (Bacs), EUR (SEPA), and CAD, MXN, CHF, JPY, AUD by wire (`FX_CURRENCIES`).
+
+```bash
+curl $CA -X POST $B/v1/fx/quotes -H "$APP" -H 'x-acting-user: alice' -H 'content-type: application/json' \
+  -d '{"debtor_account": "ACC-00001001", "creditor_account": "EXT-00001003", "send_amount_minor": 10000}'
+# {"id": "Q-3f…", "rail": "bacs", "source_amount_minor": 10000, "source_currency": "USD",
+#  "target_amount_minor": 7821, "target_currency": "GBP", "rate": "0.7821", "mid_rate": "0.79", …}
+curl $CA -X POST $B/v1/payments -H "$APP" -H 'x-acting-user: alice' -H 'content-type: application/json' \
+  -d '{"amount_minor": 7821, "currency": "GBP", "debtor_account": "ACC-00001001",
+       "creditor_account": "EXT-00001003", "fx_quote_id": "Q-3f…"}'
+```
+
+For testing, the correspondent is **`correspondent-mock`** (`services/correspondent-mock`):
+internal only, labelled MOCK, holding everything in memory. Its rates drift up to ±0.2% a
+minute (`MOCK_FX_FIXED=true` holds them still); it checks each file's totals and refuses
+malformed ones; results come `MOCK_RESULT_SECONDS` (30) after upload; an amount ending in
+.13 fails ("account closed"), and so does a payee named "REJECT ME"; its page shows the
+nostro balances. The Broker finds it at `CORRESPONDENT_URL` with `CORRESPONDENT_TOKEN`
+(without the token, payments abroad are off).
 
 ## Accounts
 
@@ -644,6 +683,8 @@ when it's done. It covers:
   validation rule and duplicate case;
 - every rail (book, ACH, Bacs, SEPA, card, bill payments), the rails' limits, which pairs
   of accounts are refused, and every instruction and account status change;
+- payments abroad: quotes from the mock correspondent (the markup, yen rounding, both
+  directions, refusals), and quotes that are used, expired, someone else's or don't match;
 - the Settlement API (token, batch rules, concurrent claims) and each file format's
   structure and totals;
 - skipped (frozen) accounts, a sealed number moved to another account, and a Settlement
@@ -656,7 +697,7 @@ when it's done. It covers:
 
 It prints each check and exits non-zero if any fail. `--keep` keeps the logs, keys and
 outbox files for a look afterwards; `--no-build` skips the build. Postgres uses port 55433
-(`REGRESSION_DB_PORT` to change it), and the services use 18181–18182 and 13100–13116.
+(`REGRESSION_DB_PORT` to change it), and the services use 18181–18182 and 13100–13117.
 
 ## Where things go
 
@@ -696,8 +737,6 @@ outbox files for a look afterwards; `--no-build` skips the build. Postgres uses 
 
 **Broker** (internal, port 8080)
 
-| Method | Path | What |
-|---|---|---|
 Token column: **app** = `APP_TOKEN`, **settlement** = `SETTLEMENT_TOKEN`, **none** = open.
 Without the right one: 401 (none or unknown) or 403 (the other token).
 
@@ -706,7 +745,8 @@ Without the right one: 401 (none or unknown) or 403 (the other token).
 | GET | `/health` | none | Process is up (liveness and readiness probes) |
 | GET | `/health/db` | none | 200 if the database answers, 503 if not |
 | GET | `/status` | either | Broker identity plus a live database check (JSON; always 200; the database error is only its kind, the details are in the Broker's log) |
-| POST | `/v1/{type}` | app | Create one of that type (`payments`, `transfers`, `disbursements` or `bill-payments`; body above, no `kind`); 201 (a book transfer comes back `completed`) |
+| POST | `/v1/{type}` | app | Create one of that type (`payments`, `transfers`, `disbursements` or `bill-payments`; body above, no `kind`; `fx_quote_id` abroad); 201 (a book transfer comes back `completed`) |
+| POST | `/v1/fx/quotes` | app | Quote a payment abroad (see *Payments abroad*); 201, 503 if the correspondent can't be reached |
 | GET | `/v1/{type}` | app, settlement | That type only, newest first. Optional `?status=`, `?limit=` (1–200, default 50) |
 | GET | `/v1/{type}/{id}` | app, settlement | Fetch one; 404 if it's another type |
 | POST | `/v1/{type}/{id}/cancel` | app | Cancel a pending one; 404 if it's another type |

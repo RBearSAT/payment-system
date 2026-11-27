@@ -61,7 +61,7 @@ LAST_MONTH = (TODAY.year, TODAY.month - 1) if TODAY.month > 1 else (TODAY.year -
 P = dict(broker=18181, money=13100, payments=13101, transfers=13102, accounts=13103,
          settlement=13104, wrongkey=13105, othercak=13106, tlsapp=13107, tlshub=13108, bank=13109,
          identity=13110, identity2=13111, noident=13112, external=13113, disbursements=13114,
-         billpay=13115, settlement2=13116, broker2=18182)
+         billpay=13115, settlement2=13116, correspondent=13117, broker2=18182)
 # Where each component lives on the Bank: tests give paths relative to it ("/payments"),
 # and req() puts them under it ("/money/payments/payments").
 BASES = dict(money="/money", payments="/money/payments", transfers="/money/transfers", accounts="/accounts",
@@ -168,6 +168,7 @@ def req(port, method, path, body=None, headers=None, form=None, raw=None, anon=F
 
 TOKEN = None      # SETTLEMENT_TOKEN
 APP_TOKEN = None  # the web apps' token
+CORRESPONDENT_TOKEN = secrets.token_urlsafe(32)  # the Broker's and Settlement's, for the mock
 
 
 def broker(method, path, body=None, raw=None, auth=False, token=None, anon=False, user="regress-bot",
@@ -211,11 +212,31 @@ def kind_path(kind):
     return "/v1/" + kind.replace("_", "-") + "s"
 
 
-def instr(kind, amount, cur, d, c, ref="regression", port=None):
-    """Create one at its kind's own path (`/v1/payments`, ...)."""
-    return broker("POST", kind_path(kind), {"amount_minor": amount, "currency": cur,
-                                            "debtor_account": d, "creditor_account": c,
-                                            "reference": ref}, port=port)
+def instr(kind, amount, cur, d, c, ref="regression", port=None, quote=None, user="regress-bot"):
+    """Create one at its kind's own path (`/v1/payments`, ...), with a quote's id if given."""
+    body = {"amount_minor": amount, "currency": cur, "debtor_account": d, "creditor_account": c,
+            "reference": ref}
+    if quote:
+        body["fx_quote_id"] = quote
+    return broker("POST", kind_path(kind), body, port=port, user=user)
+
+
+def quote(d, c, send=None, receive=None, user="regress-bot"):
+    """Ask the Broker for a quote: send `send` USD cents, or have `receive` arrive."""
+    body = {"debtor_account": d, "creditor_account": c}
+    if send is not None:
+        body["send_amount_minor"] = send
+    if receive is not None:
+        body["receive_amount_minor"] = receive
+    return broker("POST", "/v1/fx/quotes", body, user=user)
+
+
+def fx_instr(kind, amount, cur, d, c, ref="regression"):
+    """A payment abroad: quote it for `amount` received, then make it with that quote."""
+    s, q, text, h = quote(d, c, receive=amount)
+    if s != 201:
+        return s, q, text, h
+    return instr(kind, amount, cur, d, c, ref, quote=q["id"])
 
 
 def set_status(iid, status):
@@ -427,11 +448,18 @@ def boot():
     os.makedirs(os.path.join(WORK, "outbox-wrong"), exist_ok=True)
     tls = dict(TLS_CERT=os.path.join(CERTS, "broker.crt"), TLS_KEY=os.path.join(CERTS, "broker.key"))
     ca = dict(BROKER_CA=os.path.join(CERTS, "ca.crt"))
+    # The MOCK correspondent bank, with rates held still so the sums can be checked.
+    launch("correspondent", "correspondent-mock", dict(PORT=str(P["correspondent"]), MOCK_FX_FIXED="true",
+                                                       MOCK_RESULT_SECONDS="2",
+                                                       CORRESPONDENT_TOKEN=CORRESPONDENT_TOKEN))
+    check("the mock correspondent bank starts", wait_up(P["correspondent"]))
     launch("broker", "broker", dict(DATABASE_URL=DB_URL, PORT=str(P["broker"]), **tls,
                                     SEAL_PUBLIC_KEY=keys["SEAL_PUBLIC_KEY"],
                                     FINGERPRINT_KEY=keys["FINGERPRINT_KEY"], SETTLEMENT_TOKEN=TOKEN,
                                     APP_TOKEN=APP_TOKEN, ADMIN_TOKEN=ADMIN_TOKEN,
-                                    IDENTITY_PUBLIC_KEY=IKEYS["IDENTITY_PUBLIC_KEY"]))
+                                    IDENTITY_PUBLIC_KEY=IKEYS["IDENTITY_PUBLIC_KEY"],
+                                    CORRESPONDENT_URL=f"http://127.0.0.1:{P['correspondent']}",
+                                    CORRESPONDENT_TOKEN=CORRESPONDENT_TOKEN))
     check("Broker starts as the broker role", wait_up(P["broker"]))
     made = [make_user("bob", bob_pw)[0], make_user("regress-bot", secrets.token_urlsafe(18))[0]]
     check("an admin adds users through the Broker", made == [201, 201], str(made))
@@ -847,10 +875,13 @@ def instruction_tests(A):
         ("card", "payment", 900, "USD", "Amy Amex", "Sam Saver"),
     ]
     for rail, kind, amt, cur, d, c in cases:
-        s, js, text, _ = instr(kind, amt, cur, R[d], R[c], f"{rail} {kind} {d}")
+        # Payments abroad are quoted first; the quote fixes the rate.
+        make = fx_instr if rail in ("bacs", "sepa") else instr
+        s, js, text, _ = make(kind, amt, cur, R[d], R[c], f"{rail} {kind} {d}")
         # Book transfers are done at once; everything else waits for a file.
         want = "completed" if rail == "book" else "pending"
         good = s == 201 and js["rail"] == rail and js["status"] == want and js["batch_id"] is None
+        good = good and (("fx" in js) == (rail in ("bacs", "sepa")))
         check(f"{rail.upper()}: {kind} {amt} {cur} {d} -> {c} ({want})", good, f"{s} {text[:160]}")
         if s == 201:
             I.setdefault(rail, []).append(js)
@@ -877,8 +908,8 @@ def instruction_tests(A):
         "only receive")
     bad("from a foreign account (EU -> ACC)", "transfer", 100, "EUR", R["Café Lumière"], R["Jane Doe"],
         "only receive")
-    bad("a wire (not yet: it needs the correspondent bank)", "payment", 100, "CAD", R["Jane Doe"], R["Maple Ltd"],
-        "wire")
+    bad("a wire without a quote", "payment", 100, "CAD", R["Jane Doe"], R["Maple Ltd"], "needs a quote")
+    bad("Bacs without a quote", "payment", 100, "GBP", R["Jane Doe"], R["Thames Lettings"], "needs a quote")
     bad("from a biller", "payment", 100, "USD", R["City Power"], R["Jane Doe"], "billers only receive")
     bad("a payment to a biller (it's a bill payment)", "payment", 100, "USD", R["Jane Doe"], R["City Power"],
         "bill payment")
@@ -987,6 +1018,109 @@ def instruction_tests(A):
     return R, I
 
 
+def fx_tests(R):
+    """Quotes and payments abroad. The mock's rates are fixed: USD -> GBP 0.79,
+    USD -> JPY 150.25; the Bank's markup is 1%, so customers get 0.7821 and 148.7475."""
+    start("FX: quotes")
+    s, q, text, _ = quote(R["Jane Doe"], R["Thames Lettings"], send=10_000)
+    check("quote $100.00 to a UK account: GBP at mid 0.79 less 1% = 0.7821, so £78.21",
+          s == 201 and q["rate"] == "0.7821" and q["mid_rate"] == "0.79" and q["margin_bps"] == 100
+          and q["source_amount_minor"] == 10_000 and q["source_currency"] == "USD"
+          and q["target_amount_minor"] == 7_821 and q["target_currency"] == "GBP" and q["rail"] == "bacs",
+          f"{s} {text[:300]}")
+    if s == 201:
+        held = (datetime.datetime.fromisoformat(q["expires_at"].replace("Z", "+00:00"))
+                - datetime.datetime.fromisoformat(q["quoted_at"].replace("Z", "+00:00"))).total_seconds()
+        check("... held for two minutes", abs(held - 120) < 1, str(held))
+        check("... with an id that can't be guessed", re.fullmatch(r"Q-[0-9a-f]{32}", q["id"]) is not None, q["id"])
+    s, tk, text, _ = open_ext("Tokyo Trading", {"kind": "other_bank", "country": "JP", "bic": "MHCBJPJT",
+                                                "account_number": "7654321"}, "JPY")
+    check("(a wire account in Japan, in yen)", s == 201, f"{s} {text[:160]}")
+    PLAIN.add("7654321")
+    R["Tokyo Trading"] = tk.get("account_ref") if s == 201 else None
+    s, q, text, _ = quote(R["Jane Doe"], R["Tokyo Trading"], send=10_000)
+    check("yen have no decimals: $100.00 at 148.7475 = ¥14,874.75, rounded to ¥14,875",
+          s == 201 and q["target_amount_minor"] == 14_875 and q["rail"] == "wire", f"{s} {text[:300]}")
+    s, q, text, _ = quote(R["Jane Doe"], R["Tokyo Trading"], receive=15_000)
+    check("... or say what arrives: ¥15,000 costs $100.84 (15000 / 148.7475 = 100.8420)",
+          s == 201 and q["source_amount_minor"] == 10_084 and q["target_amount_minor"] == 15_000,
+          f"{s} {text[:300]}")
+    s, q, text, _ = quote(R["Jane Doe"], R["Café Lumière"], receive=1)
+    check("... a cent abroad still costs at least a cent", s == 201 and q["source_amount_minor"] == 1, text[:200])
+
+    def bad_quote(label, status, contains, **kw):
+        body = dict(d=R["Jane Doe"], c=R["Thames Lettings"], send=100)
+        body.update(kw)
+        s, _, text, _ = quote(**body)
+        check(f"refuse a quote {label} ({status})", s == status and contains.lower() in text.lower(),
+              f"{s} {text[:200]}")
+    bad_quote("with both amounts", 400, "one of them", receive=100)
+    bad_quote("with neither amount", 400, "one of them", send=None)
+    bad_quote("for nothing", 400, "amount", send=0)
+    bad_quote("to an account at home", 400, "nothing to quote", c=R["Acme Supplies"])
+    bad_quote("between two of the Bank's own accounts", 400, "nothing to quote", c=R["Sam Saver"])
+    bad_quote("to an account that isn't there", 400, "doesn't exist", c="EXT-99999999")
+    bad_quote("from a frozen account", 400, "frozen", d=R["Frozen Fiona"])
+    bad_quote("to a closed account", 400, "closed", c=R["Close Me UK"])
+    bad_quote("over the Bacs limit", 400, "Bacs", receive=2_000_000_001, send=None)
+    bad_quote("for a wire over $10,000,000", 400, "at most", c=R["Tokyo Trading"], send=1_000_000_001)
+    s, _, _, _ = broker("POST", "/v1/fx/quotes", {"debtor_account": R["Jane Doe"],
+                                                  "creditor_account": R["Thames Lettings"], "send_amount_minor": 1},
+                        token=TOKEN)
+    check("the Settlement app can't ask for quotes (403)", s == 403, str(s))
+
+    start("FX: taking a quote")
+    s, q, _, _ = quote(R["Jane Doe"], R["Tokyo Trading"], receive=15_000)
+    s, w, text, _ = instr("payment", 15_000, "JPY", R["Jane Doe"], R["Tokyo Trading"], "wire to Tokyo",
+                          quote=q["id"])
+    good = (s == 201 and w["rail"] == "wire" and w["status"] == "pending" and w["amount_minor"] == 15_000
+            and w["currency"] == "JPY" and w.get("fx", {}).get("source_amount_minor") == 10_084
+            and w["fx"]["rate"] == "148.7475" and w["fx"]["mid_rate"] == "150.25" and w["fx"]["quote_id"] == q["id"])
+    check("a wire, at its quote: ¥15,000 for $100.84 at 148.7475, pending", good, f"{s} {text[:400]}")
+    if s == 201:
+        row = psql(f"SELECT source_amount_minor, source_currency, fx_rate, fx_margin_bps, fx_quote_id "
+                   f"FROM payment_instructions WHERE id = {w['id']}")
+        check("... the rate is kept exactly (NUMERIC 18,8)", row == f"10084|USD|148.74750000|100|{q['id']}", row)
+        used = psql(f"SELECT used_at IS NOT NULL FROM fx_quotes WHERE id = '{q['id']}'")
+        check("... and the quote is used up", used == "t", used)
+        n = psql(f"SELECT count(*) FROM audit_log WHERE target = 'instruction {w['id']}' "
+                 f"AND detail LIKE '%at 148.7475 (quote {q['id']})%'")
+        check("... and the log says at what rate", n == "1", n)
+        s2, _, text, _ = instr("payment", 15_000, "JPY", R["Jane Doe"], R["Tokyo Trading"], "again", quote=q["id"])
+        check("a quote can't be used twice (409)", s2 == 409 and "used" in text, f"{s2} {text[:160]}")
+        set_status(w["id"], "cancelled")
+    s, q, _, _ = quote(R["Jane Doe"], R["Thames Lettings"], send=10_000)
+    s2, _, text, _ = instr("payment", 7_821, "GBP", R["Jane Doe"], R["Thames Lettings"], "bob's", quote=q["id"],
+                           user="bob")
+    check("someone else's quote is refused (403)", s2 == 403 and "someone else" in text, f"{s2} {text[:160]}")
+    s2, _, text, _ = instr("payment", 7_822, "GBP", R["Jane Doe"], R["Thames Lettings"], "more", quote=q["id"])
+    check("a payment for another amount than its quote is refused (400)", s2 == 400 and "78.21" in text,
+          f"{s2} {text[:160]}")
+    s2, _, text, _ = instr("payment", 7_821, "GBP", R["Sam Saver"], R["Thames Lettings"], "other", quote=q["id"])
+    check("... and from another account (400)", s2 == 400 and "accounts" in text, f"{s2} {text[:160]}")
+    psql(f"UPDATE fx_quotes SET quoted_at = now() - interval '3 minutes', "
+         f"expires_at = now() - interval '1 minute' WHERE id = '{q['id']}'")
+    s2, _, text, _ = instr("payment", 7_821, "GBP", R["Jane Doe"], R["Thames Lettings"], "late", quote=q["id"])
+    check("an expired quote is refused (409)", s2 == 409 and "expired" in text, f"{s2} {text[:160]}")
+    s2, _, text, _ = instr("payment", 100, "USD", R["Jane Doe"], R["Acme Supplies"], "ach", quote=q["id"])
+    check("a payment at home can't take a quote (400)", s2 == 400 and "only payments abroad" in text,
+          f"{s2} {text[:160]}")
+    s2, _, text, _ = instr("payment", 100, "GBP", R["Jane Doe"], R["Thames Lettings"], "made up",
+                           quote="Q-" + "0" * 32)
+    check("a quote that doesn't exist is refused (400)", s2 == 400 and "no quote" in text, f"{s2} {text[:160]}")
+    s2, _, text, _ = instr("payment", 100, "GBP", R["Jane Doe"], R["Thames Lettings"], "junk", quote="'; DROP")
+    check("... and so is one that isn't a quote id (400)", s2 == 400, f"{s2} {text[:160]}")
+    n = psql("SELECT count(*) FROM payment_instructions WHERE rail = 'wire' AND fx_quote_id IS NULL")
+    check("every wire has its quote", n == "0", n)
+    try:
+        psql("INSERT INTO payment_instructions (kind, amount_minor, currency, debtor_account, creditor_account, "
+             f"reference, rail, status, fx_rate) VALUES ('payment', 1, 'JPY', '{R['Jane Doe']}', "
+             f"'{R['Tokyo Trading']}', 'half', 'wire', 'pending', 1)")
+        check("the database refuses half the FX details", False, "inserted")
+    except RuntimeError as e:
+        check("the database refuses half the FX details", "fx_all_or_nothing" in str(e), str(e)[:200])
+
+
 def settlement_api_tests(R):
     start("Settlement API: authentication")
     s, _, _, _ = broker("GET", "/settlement", anon=True)
@@ -1073,7 +1207,7 @@ def settlement_api_tests(R):
 
     start("Settlement API: concurrent claims")
     for n in range(6):
-        instr("payment", 200 + n, "EUR", R["Jane Doe"], R["Belgique SA"], f"race-{n}")
+        fx_instr("payment", 200 + n, "EUR", R["Jane Doe"], R["Belgique SA"], f"race-{n}")
     out = []
 
     def go():
@@ -2616,6 +2750,7 @@ def main():
         outbox, keys = boot()
         A = accounts_tests()
         R, I = instruction_tests(A)
+        fx_tests(R)
         settlement_file_tests(R, I, outbox)
         migration_tests(keys, R)
         settlement_api_tests(R)
