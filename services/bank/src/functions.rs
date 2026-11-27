@@ -1,0 +1,328 @@
+//! The function list: which component owns which path on the Bank.
+//!
+//! A TOML file (`FUNCTIONS_FILE`), one `[[function]]` per component:
+//!
+//! ```toml
+//! [[function]]
+//! name = "Money"
+//! prefix = "/money"                    # every path under it goes to this component
+//! url = "https://money-app:3000"       # where it is; the path is passed on unchanged
+//! health = "/health"                   # on `url`, for the home page (default /health)
+//! summary = "/money/summary.json"      # optional: headline numbers for its card
+//! role = "user"                        # who sees its card: "user" (everyone) or "admin"
+//! card = true                          # a card on the home page (false: a part of another)
+//! slug = "money"                       # colour theme
+//! description = "Payments, transfers and settlement."
+//! links = [{ label = "Payments", href = "/money/payments" }]
+//! old_hosts = ["money.localhost"]      # where it used to be: sent here (see PUBLIC_URL)
+//! ```
+//!
+//! A request goes to the function with the longest prefix that matches it whole
+//! (`/money/payments/x` → `/money/payments`, not `/money`), in one hop. Adding a function
+//! (Loans, say) is a new entry here; the Bank's code doesn't change.
+
+use std::path::Path;
+
+use common::users::Role;
+use serde::Deserialize;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct File {
+    function: Vec<Function>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Function {
+    pub name: String,
+    pub prefix: String,
+    pub url: String,
+    #[serde(default = "default_health")]
+    pub health: String,
+    pub summary: Option<String>,
+    #[serde(default = "default_role", deserialize_with = "role")]
+    pub role: Role,
+    #[serde(default = "yes")]
+    pub card: bool,
+    #[serde(default)]
+    pub slug: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub links: Vec<Link>,
+    /// Host names it had before the Bank: a request for one goes to its path here.
+    #[serde(default)]
+    pub old_hosts: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Link {
+    pub label: String,
+    pub href: String,
+}
+
+fn default_health() -> String {
+    "/health".into()
+}
+fn default_role() -> Role {
+    Role::User
+}
+fn yes() -> bool {
+    true
+}
+fn role<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Role, D::Error> {
+    let s = String::deserialize(d)?;
+    Role::parse(&s)
+        .ok_or_else(|| serde::de::Error::custom(format!("role must be user or admin, not {s:?}")))
+}
+
+/// Every function, checked.
+#[derive(Debug, Clone)]
+pub struct Functions {
+    all: Vec<Function>,
+}
+
+impl Functions {
+    pub fn load(path: &Path) -> anyhow::Result<Self> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| anyhow::anyhow!("can't read FUNCTIONS_FILE {}: {e}", path.display()))?;
+        Self::parse(&text).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))
+    }
+
+    pub fn parse(text: &str) -> anyhow::Result<Self> {
+        let file: File = toml::from_str(text)?;
+        let mut all = file.function;
+        for f in &mut all {
+            f.url = f.url.trim_end_matches('/').to_string();
+            let p = &f.prefix;
+            let ok = p.len() > 1
+                && p.starts_with('/')
+                && !p.ends_with('/')
+                && p.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"/-_".contains(&b))
+                && !p.contains("//");
+            if !ok {
+                anyhow::bail!(
+                    "{}: prefix {p:?} must look like /name or /name/part (not / itself)",
+                    f.name
+                );
+            }
+            if !(f.url.starts_with("http://") || f.url.starts_with("https://")) {
+                anyhow::bail!("{}: url {:?} must be http:// or https://", f.name, f.url);
+            }
+            for path in std::iter::once(&f.health).chain(f.summary.iter()) {
+                if !path.starts_with('/') {
+                    anyhow::bail!("{}: {path:?} must be a path starting with /", f.name);
+                }
+            }
+            if f.slug.is_empty() {
+                f.slug = p.rsplit('/').next().unwrap_or_default().to_string();
+            }
+        }
+        for (i, f) in all.iter().enumerate() {
+            if all[..i].iter().any(|g| g.prefix == f.prefix) {
+                anyhow::bail!("two functions claim {}", f.prefix);
+            }
+        }
+        if all.iter().any(|f| f.url.starts_with("https://"))
+            && all.iter().any(|f| f.url.starts_with("http://"))
+        {
+            anyhow::bail!("the functions' urls must all be https://, or all http://");
+        }
+        // Longest prefix first, so the first match is the right one.
+        all.sort_by_key(|f| std::cmp::Reverse(f.prefix.len()));
+        Ok(Self { all })
+    }
+
+    /// Who owns `path`: the longest prefix it matches whole.
+    pub fn owner(&self, path: &str) -> Option<&Function> {
+        self.all.iter().find(|f| {
+            path == f.prefix
+                || path
+                    .strip_prefix(f.prefix.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
+    }
+
+    /// The function that used to live at `host` (without its port), if any.
+    pub fn moved_from(&self, host: &str) -> Option<&Function> {
+        let host = host.rsplit_once(':').map_or(host, |(h, _)| h);
+        self.all
+            .iter()
+            .find(|f| f.old_hosts.iter().any(|o| o.eq_ignore_ascii_case(host)))
+    }
+
+    pub fn all(&self) -> &[Function] {
+        &self.all
+    }
+
+    /// The home page's cards `role` may see, by path.
+    pub fn cards(&self, role: Role) -> Vec<&Function> {
+        let mut cards: Vec<_> = self
+            .all
+            .iter()
+            .filter(|f| f.card && (f.role == Role::User || role == Role::Admin))
+            .collect();
+        cards.sort_by(|a, b| a.prefix.cmp(&b.prefix));
+        cards
+    }
+
+    /// Whether the components are reached over https.
+    pub fn https(&self) -> bool {
+        self.all.iter().any(|f| f.url.starts_with("https://"))
+    }
+}
+
+/// Whether a path is plain enough to route: no `..` or `.` segments, no `//`, no
+/// backslashes, and no percent-encoded dots, slashes or backslashes, which a component
+/// might decode into something that isn't under its prefix.
+pub fn plain_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    path.starts_with('/')
+        && !path.contains("//")
+        && !path.contains('\\')
+        && !["%2e", "%2f", "%5c", "%00"]
+            .iter()
+            .any(|e| lower.contains(e))
+        && !path.split('/').any(|seg| seg == "." || seg == "..")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LIST: &str = r#"
+[[function]]
+name = "Money"
+prefix = "/money"
+url = "http://money-app:3000/"
+summary = "/money/summary.json"
+
+[[function]]
+name = "Payments"
+prefix = "/money/payments"
+url = "http://payment-app:3000"
+card = false
+old_hosts = ["payments.localhost"]
+
+[[function]]
+name = "Identity"
+prefix = "/identity"
+url = "http://identity:3000"
+
+[[function]]
+name = "Loans"
+prefix = "/loans"
+url = "http://loans:3000"
+role = "admin"
+"#;
+
+    #[test]
+    fn longest_prefix_wins() {
+        let f = Functions::parse(LIST).unwrap();
+        let owner = |p| f.owner(p).map(|f| f.name.as_str());
+        assert_eq!(owner("/money"), Some("Money"));
+        assert_eq!(owner("/money/activity"), Some("Money"));
+        assert_eq!(owner("/money/payments"), Some("Payments"));
+        assert_eq!(owner("/money/payments/payments/3/status"), Some("Payments"));
+        assert_eq!(owner("/money/paymentsx"), Some("Money"));
+        assert_eq!(owner("/moneyx"), None);
+        assert_eq!(owner("/"), None);
+        assert_eq!(owner("/identity/sign-in"), Some("Identity"));
+        assert_eq!(f.owner("/money").unwrap().url, "http://money-app:3000");
+        assert_eq!(f.owner("/money").unwrap().slug, "money");
+        assert_eq!(
+            f.moved_from("Payments.localhost:443")
+                .map(|f| f.prefix.as_str()),
+            Some("/money/payments")
+        );
+        assert!(f.moved_from("bank.localhost").is_none());
+    }
+
+    #[test]
+    fn cards_by_role() {
+        let f = Functions::parse(LIST).unwrap();
+        let names = |r| {
+            f.cards(r)
+                .iter()
+                .map(|f| f.name.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(Role::User), ["Identity", "Money"]);
+        assert_eq!(names(Role::Admin), ["Identity", "Loans", "Money"]);
+    }
+
+    #[test]
+    fn refuses_bad_lists() {
+        let one = |prefix: &str, url: &str| {
+            format!("[[function]]\nname = \"X\"\nprefix = \"{prefix}\"\nurl = \"{url}\"\n")
+        };
+        assert!(Functions::parse(&one("/", "http://x")).is_err());
+        assert!(Functions::parse(&one("/x/", "http://x")).is_err());
+        assert!(Functions::parse(&one("x", "http://x")).is_err());
+        assert!(Functions::parse(&one("/x", "ftp://x")).is_err());
+        assert!(
+            Functions::parse(&format!(
+                "{}{}",
+                one("/x", "http://a"),
+                one("/x", "http://b")
+            ))
+            .is_err()
+        );
+        assert!(
+            Functions::parse(&format!(
+                "{}{}",
+                one("/x", "http://a"),
+                one("/y", "https://b")
+            ))
+            .is_err()
+        );
+        assert!(
+            Functions::parse(
+                "[[function]]\nname = \"X\"\nprefix = \"/x\"\nurl = \"http://x\"\nrole = \"boss\"\n"
+            )
+            .is_err()
+        );
+        assert!(
+            Functions::parse(
+                "[[function]]\nname = \"X\"\nprefix = \"/x\"\nurl = \"http://x\"\nsurprise = 1\n"
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn the_shipped_lists_parse() {
+        for text in [
+            include_str!("../../../k8s/bank/functions.toml"),
+            include_str!("../functions.compose.toml"),
+        ] {
+            let f = Functions::parse(text).unwrap();
+            assert_eq!(f.owner("/money/payments/x").unwrap().name, "Payments");
+            assert_eq!(f.moved_from("users.localhost").unwrap().prefix, "/identity");
+            assert_eq!(f.cards(Role::User).len(), 3);
+        }
+    }
+
+    #[test]
+    fn plain_paths() {
+        for ok in ["/money", "/money/payments?x=1", "/a-b_c/1"] {
+            assert!(plain_path(ok), "{ok}");
+        }
+        for bad in [
+            "money",
+            "/money/../identity",
+            "/money/./x",
+            "//evil",
+            "/a\\b",
+            "/money/%2e%2e/identity",
+            "/money/%2F",
+            "/x/..",
+            "/x%00",
+        ] {
+            assert!(!plain_path(bad), "{bad}");
+        }
+    }
+}

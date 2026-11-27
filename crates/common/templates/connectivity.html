@@ -8,7 +8,7 @@
     <h1>Connectivity</h1>
     <p class="muted">Live check of every hop the {{ app.name }} app depends on.</p>
   </div>
-  <a class="button" href="/connectivity">Check again</a>
+  <a class="button" href="{{ app.base }}/connectivity">Check again</a>
 </div>
 
 <ol class="chain">
@@ -58,5 +58,5 @@
   </li>
 </ol>
 
-<p class="muted footnote">Checked {{ status.checked_at }} · JSON at <a href="/status">/status</a></p>
+<p class="muted footnote">Checked {{ status.checked_at }} · JSON at <a href="{{ app.base }}/status">{{ app.base }}/status</a></p>
 {% endblock %}

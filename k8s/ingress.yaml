@@ -1,15 +1,17 @@
-# Each web app gets its own host name on Rancher Desktop's Traefik, served over HTTPS only
-# (port 443). Plain HTTP on port 80 is redirected here (https-redirect.yaml), so the
-# sign-in never crosses unencrypted.
+# One public host, https://bank.localhost, served over HTTPS only (port 443) by the Bank,
+# which routes each path to its function (k8s/bank/functions.toml). Plain HTTP on port 80
+# is redirected here (https-redirect.yaml), so the sign-in never crosses unencrypted.
+# The old per-app hosts (money.localhost, payments.localhost, …) reach the Bank too, which
+# sends them to their function's path on bank.localhost.
 # The certificate (web-tls) is from `settlement-app certgen`; trust its ca.crt in your
-# browser, or accept the warning once per host.
+# browser, or accept the warning once.
 # *.localhost always points at your own machine, so no hosts-file edits are needed.
-# Traefik then connects to each app over HTTPS too (its Service's annotations and
-# traefik-backend-tls.yaml). The Broker and database are deliberately not exposed.
+# Traefik connects to the Bank over HTTPS too (its Service's annotations and
+# traefik-backend-tls.yaml). Nothing else is exposed.
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
-  name: web-apps
+  name: bank
   annotations:
     traefik.ingress.kubernetes.io/router.entrypoints: websecure
     traefik.ingress.kubernetes.io/router.tls: "true"
@@ -29,43 +31,42 @@ spec:
     - host: bank.localhost
       http:
         paths:
-          # Only Identity's pages: its /internal/… session checks stay inside the cluster.
-          - path: /identity
+          - path: /
             pathType: Prefix
-            backend: { service: { name: identity, port: { name: http } } }
+            backend: { service: { name: bank, port: { name: http } } }
     - host: money.localhost
       http:
         paths:
           - path: /
             pathType: Prefix
-            backend: { service: { name: money-app, port: { name: http } } }
+            backend: { service: { name: bank, port: { name: http } } }
     - host: payments.localhost
       http:
         paths:
           - path: /
             pathType: Prefix
-            backend: { service: { name: payment-app, port: { name: http } } }
+            backend: { service: { name: bank, port: { name: http } } }
     - host: transfers.localhost
       http:
         paths:
           - path: /
             pathType: Prefix
-            backend: { service: { name: transfer-app, port: { name: http } } }
+            backend: { service: { name: bank, port: { name: http } } }
     - host: accounts.localhost
       http:
         paths:
           - path: /
             pathType: Prefix
-            backend: { service: { name: account-app, port: { name: http } } }
+            backend: { service: { name: bank, port: { name: http } } }
     - host: settlement.localhost
       http:
         paths:
           - path: /
             pathType: Prefix
-            backend: { service: { name: settlement-app, port: { name: http } } }
+            backend: { service: { name: bank, port: { name: http } } }
     - host: users.localhost
       http:
         paths:
           - path: /
             pathType: Prefix
-            backend: { service: { name: users-app, port: { name: http } } }
+            backend: { service: { name: bank, port: { name: http } } }

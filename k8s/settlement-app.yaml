@@ -8,11 +8,6 @@ apiVersion: v1
 kind: Service
 metadata:
   name: settlement-app
-  annotations:
-    # The app serves HTTPS: Traefik connects with TLS, checking the certificate against
-    # the internal CA and the name settlement-app.payment-system.svc (traefik-backend-tls.yaml).
-    traefik.ingress.kubernetes.io/service.serversscheme: https
-    traefik.ingress.kubernetes.io/service.serverstransport: payment-system-settlement-app@kubernetescrd
 spec:
   selector:
     app.kubernetes.io/name: settlement-app
@@ -70,12 +65,11 @@ spec:
               value: https://broker:8080
             - name: BROKER_CA
               value: /certs/ca.crt
-            # Only Traefik can reach this app (see network-policy.yaml), so the browser's
-            # address is the last X-Forwarded-For entry: the sign-in limits use it.
-            - name: BEHIND_PROXY
-              value: "true"
-            - name: HUB_URL
-              value: https://money.localhost
+            # Every page checks the browser's session with Identity (cached 10 s).
+            - name: IDENTITY_URL
+              value: https://identity:3000
+            - name: SESSION_CHECK_TOKEN
+              valueFrom: { secretKeyRef: { name: identity-keys, key: SESSION_CHECK_TOKEN } }
             # A folder of its own on the volume: the volume's root is world-writable and
             # owned by root, but this one the app keeps owner-only (0700).
             - name: OUTBOX_DIR
@@ -86,7 +80,7 @@ spec:
             # Our details at each scheme (test values; see services/settlement-app/src/main.rs).
             - name: ORIGINATOR_NAME
               value: Payment System Test
-            # Its own HTTPS certificate (from `certgen`): Traefik and the Money hub connect
+            # Its own HTTPS certificate (from `certgen`): the Bank and the Money hub connect
             # over TLS.
             - name: TLS_CERT
               value: /certs/settlement-app.crt

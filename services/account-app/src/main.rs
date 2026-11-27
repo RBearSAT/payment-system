@@ -7,12 +7,13 @@ mod pages;
 use common::webapp::{self, AppInfo, NavLink};
 
 static APP: AppInfo = AppInfo {
-    name: "Accounts",
+    name: "Account Management",
     slug: "accounts",
+    base: "/accounts",
     description: "Open and manage accounts.",
     nav: &[NavLink {
         label: "Accounts",
-        href: "/",
+        href: "",
     }],
     broker_token: "APP_TOKEN",
     admins_only: false,

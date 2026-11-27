@@ -25,7 +25,9 @@ use common::{
     accounts::{Account, AccountKind, AccountStatus, NewAccount, NewAccountDetails, UsAccountType},
     broker::BrokerError,
     sensitive::Sensitive,
-    webapp::{AppContext, AppInfo, Notice, PageError, Tab, capitalize, render},
+    webapp::{
+        AppContext, AppInfo, HomeLine, HomeSummary, Notice, PageError, Tab, capitalize, render,
+    },
 };
 use serde::Deserialize;
 
@@ -37,6 +39,22 @@ pub fn routes() -> Router<AppContext> {
         .route("/", get(list))
         .route("/accounts", post(create))
         .route("/accounts/{id}/status", post(change_status))
+        .route("/summary.json", get(summary_json))
+}
+
+/// Headline numbers for this function's card on the Bank's home page.
+async fn summary_json(State(ctx): State<AppContext>) -> Result<axum::Json<HomeSummary>, PageError> {
+    let s = ctx.broker.summary().await?;
+    let line = |label: &str, status| HomeLine {
+        label: label.into(),
+        value: s.account_count(status).to_string(),
+    };
+    Ok(axum::Json(HomeSummary {
+        lines: vec![
+            line("Active", AccountStatus::Active),
+            line("Frozen", AccountStatus::Frozen),
+        ],
+    }))
 }
 
 // ---- View models ----
@@ -126,7 +144,7 @@ fn kind_tabs(active: AccountKind) -> Vec<Tab> {
         .into_iter()
         .map(|k| Tab {
             label: k.label(),
-            href: format!("/?new={k}#open"),
+            href: format!("{}?new={k}#open", common::webapp::base()),
             active: k == active,
         })
         .collect()
@@ -134,8 +152,8 @@ fn kind_tabs(active: AccountKind) -> Vec<Tab> {
 
 fn list_url(filter: Option<AccountStatus>) -> String {
     match filter {
-        Some(s) => format!("/?status={s}"),
-        None => "/".into(),
+        Some(s) => format!("{}?status={s}", common::webapp::base()),
+        None => common::webapp::base().into(),
     }
 }
 
@@ -381,7 +399,12 @@ async fn create(
         return rejected(msg).await;
     }
     match ctx.broker.create_account(&new).await {
-        Ok(account) => Ok(Redirect::to(&format!("/?opened={}", account.id)).into_response()),
+        Ok(account) => {
+            Ok(
+                Redirect::to(&format!("{}?opened={}", common::webapp::base(), account.id))
+                    .into_response(),
+            )
+        }
         // E.g. it's already open: show the reason on the form.
         Err(BrokerError::Rejected(msg)) => rejected(msg).await,
         Err(e) => Err(e.into()),

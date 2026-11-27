@@ -7,7 +7,8 @@
 //! Keys (see `settlement-app keygen`): `SEAL_PUBLIC_KEY` seals account numbers (the
 //! Broker can't open them), `FINGERPRINT_KEY` spots duplicate accounts, and two tokens
 //! say who's calling: `APP_TOKEN` (the web apps) and `SETTLEMENT_TOKEN` (the Settlement
-//! app). See `auth.rs` for what each may do.
+//! app). See `auth.rs` for what each may do. `IDENTITY_PUBLIC_KEY` (from `identity keygen`)
+//! checks the identity tokens the components send for the person signed in.
 
 mod account_checks;
 mod accounts;
@@ -46,8 +47,10 @@ pub struct Keys {
     pub fingerprints: Fingerprinter,
     pub settlement_token: Zeroizing<String>,
     pub app_token: Zeroizing<String>,
-    /// The Users app's token.
+    /// The old Users app's token (`/users`, until the Broker's own users go).
     pub admin_token: Zeroizing<String>,
+    /// Checks Identity's tokens: who is signed in, in Identity's own words.
+    pub identity: common::identity_token::Verifier,
 }
 
 impl Keys {
@@ -79,6 +82,12 @@ impl Keys {
             settlement_token,
             app_token,
             admin_token,
+            identity: common::identity_token::Verifier::from_base64(
+                &var("IDENTITY_PUBLIC_KEY").map_err(|_| {
+                    anyhow::anyhow!("IDENTITY_PUBLIC_KEY must be set (from `identity keygen`)")
+                })?,
+                common::identity_token::BROKER,
+            )?,
         })
     }
 }

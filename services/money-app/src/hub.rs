@@ -1,16 +1,18 @@
 //! The hub page (`GET /`).
 //!
-//! Each component card needs two addresses: the **public** one the browser opens (e.g.
-//! http://payments.localhost) and the **internal** one the hub uses to check it's up
-//! (e.g. http://payment-app:3000 inside the cluster). Both come from environment
-//! variables, with defaults for Kubernetes:
+//! Each component card needs two addresses: the path on the Bank the browser opens (e.g.
+//! /money/payments) and the **internal** one the hub uses to check it's up (e.g.
+//! http://payment-app:3000 inside the cluster). Both come from environment variables,
+//! with defaults for Kubernetes:
 //!
-//! | Component | Public link (`*_URL`)        | Health check (`*_INTERNAL_URL`) |
-//! |-----------|------------------------------|---------------------------------|
-//! | Payments  | `http://payments.localhost`  | `http://payment-app:3000`       |
-//! | Transfers | `http://transfers.localhost` | `http://transfer-app:3000`      |
-//! | Accounts  | `http://accounts.localhost`  | `http://account-app:3000`       |
-//! | Settlement | `http://settlement.localhost` | `http://settlement-app:3000`   |
+//! | Component | Link (`*_URL`)      | Health check (`*_INTERNAL_URL`) |
+//! |-----------|---------------------|---------------------------------|
+//! | Payments  | `/money/payments`   | `http://payment-app:3000`       |
+//! | Transfers | `/money/transfers`  | `http://transfer-app:3000`      |
+//! | Accounts  | `/accounts`         | `http://account-app:3000`       |
+//! | Settlement | `/money/settlement` | `http://settlement-app:3000`   |
+//!
+//! `GET /money/summary.json` gives the Bank's home page Money's headline numbers.
 //!
 //! Everything is fetched in parallel, and each part degrades on its own: if the Broker is
 //! down the cards still show and link, just without numbers.
@@ -22,13 +24,13 @@ use std::{
 };
 
 use askama::Template;
-use axum::{Router, extract::State, response::Html, routing::get};
+use axum::{Json, Router, extract::State, response::Html, routing::get};
 use common::{
     accounts::AccountStatus,
     broker::{BrokerStatus, Summary},
     instructions::{InstructionKind, InstructionStatus},
     money,
-    webapp::{AppContext, AppInfo, PageError, render},
+    webapp::{AppContext, AppInfo, HomeLine, HomeSummary, PageError, render},
 };
 
 /// One component the hub links to.
@@ -75,7 +77,7 @@ pub fn routes() -> anyhow::Result<Router<AppContext>> {
             "payments",
             "Create and track payments.",
             "PAYMENTS",
-            "http://payments.localhost",
+            "/money/payments",
             "http://payment-app:3000",
             Shows::Instructions(InstructionKind::Payment),
         ),
@@ -84,7 +86,7 @@ pub fn routes() -> anyhow::Result<Router<AppContext>> {
             "transfers",
             "Move money between accounts.",
             "TRANSFERS",
-            "http://transfers.localhost",
+            "/money/transfers",
             "http://transfer-app:3000",
             Shows::Instructions(InstructionKind::Transfer),
         ),
@@ -93,7 +95,7 @@ pub fn routes() -> anyhow::Result<Router<AppContext>> {
             "accounts",
             "Open and manage accounts.",
             "ACCOUNTS",
-            "http://accounts.localhost",
+            "/accounts",
             "http://account-app:3000",
             Shows::Accounts,
         ),
@@ -102,7 +104,7 @@ pub fn routes() -> anyhow::Result<Router<AppContext>> {
             "settlement",
             "Send instructions to the banks in transaction files.",
             "SETTLEMENT",
-            "http://settlement.localhost",
+            "/money/settlement",
             "http://settlement-app:3000",
             Shows::Settlement,
         ),
@@ -119,7 +121,31 @@ pub fn routes() -> anyhow::Result<Router<AppContext>> {
             c.health_url
         );
     }
-    Ok(Router::new().route("/", get(move |State(ctx)| page(hub.clone(), ctx))))
+    Ok(Router::new()
+        .route("/", get(move |State(ctx)| page(hub.clone(), ctx)))
+        .route("/summary.json", get(summary_json)))
+}
+
+/// Money's headline numbers for its card on the Bank's home page.
+async fn summary_json(State(ctx): State<AppContext>) -> Result<Json<HomeSummary>, PageError> {
+    let s = ctx.broker.summary().await?;
+    let lines = [
+        (
+            "Awaiting a file",
+            s.status_count(InstructionStatus::Pending),
+        ),
+        ("At the bank", s.status_count(InstructionStatus::Submitted)),
+        ("Completed", s.status_count(InstructionStatus::Completed)),
+    ];
+    Ok(Json(HomeSummary {
+        lines: lines
+            .into_iter()
+            .map(|(label, n)| HomeLine {
+                label: label.into(),
+                value: n.to_string(),
+            })
+            .collect(),
+    }))
 }
 
 // ---- View model ----

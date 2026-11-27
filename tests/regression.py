@@ -4,16 +4,17 @@
     python tests/regression.py --keep     # keep the logs, keys and outbox files afterwards
     python tests/regression.py --no-build # use the debug binaries already built
 
-It starts a throwaway stack: its own Postgres (a Docker container), the Broker, the
-Payment, Transfer, Account, Settlement and Money apps, and fresh keys. Nothing touches
-Compose or the Kubernetes cluster. It then exercises every account kind, every rail, the
-instruction and account lifecycles, the Settlement API and files, the web pages, who may
-call what (tokens, sign-in, cross-site forms), TLS (app -> Broker over HTTPS, Broker ->
-Postgres with verify-full, Postgres refusing plain connections), and checks that full
-account numbers never appear outside the transaction files.
+It starts a throwaway stack: its own Postgres (a Docker container), the Broker, Identity,
+the Bank, the Payment, Transfer, Account, Settlement and Money apps, and fresh keys.
+Nothing touches Compose or the Kubernetes cluster. It then exercises every account kind,
+every rail, the instruction and account lifecycles, the Settlement API and files, the web
+pages, who may call what (tokens, sessions, cross-site forms), the Bank's routing, TLS
+(app -> Broker over HTTPS, Broker -> Postgres with verify-full, Postgres refusing plain
+connections), and checks that full account numbers never appear outside the transaction
+files.
 
 Needs Python 3.9+ (standard library only), Docker and cargo. Exits 0 when every check
-passes. Ports: Postgres on $REGRESSION_DB_PORT (55433), the services on 18181 and 13100-13111.
+passes. Ports: Postgres on $REGRESSION_DB_PORT (55433), the services on 18181 and 13100-13112.
 """
 
 import argparse
@@ -55,8 +56,14 @@ TODAY = datetime.datetime.now(datetime.timezone.utc).date()
 FAR = TODAY.year + 4
 LAST_MONTH = (TODAY.year, TODAY.month - 1) if TODAY.month > 1 else (TODAY.year - 1, 12)
 P = dict(broker=18181, money=13100, payments=13101, transfers=13102, accounts=13103,
-         settlement=13104, wrongkey=13105, othercak=13106, tlsapp=13107, tlshub=13108, users=13109,
-         identity=13110, identity2=13111)
+         settlement=13104, wrongkey=13105, othercak=13106, tlsapp=13107, tlshub=13108, bank=13109,
+         identity=13110, identity2=13111, noident=13112)
+# Where each component lives on the Bank: tests give paths relative to it ("/payments"),
+# and req() puts them under it ("/money/payments/payments").
+BASES = dict(money="/money", payments="/money/payments", transfers="/money/transfers", accounts="/accounts",
+             settlement="/money/settlement", wrongkey="/money/settlement", othercak="/money/payments",
+             tlsapp="/money/payments", tlshub="/money", noident="/money/payments")
+BASE_OF = {P[k]: v for k, v in BASES.items()}
 # Served over HTTPS (our CA), like every hop in Kubernetes: the Broker, and one web app.
 TLS_PORTS = (P["broker"], P["tlsapp"])
 
@@ -81,17 +88,50 @@ def start(name):
 
 # ---------------------------------------------------------------- HTTP helpers
 
-WEB_AUTH = None  # "Basic …" for the web apps, as alice; set in boot()
-BOB_AUTH = None  # the same, as bob (role user)
+WEB_AUTH = None  # "Basic alice:…": alice's name and password; set in boot()
+BOB_AUTH = None  # the same, for bob (role user)
 BOB_PW = None  # bob's password
-ADMIN_TOKEN = None  # the Users app's token
+ADMIN_TOKEN = None  # the old Users app's token (the Broker's /users)
+SESSION = None  # alice's session token, from signing in at Identity in boot()
 
 
-def req(port, method, path, body=None, headers=None, form=None, raw=None, anon=False):
-    """One HTTP request. Web apps get the sign-in unless `anon` or `headers` has its own."""
+def under(port, path):
+    """`path` under the component's base, unless it's the open /health."""
+    base = BASE_OF[port]
+    if path == "/health":
+        return path
+    if path == "/":
+        return base
+    if path.startswith("/?"):
+        return base + path[1:]
+    return base + path
+
+
+def credentials(auth):
+    name, pw = base64.b64decode(auth.split()[1]).decode().split(":", 1)
+    return name, pw
+
+
+def req(port, method, path, body=None, headers=None, form=None, raw=None, anon=False, exact=False):
+    """One HTTP request. A component's `path` is relative to its base (unless `exact`),
+    and it's sent with alice's session unless `anon` or `headers` has its own cookie.
+    `headers` may name someone with "authorization: Basic name:password" instead: they
+    sign in at Identity first, and the request carries their fresh session (or none, if
+    the sign-in was refused)."""
     h = dict(headers or {})
-    if port != P["broker"] and not anon and "authorization" not in h:
-        h["authorization"] = WEB_AUTH
+    if port in BASE_OF:
+        if not exact:
+            path = under(port, path)
+        auth = h.pop("authorization", None)
+        if not anon and "cookie" not in h:
+            if auth is None or auth == WEB_AUTH:
+                token = SESSION
+            else:
+                token = session_for(*credentials(auth))
+            if token:
+                h["cookie"] = f"__Host-session={token}"
+    elif port == P["bank"] and not anon and "cookie" not in h:
+        h["cookie"] = f"__Host-session={SESSION}"
     data = None
     if form is not None:
         data = urllib.parse.urlencode(form, encoding="utf-8").encode()
@@ -124,11 +164,12 @@ TOKEN = None      # SETTLEMENT_TOKEN
 APP_TOKEN = None  # the web apps' token
 
 
-def broker(method, path, body=None, raw=None, auth=False, token=None, anon=False, user="regress-bot"):
+def broker(method, path, body=None, raw=None, auth=False, token=None, anon=False, user="regress-bot",
+           headers=None):
     """A Broker call with the web apps' token; `auth` = the Settlement token instead,
     `token` = that exact token, `anon` = none. `user` is the person it's made for
     (X-Acting-User), None for no one."""
-    h = {}
+    h = dict(headers or {})
     if not anon:
         h["authorization"] = f"Bearer {token or (TOKEN if auth else APP_TOKEN)}"
     if user is not None:
@@ -261,9 +302,47 @@ def broker_migrate(password, url=None):
                           text=True, encoding="utf-8", timeout=120)
 
 
+def bank_functions():
+    """The Bank's function list for this test: the components on their local ports."""
+    out = []
+    for name, prefix, app, card, summary, old in (
+            ("Identity", "/identity", "identity", True, None, "users.localhost"),
+            ("Account Management", "/accounts", "accounts", True, "/accounts/summary.json", "accounts.localhost"),
+            ("Money", "/money", "money", True, "/money/summary.json", "money.localhost"),
+            ("Payments", "/money/payments", "payments", False, None, "payments.localhost"),
+            ("Transfers", "/money/transfers", "transfers", False, None, "transfers.localhost"),
+            ("Settlement", "/money/settlement", "settlement", False, None, "settlement.localhost")):
+        out.append(f'[[function]]\nname = "{name}"\nprefix = "{prefix}"\nurl = "http://127.0.0.1:{P[app]}"\n'
+                   f'card = {"true" if card else "false"}\nold_hosts = ["{old}"]\n'
+                   + (f'summary = "{summary}"\n' if summary else "") + "\n")
+    return "".join(out)
+
+
+def identity_keygen():
+    out = identity_cmd(["keygen"], {})
+    keys = {}
+    for line in out.stdout.splitlines():
+        if "=" in line and not line.startswith("#"):
+            k, v = line.split("=", 1)
+            keys[k] = v
+    return keys
+
+
+def session_for(name, password):
+    """Sign in at Identity as `name`: the new session's token, or None if refused."""
+    s, h, _ = ident("POST", "/identity/sign-in", form={"name": name, "password": password})
+    return session_of(h) if s == 303 else None
+
+
+def to_sign_in(s, loc):
+    return s in (302, 303) and loc.startswith("/identity/sign-in?return=")
+
+
 def boot():
     global TOKEN, APP_TOKEN, ADMIN_TOKEN, WEB_AUTH, BOB_AUTH, BOB_PW, DB_URL, BROKER_DB_PASSWORD
+    global IKEYS, SESSION
     keys, other = keygen(), keygen()
+    IKEYS = identity_keygen()
     BROKER_DB_PASSWORD = keys["BROKER_DB_PASSWORD"]
     out = broker_migrate(BROKER_DB_PASSWORD)
     check("`broker migrate` (as the admin) applies the migrations and sets up the broker role",
@@ -287,7 +366,6 @@ def boot():
     WEB_AUTH = basic("alice", alice_pw)
     BOB_AUTH = basic("bob", bob_pw)
     BOB_PW = bob_pw
-    web = {}
     outbox = os.path.join(WORK, "outbox")
     os.makedirs(outbox, exist_ok=True)
     # Left from earlier runs: one file past the 14 days, one recent but loosened.
@@ -306,10 +384,17 @@ def boot():
     launch("broker", "broker", dict(DATABASE_URL=DB_URL, PORT=str(P["broker"]), **tls,
                                     SEAL_PUBLIC_KEY=keys["SEAL_PUBLIC_KEY"],
                                     FINGERPRINT_KEY=keys["FINGERPRINT_KEY"], SETTLEMENT_TOKEN=TOKEN,
-                                    APP_TOKEN=APP_TOKEN, ADMIN_TOKEN=ADMIN_TOKEN))
+                                    APP_TOKEN=APP_TOKEN, ADMIN_TOKEN=ADMIN_TOKEN,
+                                    IDENTITY_PUBLIC_KEY=IKEYS["IDENTITY_PUBLIC_KEY"]))
     check("Broker starts as the broker role", wait_up(P["broker"]))
     made = [make_user("bob", bob_pw)[0], make_user("regress-bot", secrets.token_urlsafe(18))[0]]
     check("an admin adds users through the Broker", made == [201, 201], str(made))
+    # Identity: its own database, with the Broker's users copied in. Everyone signs in there.
+    identity_setup()
+    SESSION = session_for("alice", alice_pw)
+    check("alice signs in at Identity with the password she had at the Broker", SESSION is not None)
+    web = dict(IDENTITY_URL=f"http://127.0.0.1:{P['identity']}",
+               SESSION_CHECK_TOKEN=IKEYS["SESSION_CHECK_TOKEN"])
     burl = f"https://127.0.0.1:{P['broker']}"
     launch("settlement", "settlement-app", dict(BROKER_URL=burl, PORT=str(P["settlement"]),
                                                 SEAL_PRIVATE_KEY=keys["SEAL_PRIVATE_KEY"],
@@ -327,7 +412,10 @@ def boot():
         TRANSFERS_INTERNAL_URL=f"http://127.0.0.1:{P['transfers']}",
         ACCOUNTS_INTERNAL_URL=f"http://127.0.0.1:{P['accounts']}",
         SETTLEMENT_INTERNAL_URL=f"http://127.0.0.1:{P['settlement']}"))
-    launch("users", "users-app", dict(BROKER_URL=burl, PORT=str(P["users"]), ADMIN_TOKEN=ADMIN_TOKEN, **ca))
+    # A component whose Identity can't be reached: it must refuse, not let anyone in.
+    launch("noident", "payment-app", dict(BROKER_URL=burl, PORT=str(P["noident"]), APP_TOKEN=APP_TOKEN, **ca,
+                                          IDENTITY_URL="http://127.0.0.1:9",
+                                          SESSION_CHECK_TOKEN=IKEYS["SESSION_CHECK_TOKEN"]))
     launch("othercak", "payment-app", dict(BROKER_URL=burl, PORT=str(P["othercak"]), APP_TOKEN=APP_TOKEN,
                                            BROKER_CA=os.path.join(WORK, "other-certs", "ca.crt"), **web))
     # As in Kubernetes: an app serving HTTPS with its own certificate, and a Money hub that
@@ -339,8 +427,14 @@ def boot():
     launch("tlshub", "money-app", dict(
         BROKER_URL=burl, PORT=str(P["tlshub"]), APP_TOKEN=APP_TOKEN, **web, **ca,
         **{f"{c}_INTERNAL_URL": tls_app for c in ("PAYMENTS", "TRANSFERS", "ACCOUNTS", "SETTLEMENT")}))
-    for app in ("settlement", "wrongkey", "accounts", "payments", "transfers", "money", "users", "othercak",
-                "tlsapp", "tlshub"):
+    # The Bank in front of them all.
+    functions = os.path.join(WORK, "functions.toml")
+    with open(functions, "w", encoding="utf-8") as f:
+        f.write(bank_functions())
+    launch("bank", "bank", dict(FUNCTIONS_FILE=functions, PORT=str(P["bank"]), PUBLIC_URL="https://bank.localhost",
+                                **web))
+    for app in ("settlement", "wrongkey", "accounts", "payments", "transfers", "money", "othercak",
+                "tlsapp", "tlshub", "noident", "bank"):
         check(f"{app} app starts", wait_up(P[app]))
     ach = os.path.join(outbox, "ach")
     check("outbox: a file past 14 days is deleted at start-up",
@@ -1009,35 +1103,43 @@ def access_tests(R):
     check("cancel without a token (401)", s == 401)
     check("cancel with the web apps' token", set_status(pend["id"], "cancelled")[0] == 200)
 
-    start("Web apps: sign-in")
+    start("Web apps: sessions")
     for app in ("money", "payments", "transfers", "accounts", "settlement"):
-        s, _, _, _ = req(P[app], "GET", "/", anon=True)
-        check(f"{app}: a page without signing in (401)", s == 401, str(s))
-    c = http.client.HTTPConnection("127.0.0.1", P["payments"], timeout=30)
-    c.request("GET", "/")
-    r = c.getresponse()
-    r.read()
-    challenge = r.getheader("www-authenticate") or ""
-    c.close()
-    check("401 asks the browser to sign in", challenge.startswith("Basic realm="), challenge)
-    wrong = "Basic " + base64.b64encode(b"alice:not-the-password-at-all").decode()
-    check("wrong password (401)", req(P["payments"], "GET", "/", headers={"authorization": wrong})[0] == 401)
-    alice_pw = base64.b64decode(WEB_AUTH.split()[1]).decode().split(":", 1)[1]
-    for label, name in (("someone not in the users file", "admin"), ("bob, with alice's password", "bob")):
-        s = req(P["payments"], "GET", "/", headers={"authorization": basic(name, alice_pw)})[0]
-        check(f"{label} can't sign in (401)", s == 401, str(s))
+        s, _, _, loc = req(P[app], "GET", "/", anon=True)
+        check(f"{app}: a page without a session goes to sign in, and back",
+              s == 303 and loc == f"/identity/sign-in?return={BASES[app]}", f"{s} {loc}")
+    s, _, _, loc = req(P["payments"], "GET", "/?status=pending", anon=True)
+    check("... query string included", loc == "/identity/sign-in?return=/money/payments%3Fstatus%3Dpending", loc)
+    r = http_get_raw(P["payments"], "/money/payments", {"authorization": WEB_AUTH})
+    check("a name and password (HTTP Basic) no longer sign anyone in", r[0] == 303 and "www-authenticate" not in r[1],
+          str(r[0]))
+    s, _, _, loc = req(P["payments"], "GET", "/", headers={"cookie": "__Host-session=" + "A" * 43})
+    check("a made-up session token: sign in", to_sign_in(s, loc), f"{s} {loc}")
+    wrong = basic("alice", "not-the-password-at-all")
+    s, _, _, loc = req(P["payments"], "GET", "/", headers={"authorization": wrong})
+    check("a wrong password gets no session", to_sign_in(s, loc), f"{s} {loc}")
+    alice_pw = credentials(WEB_AUTH)[1]
+    for label, name in (("someone who isn't a user", "admin"), ("bob, with alice's password", "bob")):
+        s, _, _, loc = req(P["payments"], "GET", "/", headers={"authorization": basic(name, alice_pw)})
+        check(f"{label} gets no session", to_sign_in(s, loc), f"{s} {loc}")
     check("bob signs in with his own password", req(P["payments"], "GET", "/", headers={"authorization": BOB_AUTH})[0] == 200)
     for path in ("/connectivity", "/status", "/no-such-page"):
-        s, _, _, _ = req(P["accounts"], "GET", path, anon=True)
-        check(f"{path} needs signing in too (401)", s == 401, str(s))
-    check("/health stays open (probes, the Money hub)", req(P["accounts"], "GET", "/health", anon=True)[0] == 200)
+        s, _, _, loc = req(P["accounts"], "GET", path, anon=True)
+        check(f"{path} needs a session too", to_sign_in(s, loc), f"{s} {loc}")
+    check("/health stays open (probes, the Bank's home page)", req(P["accounts"], "GET", "/health", anon=True)[0] == 200)
     check("the stylesheet stays open", req(P["accounts"], "GET", "/static/style.css", anon=True)[0] == 200)
+    before = psql("SELECT count(*) FROM payment_instructions")
     s, _, _, loc = req(P["payments"], "POST", "/payments", anon=True,
                        form={"amount": "1.00", "currency": "USD", "debtor_account": R["Jane Doe"],
                              "creditor_account": R["Acme Supplies"], "reference": "anon"})
-    check("creating a payment without signing in (401)", s == 401, f"{s} {loc}")
-    s, _, _, _ = req(P["settlement"], "POST", "/files", form={"rail": "card"}, anon=True)
-    check("writing a file without signing in (401)", s == 401)
+    check("a payment form sent without a session isn't carried out: back to the page, with a notice",
+          s == 303 and loc == "/identity/sign-in?return=/money/payments&expired=1", f"{s} {loc}")
+    check("... nothing was created", psql("SELECT count(*) FROM payment_instructions") == before)
+    s, _, _, loc = req(P["settlement"], "POST", "/files", form={"rail": "card"}, anon=True)
+    check("writing a file without a session isn't done either", to_sign_in(s, loc) and "expired=1" in loc, f"{s} {loc}")
+    s, _, page, loc = req(P["noident"], "GET", "/")
+    check("a component that can't reach Identity refuses (503), without sending anyone round to sign in",
+          s == 503 and not loc and "Can't check your sign-in" in html.unescape(page), f"{s} {loc}")
 
     start("Web apps: cross-site forms")
     pay = {"amount": "1.00", "currency": "USD", "debtor_account": R["Jane Doe"],
@@ -1081,7 +1183,7 @@ def access_tests(R):
           s == 400 and broker("GET", f"/v1/transactions/{a['id']}")[1]["status"] == "submitted", str(s))
     s, _, page, _ = req(P["settlement"], "GET", "/")
     check("Settlement lists it with Complete / Fail",
-          s == 200 and f'action="/results/{a["id"]}"' in page and 'value="completed"' in page)
+          s == 200 and f'action="/money/settlement/results/{a["id"]}"' in page and 'value="completed"' in page)
     s, _, _, loc = req(P["settlement"], "POST", f"/results/{a['id']}", form={"status": "cancelled"})
     check("a bank result can't be 'cancelled' (400)", s == 400, f"{s} {loc}")
     s, _, _, loc = req(P["settlement"], "POST", f"/results/{a['id']}", form={"status": "completed"},
@@ -1090,7 +1192,7 @@ def access_tests(R):
     s, _, _, loc = req(P["settlement"], "POST", f"/results/{a['id']}", form={"status": "completed"})
     check("record Complete via the Settlement page", s == 303 and f"recorded={a['id']}" in loc, f"{s} {loc}")
     check("it's completed", broker("GET", f"/v1/transactions/{a['id']}")[1]["status"] == "completed")
-    s, _, page, _ = req(P["settlement"], "GET", loc)
+    s, _, page, _ = req(P["settlement"], "GET", loc, exact=True)
     check("the page confirms it", f"Instruction #{a['id']} recorded as completed." in page)
     s, _, page, _ = req(P["settlement"], "POST", f"/results/{a['id']}", form={"status": "failed"})
     check("recording it again shows why it can't change", s == 200 and "already completed" in page, page[-300:])
@@ -1123,12 +1225,13 @@ def tls_tests():
     except ssl.SSLCertVerificationError:
         wrong_name = "verify failed"
     check("nor under a name it doesn't carry", wrong_name == "verify failed", wrong_name)
-    # Signing in needs the Broker, so an app that can't reach it says so (502) rather than
-    # asking for the password again; its log says why.
-    s, _, _, _ = req(P["othercak"], "GET", "/status")
+    # An app that trusts another CA can't reach the Broker: its connectivity check says so,
+    # and its log says why.
+    s, js, _, _ = req(P["othercak"], "GET", "/status")
     with open(os.path.join(WORK, "othercak.log"), encoding="utf-8") as f:
         log = f.read().lower()
-    check("an app that trusts another CA can't reach the Broker", s == 502 and "certificate" in log, str(s))
+    check("an app that trusts another CA can't reach the Broker",
+          s == 200 and not js["broker"]["reachable"] and "certificate" in log, str(s))
     s, js, _, _ = req(P["payments"], "GET", "/status")
     check("the apps reach it over HTTPS", s == 200 and js["broker"]["reachable"]
           and js["broker"]["url"].startswith("https://"), str(js and js["broker"]))
@@ -1269,122 +1372,120 @@ def audit_tests(R):
     s, js, _, _ = broker("GET", "/audit?limit=5", auth=True)
     check("only the web apps may read the log (the Settlement token gets 403)", s == 403, str(s))
 
+    global R_GLOBAL
+    R_GLOBAL = R
     users_tests()
 
 
+R_GLOBAL = {}
+
+
 def users_tests():
-    start("Users app and passwords")
-    s, _, page, _ = req(P["users"], "GET", "/")
-    check("an admin opens the Users app", s == 200 and ">alice<" in page and ">bob<" in page, str(s))
-    s, _, page, _ = req(P["users"], "GET", "/", headers={"authorization": BOB_AUTH})
-    check("a user who isn't an admin can't (403)", s == 403 and "Admins only" in page, str(s))
-    s, js, _, _ = broker("GET", "/users", token=ADMIN_TOKEN, user="bob")
-    check("... nor list users at the Broker with the Users app's token (403)", s == 403, f"{s} {js}")
-    s, js, _, _ = broker("GET", "/users", user="alice")
-    check("only the Users app's token reaches /users (APP_TOKEN gets 403)", s == 403, str(s))
-    s, js, _, _ = broker("GET", "/users", token=ADMIN_TOKEN, user="alice")
-    check("the user list never includes password hashes",
-          s == 200 and "argon2" not in json.dumps(js) and "password_hash" not in json.dumps(js), str(s))
-
-    # Add carol in the Users app; she signs in.
+    start("Users across the Bank")
+    pay = {"amount": "3.00", "currency": "USD", "debtor_account": R_GLOBAL["Jane Doe"],
+           "creditor_account": R_GLOBAL["Acme Supplies"], "reference": "carol"}
     carol_pw = secrets.token_urlsafe(18)
-    s, _, page, _ = req(P["users"], "POST", "/users",
-                        form={"name": "carol", "role": "user", "password": "too-short", "confirm_password": "too-short"})
-    check("the Users app refuses a short password", s == 400 and "16 characters" in page, str(s))
-    s, _, _, loc = req(P["users"], "POST", "/users",
+    s, h, page = ident("POST", "/identity/users", cookie=SESSION,
                        form={"name": "carol", "role": "user", "password": carol_pw, "confirm_password": carol_pw})
-    check("an admin adds carol in the Users app", s == 303 and "added=carol" in loc, f"{s} {loc}")
-    s, _, page, _ = req(P["users"], "POST", "/users",
-                        form={"name": "carol", "role": "user", "password": carol_pw, "confirm_password": carol_pw})
-    check("... and can't add a second carol", s == 400 and "already" in page, str(s))
-    carol = basic("carol", carol_pw)
-    check("carol signs in", req(P["transfers"], "GET", "/", headers={"authorization": carol})[0] == 200)
-    carol_id = int(psql("SELECT id FROM users WHERE name = 'carol'"))
+    check("an admin adds carol at Identity", s == 303 and "done=added" in h.get("location", ""), f"{s} {notice_in(page)}")
+    carol = session_for("carol", carol_pw)
+    bank = lambda method, path, who, **kw: req(P["bank"], method, path, headers={"cookie": f"__Host-session={who}"}, **kw)
+    codes = {path: bank("GET", path, carol)[0] for path in
+             ("/", "/money", "/money/payments", "/money/transfers", "/money/settlement", "/accounts", "/identity/account")}
+    check("carol signs in once and uses every function through the Bank", set(codes.values()) == {200}, str(codes))
+    check("... though the Broker's own users table has never heard of her",
+          psql("SELECT count(*) FROM users WHERE name = 'carol'") == "0")
+    s, _, _, loc = bank("POST", "/money/payments/payments", carol, form=pay)
+    check("a payment carol makes is created: the Broker takes her name from Identity's token",
+          s == 303 and "created=" in loc, f"{s} {loc}")
+    row = psql("SELECT actor || '|' || via FROM audit_log WHERE action = 'instruction.create' ORDER BY id DESC LIMIT 1")
+    check("... and logged as hers", row == "carol|web apps", row)
+    if "created=" in loc:
+        set_status(int(loc.split("created=")[1]), "cancelled")
+    s, _, _, _ = bank("GET", "/identity/users", carol)
+    check("carol (role user) can't manage users (403)", s == 403, str(s))
 
-    # Set her password: the old one stops working (here at once; the app had forgotten it).
-    new_pw = secrets.token_urlsafe(18)
-    s, _, _, loc = req(P["users"], "POST", f"/users/{carol_id}/password",
-                       form={"password": new_pw, "confirm_password": new_pw})
-    check("an admin sets carol's password", s == 303 and "password=carol" in loc, f"{s} {loc}")
-    check("... her new password works", req(P["accounts"], "GET", "/", headers={"authorization": basic("carol", new_pw)})[0] == 200)
-    check("... and the old one doesn't", req(P["accounts"], "GET", "/", headers={"authorization": carol})[0] == 401)
-    carol = basic("carol", new_pw)
+    # The Broker and identity tokens.
+    s, _, text = ident("POST", "/internal/sessions/validate", body={"session": carol},
+                       headers={"authorization": f"Bearer {IKEYS['SESSION_CHECK_TOKEN']}"})
+    token = json.loads(text)["token"] if s == 200 else ""
+    b = {"amount_minor": 100, "currency": "USD", "debtor_account": R_GLOBAL["Jane Doe"],
+         "creditor_account": R_GLOBAL["Acme Supplies"], "reference": "token"}
+    tampered = token[:-4] + ("AAAA" if not token.endswith("AAAA") else "BBBB")
+    s, _, _, _ = broker("POST", "/v1/payments", b, user=None, headers={"x-identity-token": tampered})
+    check("the Broker refuses a tampered identity token (401)", s == 401, str(s))
+    s, _, _, _ = broker("POST", "/v1/payments", b, user=None, headers={"x-identity-token": "v4.public.nonsense"})
+    check("... and a made-up one (401)", s == 401, str(s))
+    s, js, _, _ = broker("POST", "/v1/payments", b, user="alice", headers={"x-identity-token": token})
+    check("... and a request naming someone other than the token does (400)", s == 400, f"{s} {js}")
+    s, js, _, _ = broker("POST", "/v1/payments", b, user=None, headers={"x-identity-token": token})
+    check("Identity's own token is enough on its own", s == 201, f"{s} {js}")
+    if s == 201:
+        set_status(js["id"], "cancelled")
 
-    # carol changes her own password on the Password page.
-    own_pw = secrets.token_urlsafe(18)
-    s, _, page, _ = req(P["accounts"], "POST", "/password", headers={"authorization": carol},
-                        form={"current_password": "not her password at all", "new_password": own_pw,
-                              "confirm_password": own_pw})
-    check("changing your password needs the current one",
-          s == 200 and "current password isn" in page and "Password changed" not in page, str(s))
-    s, _, page, _ = req(P["accounts"], "POST", "/password", headers={"authorization": carol},
-                        form={"current_password": new_pw, "new_password": own_pw, "confirm_password": own_pw})
-    check("carol changes her own password", s == 200 and "Password changed" in page, str(s))
-    check("... the old one stops working in that app at once",
-          req(P["accounts"], "GET", "/", headers={"authorization": carol})[0] == 401)
-    carol = basic("carol", own_pw)
-    check("... and the new one works in every app", all(
-        req(P[a], "GET", "/", headers={"authorization": carol})[0] == 200 for a in ("payments", "settlement", "money")))
+    # A disabled user is refused everywhere within 10 s (each component remembers a good
+    # session for at most that long).
+    carol_id = ipsql("SELECT id FROM users WHERE name = 'carol'")
+    check("carol's session is good at Payments", bank("GET", "/money/payments", carol)[0] == 200)
+    s, _, _ = ident("POST", f"/identity/users/{carol_id}", cookie=SESSION, form={"to": "disable"})
+    started = time.monotonic()
+    while True:
+        s, _, _, loc = bank("GET", "/money/payments", carol)
+        if to_sign_in(s, loc) or time.monotonic() - started > 20:
+            break
+        time.sleep(0.5)
+    took = time.monotonic() - started
+    check("a disabled user's session is refused by a component within 10 s", to_sign_in(s, loc) and took <= 11,
+          f"{s} after {took:.1f} s")
+    s, _, _, loc = bank("POST", "/money/payments/payments", carol, form=pay)
+    check("... and her forms aren't carried out", to_sign_in(s, loc) and "expired=1" in loc, f"{s} {loc}")
+    check("... and she can't sign in", session_for("carol", carol_pw) is None)
+    s, _, _ = ident("POST", f"/identity/users/{carol_id}", cookie=SESSION, form={"to": "enable"})
+    carol = session_for("carol", carol_pw)
+    check("re-enabled, she signs in and carries on", carol and bank("GET", "/money/payments", carol)[0] == 200)
 
-    # Disable carol: she can't sign in, and the Broker refuses her changes at once (even
-    # in an app that still remembers her sign-in).
-    s, _, _, loc = req(P["users"], "POST", f"/users/{carol_id}", form={"to": "disable"})
-    check("an admin disables carol", s == 303, f"{s} {loc}")
-    check("... she can't sign in to an app that hasn't seen her",
-          req(P["transfers"], "GET", "/", headers={"authorization": carol})[0] == 401)
-    acct = psql("SELECT id FROM accounts WHERE status = 'active' ORDER BY id LIMIT 1")
-    s, js, _, _ = broker("PATCH", f"/accounts/{acct}", {"status": "frozen"}, user="carol")
-    check("... and the Broker refuses a change made as her (403), leaving nothing changed",
-          s == 403 and "active" in str(js) and psql(f"SELECT status FROM accounts WHERE id = {acct}") == "active",
-          f"{s} {js}")
-    s, _, _, _ = req(P["users"], "POST", f"/users/{carol_id}", form={"to": "enable"})
-    check("an admin re-enables carol", s == 303 and req(P["transfers"], "GET", "/", headers={"authorization": carol})[0] == 200)
-
-    # Roles.
-    s, _, _, _ = req(P["users"], "POST", f"/users/{carol_id}", form={"to": "admin"})
-    check("an admin makes carol an admin", s == 303 and req(P["users"], "GET", "/", headers={"authorization": carol})[0] == 200)
-    alice_id = int(psql("SELECT id FROM users WHERE name = 'alice'"))
-    for to in ("user", "disable"):
-        s, _, page, _ = req(P["users"], "POST", f"/users/{alice_id}", form={"to": to})
-        check(f"an admin can't {to == 'user' and 'demote' or 'disable'} themselves", s == 400 and "yourself" in page, str(s))
-
-    rows = psql("SELECT actor || ' ' || action || ' ' || target || ' ' || detail FROM audit_log "
-                "WHERE action LIKE 'user.%' ORDER BY id").splitlines()
-    want = ["alice user.create user alice role admin, by broker add-admin", "alice user.create user bob role user",
-            "alice user.create user carol role user", "alice user.password user carol set by an admin",
-            "carol user.password user carol changed their own password", "alice user.change user carol disabled",
-            "alice user.change user carol enabled", "alice user.change user carol role user \u2192 admin"]
-    check("every user change is in the audit log, with who made it",
-          [r for r in rows if "regress-bot" not in r] == want, "\n".join(rows))
+    # Signing out reaches every component within 10 s too.
+    bank("GET", "/money/transfers", carol)
+    s, _, _, _ = bank("POST", "/identity/sign-out", carol)
+    started = time.monotonic()
+    while True:
+        s, _, _, loc = bank("GET", "/money/transfers", carol)
+        if to_sign_in(s, loc) or time.monotonic() - started > 20:
+            break
+        time.sleep(0.5)
+    took = time.monotonic() - started
+    check("signing out at the Bank ends the session at every component within 10 s",
+          to_sign_in(s, loc) and took <= 11, f"{s} after {took:.1f} s")
     check("passwords never appear in any app's log",
-          not any(pw in open(os.path.join(WORK, f), encoding="utf-8", errors="replace").read()
-                  for f in os.listdir(WORK) if f.endswith(".log") for pw in (carol_pw, new_pw, own_pw)))
-    password_rule_tests(carol_id)
+          not any(carol_pw in open(os.path.join(WORK, f), encoding="utf-8", errors="replace").read()
+                  for f in os.listdir(WORK) if f.endswith(".log")))
+    password_rule_tests()
     sign_in_limit_tests()
 
 
-def password_rule_tests(carol_id):
+def password_rule_tests():
     start("Password rules")
     for pw, why in (("aaaaaaaaaaaaaaaaaaaa", "different characters"),
                     ("horsebatteryhorsebattery", "repeated"),
-                    ("MyPassword is plenty long", "password"),
-                    ("qwertyuiop horse battery", "qwerty")):
-        s, _, page, _ = req(P["users"], "POST", "/users",
-                            form={"name": "frank", "role": "user", "password": pw, "confirm_password": pw})
-        check(f"the Users app refuses a password that's {why}", s == 400 and why in page, str(s))
+                    ("MyPassword is plenty long", '"password"'),
+                    ("qwertyuiop horse battery", "qwerty"),
+                    ("frank horse battery staple", "the user's name")):
+        s, _, page = ident("POST", "/identity/users", cookie=SESSION,
+                           form={"name": "frank", "role": "user", "password": pw, "confirm_password": pw})
+        check(f"Identity refuses a password that's {why}", s == 200 and why in notice_in(page), f"{s} {notice_in(page)}")
     s, js, _, _ = broker("POST", "/users", {"name": "frank", "password": "frank horse battery staple", "role": "user"},
                          token=ADMIN_TOKEN, user="alice")
-    check("the Broker refuses a password with the user's own name in it", s == 400 and "name" in str(js), f"{s} {js}")
-    s, js, _, _ = broker("POST", f"/users/{carol_id}/password", {"password": "Carol on a long horse ride"},
-                         token=ADMIN_TOKEN, user="alice")
-    check("... also when an admin sets one (it looks the name up)", s == 400 and "name" in str(js), f"{s} {js}")
-    s, js, _, _ = broker("POST", "/auth/password",
-                         {"current_password": "whatever it is", "new_password": "password1234567890"}, user="carol")
-    check("... and when you change your own", s == 400 and "password" in str(js), f"{s} {js}")
+    check("the Broker's own /users refuses a password with the user's own name in it too",
+          s == 400 and "name" in str(js), f"{s} {js}")
     out = add_admin("grace", "letmein letmein letmein")
-    check("`add-admin` refuses a common password", out.returncode != 0 and "letmein" in out.stderr,
+    check("`broker add-admin` refuses a common password", out.returncode != 0 and "letmein" in out.stderr,
           (out.stdout + out.stderr)[-200:])
-    check("none of them was added", psql("SELECT count(*) FROM users WHERE name IN ('frank', 'grace')") == "0")
+    out = identity_cmd(["add-admin", "grace"], dict(DATABASE_URL=IDENT_URL), stdin="letmein letmein letmein\n")
+    check("... and so does `identity add-admin`", out.returncode != 0 and "letmein" in out.stderr,
+          (out.stdout + out.stderr)[-200:])
+    check("none of them was added",
+          psql("SELECT count(*) FROM users WHERE name IN ('frank', 'grace')") == "0"
+          and ipsql("SELECT count(*) FROM users WHERE name IN ('frank', 'grace')") == "0")
 
 
 def sign_in_limit_tests():
@@ -1416,20 +1517,22 @@ def sign_in_limit_tests():
     s, js, _, _ = attempt("bob", BOB_PW, "203.0.113.9")
     check("... the right password from that address waits too", s == 429, f"{s} {js}")
 
-    # Through a web app (not behind a proxy here): X-Forwarded-For is the browser's to fake,
-    # so it's ignored, and the sixth try is a page that says to wait.
+    # Through the Bank: it says who the browser is. A made-up X-Forwarded-For is replaced,
+    # so it can't be used to get around Identity's limits.
     codes = []
     for i in range(5):
-        codes.append(req(P["payments"], "GET", "/", headers={
-            "authorization": basic("henry", f"not henry's password {i}"),
-            "x-forwarded-for": f"198.51.100.{i}"})[0])
-    check("a web app asks again after each wrong password", codes == [401] * 5, str(codes))
-    r = http_get_raw(P["payments"], "/", {"authorization": basic("henry", "not henry's password 6"),
-                                           "x-forwarded-for": "198.51.100.99"})
-    check("... then shows 'Too many sign-in attempts' (429) instead, without asking again",
-          r[0] == 429 and "Too many sign-in attempts" in r[2] and "www-authenticate" not in r[1], str(r[0]))
-    check("... with Retry-After: 60", r[1].get("retry-after") == "60", str(r[1].get("retry-after")))
-    check("... and a made-up X-Forwarded-For didn't get around it (it's ignored here)", r[0] == 429)
+        codes.append(req(P["bank"], "POST", "/identity/sign-in", anon=True,
+                         form={"name": "henry", "password": f"not henry's password {i}"},
+                         headers={"x-forwarded-for": f"198.51.100.{i}"})[0])
+    check("five wrong passwords through the Bank, each from a made-up address: just wrong (401)",
+          codes == [401] * 5, str(codes))
+    s, _, page, _ = req(P["bank"], "POST", "/identity/sign-in", anon=True,
+                        form={"name": "henry", "password": "not henry's password 6"},
+                        headers={"x-forwarded-for": "198.51.100.99"})
+    check("... then 'Too many sign-in attempts' (429): the made-up addresses didn't get around it",
+          s == 429 and "Too many sign-in attempts" in page, str(s))
+    ilog = open(os.path.join(WORK, "identity.log"), encoding="utf-8", errors="replace").read()
+    check("... Identity saw the Bank's address for them, not the made-up ones", "198.51.100" not in ilog)
     logs = open(os.path.join(WORK, "broker.log"), encoding="utf-8", errors="replace").read()
     check("the Broker logs refused attempts with the address", "too many attempts" in logs and "203.0.113.7" in logs)
 
@@ -1473,7 +1576,7 @@ def database_tests(keys):
     # The Broker won't run with more rights than it needs.
     e = dict(os.environ, DATABASE_URL=ADMIN_URL, PORT="13197", SEAL_PUBLIC_KEY=keys["SEAL_PUBLIC_KEY"],
              FINGERPRINT_KEY=keys["FINGERPRINT_KEY"], SETTLEMENT_TOKEN=TOKEN, APP_TOKEN=APP_TOKEN,
-             ADMIN_TOKEN=ADMIN_TOKEN)
+             ADMIN_TOKEN=ADMIN_TOKEN, IDENTITY_PUBLIC_KEY=IKEYS["IDENTITY_PUBLIC_KEY"])
     out = subprocess.run([os.path.join(BIN, "broker" + EXE)], env=e, capture_output=True, text=True,
                          encoding="utf-8", timeout=60)
     check("the Broker refuses to start as the database admin",
@@ -1555,6 +1658,67 @@ def web_tests(R):
     check("hub payment counts match the Broker", m and int(m.group(1)) == comp, f"{m and m.group(1)} vs {comp}")
 
 
+def bank_tests():
+    start("Bank: the front door")
+    b = P["bank"]
+    s, _, _, loc = req(b, "GET", "/", anon=True)
+    check("the home page without a session: sign in, then back to it", s == 303 and loc == "/identity/sign-in?return=/",
+          f"{s} {loc}")
+    s, _, page, _ = req(b, "GET", "/")
+    page = html.unescape(page)
+    cards = re.findall(r'<h2><a href="([^"]+)">', page)
+    check("signed in: a card for each function", cards == ["/accounts", "/identity", "/money"], str(cards))
+    check("... each one up", page.count("hub-health ok") == 3, str(page.count("hub-health ok")))
+    check("... with Money's numbers, from Money itself", "Awaiting a file" in page and "At the bank" in page)
+    check("... and Account Management's", re.search(r"Active</dt><dd>\d+<", page) is not None)
+    for path, owner in (("/money", "Money"), ("/money/payments", "Payments"), ("/money/transfers", "Transfers"),
+                        ("/money/settlement", "Settlement"), ("/accounts", "Account Management"),
+                        ("/identity/account", "Identity"), ("/money/activity", "Money")):
+        s, _, page, _ = req(b, "GET", path)
+        check(f"{path} reaches {owner}", s == 200 and f'app-badge">{owner}<' in page, str(s))
+    s, _, page, _ = req(b, "GET", "/money/payments/connectivity")
+    check("... the longest prefix wins: /money/payments/… goes to Payments, not Money",
+          s == 200 and "Payments" in page and "app-badge\">Payments" in page, str(s))
+    s, _, _, loc = req(b, "GET", "/money/payments/", anon=True)
+    check("a trailing slash is the same page", s == 308 and loc == "/money/payments", f"{s} {loc}")
+
+    # Deep links come back after signing in.
+    s, _, _, loc = req(b, "GET", "/money/payments?status=pending", anon=True)
+    check("a deep link without a session goes to sign in", loc == "/identity/sign-in?return=/money/payments%3Fstatus%3Dpending", loc)
+    alice_pw = credentials(WEB_AUTH)[1]
+    s, _, _, loc = req(b, "POST", "/identity/sign-in", anon=True,
+                       form={"name": "alice", "password": alice_pw, "return": "/money/payments?status=pending"})
+    check("... and signing in through the Bank goes back to it", s == 303 and loc == "/money/payments?status=pending",
+          f"{s} {loc}")
+
+    # What the Bank won't pass on.
+    for path, want in (("/internal/sessions/validate", 404), ("/no-such-function", 404), ("/moneybags", 404),
+                       ("/money/../identity/users", 400), ("/money/%2e%2e/identity/users", 400),
+                       ("/money//payments", 400)):
+        s, _, _, _ = req(b, "GET", path)
+        check(f"{path}: {want}", s == want, str(s))
+    s, _, _, _ = req(b, "POST", "/internal/sessions/validate", body={"session": SESSION},
+                     headers={"authorization": f"Bearer {IKEYS['SESSION_CHECK_TOKEN']}"})
+    check("Identity's session check isn't reachable through the Bank", s == 404, str(s))
+    s, _, _, loc = req(b, "GET", "/money/payments", anon=True, headers={"host": "payments.localhost"})
+    check("an old app host is sent to its path on the Bank", s == 308 and loc == "https://bank.localhost/money/payments",
+          f"{s} {loc}")
+    s, _, _, loc = req(b, "GET", "/", anon=True, headers={"host": "users.localhost:443"})
+    check("... the old Users app's to Identity", s == 308 and loc == "https://bank.localhost/identity", f"{s} {loc}")
+    s, _, page, _ = req(b, "POST", "/money/payments/payments", raw=b"x" * (1024 * 1024 + 1),
+                        headers={"content-type": "application/x-www-form-urlencoded", "sec-fetch-site": "same-origin"})
+    check("a body over 1 MiB isn't passed on (413)", s == 413, str(s))
+    s, _, _, _ = req(b, "POST", "/money/payments/payments", headers={"sec-fetch-site": "cross-site"},
+                     form={"amount": "1.00"})
+    check("a cross-site form through the Bank is still refused by the component (403)", s == 403, str(s))
+    sessions = ipsql("SELECT count(*) FROM sessions WHERE client_ip = '6.6.6.6'")
+    req(b, "POST", "/identity/sign-in", anon=True, form={"name": "bob", "password": BOB_PW},
+        headers={"x-forwarded-for": "6.6.6.6"})
+    check("Identity records the address the Bank saw, not one the browser made up",
+          ipsql("SELECT count(*) FROM sessions WHERE client_ip = '6.6.6.6'") == sessions
+          and ipsql("SELECT client_ip FROM sessions ORDER BY id DESC LIMIT 1") == "127.0.0.1")
+
+
 def ident(method, path, form=None, cookie=None, headers=None, port=None, body=None):
     """A request to Identity: (status, headers (lower-cased), text). No Basic sign-in."""
     h = dict(headers or {})
@@ -1603,14 +1767,15 @@ def ipsql(sql):
     return out.stdout.strip()
 
 
-def identity_tests():
+IKEYS = {}       # from `identity keygen`, made in boot()
+IDENT_ENV = {}   # how Identity was started
+IDENT_URL = ""   # Identity's database, as its own role
+
+
+def identity_setup():
+    global IDENT_ENV, IDENT_URL
     start("Identity: database and keys")
-    out = identity_cmd(["keygen"], {})
-    keys = {}
-    for line in out.stdout.splitlines():
-        if "=" in line and not line.startswith("#"):
-            k, v = line.split("=", 1)
-            keys[k] = v
+    keys = IKEYS
     check("`identity keygen` prints a signing key, public key, check token and DB password",
           set(keys) == {"IDENTITY_SIGNING_KEY", "IDENTITY_PUBLIC_KEY", "SESSION_CHECK_TOKEN",
                         "IDENTITY_DB_PASSWORD"}, str(sorted(keys)))
@@ -1633,7 +1798,9 @@ def identity_tests():
     id_url = (ADMIN_URL.replace("postgres://payments:regress@", f"postgres://identity:{pw}@")
               .replace("/payments?", "/identity?"))
     env = dict(DATABASE_URL=id_url, PORT=str(P["identity"]), IDENTITY_SIGNING_KEY=keys["IDENTITY_SIGNING_KEY"],
-               SESSION_CHECK_TOKEN=keys["SESSION_CHECK_TOKEN"], RETURN_PREFIXES="/identity/,/money/")
+               SESSION_CHECK_TOKEN=keys["SESSION_CHECK_TOKEN"], RETURN_PREFIXES="/identity/,/money,/accounts",
+               # Behind the Bank, which says who the browser is in X-Forwarded-For.
+               BEHIND_PROXY="true")
 
     def as_role(user, password, db, sql):
         return subprocess.run(["docker", "exec", "-e", f"PGPASSWORD={password}", DB_CONTAINER, "psql",
@@ -1653,7 +1820,14 @@ def identity_tests():
 
     launch("identity", "identity", env)
     check("Identity starts as the identity role", wait_up(P["identity"]))
+    IDENT_ENV, IDENT_URL = env, id_url
 
+
+
+def identity_tests():
+    keys, env = IKEYS, IDENT_ENV
+    # Earlier sections sign alice in and change users too: count only what happens here.
+    mark = ipsql("SELECT coalesce(max(id), 0) FROM audit_log")
     start("Identity: sign-in")
     alice_pw = base64.b64decode(WEB_AUTH.split()[1]).decode().split(":", 1)[1]
     s, h, _ = ident("GET", "/identity/account")
@@ -1683,12 +1857,12 @@ def identity_tests():
           ipsql(f"SELECT count(*) FROM sessions WHERE token_hash = sha256(convert_to('{alice}', 'UTF8'))") == "1"
           and ipsql(f"SELECT count(*) FROM sessions WHERE encode(token_hash, 'escape') LIKE '%{alice[:20]}%'") == "0")
     check("the sign-in is in Identity's audit log",
-          ipsql("SELECT count(*) FROM audit_log WHERE actor = 'alice' AND action = 'session.start'") == "1")
+          ipsql(f"SELECT count(*) FROM audit_log WHERE id > {mark} AND actor = 'alice' AND action = 'session.start'") == "1")
     for bad in ("https://evil.example/", "//evil.example/", "/\\evil.example", "/payments-elsewhere"):
         s, h, _ = ident("POST", "/identity/sign-in", form={"name": "ida", "password": "identity-admin-pass-0123",
                                                            "return": bad})
-        check(f"return={bad!r} is ignored: back to the account page",
-              s == 303 and h.get("location") == "/identity/account", f"{s} {h.get('location')}")
+        check(f"return={bad!r} is ignored: to the Bank's home page",
+              s == 303 and h.get("location") == "/", f"{s} {h.get('location')}")
     s, h, _ = ident("GET", "/identity/sign-in?return=/money/x", cookie=alice)
     check("already signed in: the sign-in page carries straight on", s in (302, 303) and h.get("location") == "/money/x",
           f"{s} {h.get('location')}")
@@ -1781,7 +1955,7 @@ def identity_tests():
     s, _, page = ident("POST", f"/identity/users/{alice_id}", cookie=alice, form={"to": "disable"})
     check("an admin can't disable themselves", s == 200 and "can't disable yourself" in page, str(s))
     check("Identity logs each change",
-          ipsql("SELECT count(*) FROM audit_log WHERE actor = 'alice' AND action = 'user.change'") == "2")
+          ipsql(f"SELECT count(*) FROM audit_log WHERE id > {mark} AND actor = 'alice' AND action = 'user.change'") == "2")
 
     start("Identity: changing your password ends your other sessions")
     second = sign_in("bob", BOB_PW)
@@ -1906,6 +2080,7 @@ def main():
         database_tests(keys)
         audit_tests(R)
         web_tests(R)
+        bank_tests()
         identity_tests()
         leak_tests(outbox)
     except Exception as e:  # report and stop, don't hang

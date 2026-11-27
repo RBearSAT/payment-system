@@ -1,14 +1,9 @@
-# Money: the hub page linking every component. Public through the Ingress
+# Money: the hub page linking every component. Reached through the Bank
 # (money.localhost); talks to the Broker and checks each app's /health.
 apiVersion: v1
 kind: Service
 metadata:
   name: money-app
-  annotations:
-    # The app serves HTTPS: Traefik connects with TLS, checking the certificate against
-    # the internal CA and the name money-app.payment-system.svc (traefik-backend-tls.yaml).
-    traefik.ingress.kubernetes.io/service.serversscheme: https
-    traefik.ingress.kubernetes.io/service.serverstransport: payment-system-money-app@kubernetescrd
 spec:
   selector:
     app.kubernetes.io/name: money-app
@@ -49,20 +44,12 @@ spec:
               value: https://broker:8080
             - name: BROKER_CA
               value: /certs/ca.crt
-            # Only Traefik can reach this app (see network-policy.yaml), so the browser's
-            # address is the last X-Forwarded-For entry: the sign-in limits use it.
-            - name: BEHIND_PROXY
-              value: "true"
-            # Links the browser follows (through the Ingress)...
-            - name: PAYMENTS_URL
-              value: https://payments.localhost
-            - name: TRANSFERS_URL
-              value: https://transfers.localhost
-            - name: ACCOUNTS_URL
-              value: https://accounts.localhost
-            - name: SETTLEMENT_URL
-              value: https://settlement.localhost
-            # ...and where the hub checks each app is up (inside the cluster, over HTTPS,
+            # Every page checks the browser's session with Identity (cached 10 s).
+            - name: IDENTITY_URL
+              value: https://identity:3000
+            - name: SESSION_CHECK_TOKEN
+              valueFrom: { secretKeyRef: { name: identity-keys, key: SESSION_CHECK_TOKEN } }
+            # Where the hub checks each app is up (inside the cluster, over HTTPS,
             # checked against BROKER_CA).
             - name: PAYMENTS_INTERNAL_URL
               value: https://payment-app:3000
@@ -72,7 +59,7 @@ spec:
               value: https://account-app:3000
             - name: SETTLEMENT_INTERNAL_URL
               value: https://settlement-app:3000
-            # Its own HTTPS certificate (from `certgen`): Traefik and the Money hub connect
+            # Its own HTTPS certificate (from `certgen`): the Bank and the Money hub connect
             # over TLS.
             - name: TLS_CERT
               value: /certs/money-app.crt

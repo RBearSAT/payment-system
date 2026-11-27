@@ -25,7 +25,7 @@ spec:
         - port: 5432
 ---
 # The Broker holds the database and every token's other half, so limit both directions:
-# - in: only the five web apps may connect (each still needs its token; this stops any
+# - in: only the five components may connect (each still needs its token; this stops any
 #   other pod in the cluster from even trying). The kubelet's health probes come from
 #   the node and are allowed by the cluster regardless.
 # - out: only Postgres, and DNS to find it. The Broker never calls anything else, so it
@@ -45,7 +45,7 @@ spec:
             matchExpressions:
               - key: app.kubernetes.io/name
                 operator: In
-                values: [payment-app, transfer-app, account-app, money-app, settlement-app, users-app]
+                values: [payment-app, transfer-app, account-app, money-app, settlement-app]
       ports:
         - port: 8080
   egress:
@@ -77,10 +77,10 @@ spec:
   podSelector: {}
   policyTypes: ["Ingress", "Egress"]
 ---
-# Payments, Transfers, Accounts, Settlement and Users: reached by Traefik (the browser's
-# way in) and by the Money hub's /health checks; they only call the Broker. The
-# Settlement app holds the private key, so it in particular can't send anything
-# elsewhere.
+# Payments, Transfers, Accounts and Settlement: reached by the Bank (the browser's way in)
+# and by the Money hub's /health checks; they call only the Broker, and Identity to check
+# sessions. The Settlement app holds the private key, so it in particular can't send
+# anything elsewhere.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -90,16 +90,13 @@ spec:
     matchExpressions:
       - key: app.kubernetes.io/name
         operator: In
-        values: [payment-app, transfer-app, account-app, settlement-app, users-app]
+        values: [payment-app, transfer-app, account-app, settlement-app]
   policyTypes: ["Ingress", "Egress"]
   ingress:
     - from:
-        - namespaceSelector:
+        - podSelector:
             matchLabels:
-              kubernetes.io/metadata.name: kube-system
-          podSelector:
-            matchLabels:
-              app.kubernetes.io/name: traefik
+              app.kubernetes.io/name: bank
         - podSelector:
             matchLabels:
               app.kubernetes.io/name: money-app
@@ -113,6 +110,12 @@ spec:
       ports:
         - port: 8080
     - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: identity
+      ports:
+        - port: 3000
+    - to:
         - namespaceSelector:
             matchLabels:
               kubernetes.io/metadata.name: kube-system
@@ -123,7 +126,7 @@ spec:
         - { port: 53, protocol: UDP }
         - { port: 53, protocol: TCP }
 ---
-# The Money hub: reached by Traefik; calls the Broker and the four apps' /health.
+# The Money hub: reached by the Bank; calls the Broker, Identity, and the four apps' /health.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -135,12 +138,9 @@ spec:
   policyTypes: ["Ingress", "Egress"]
   ingress:
     - from:
-        - namespaceSelector:
+        - podSelector:
             matchLabels:
-              kubernetes.io/metadata.name: kube-system
-          podSelector:
-            matchLabels:
-              app.kubernetes.io/name: traefik
+              app.kubernetes.io/name: bank
       ports:
         - port: 3000
   egress:
@@ -159,6 +159,12 @@ spec:
       ports:
         - port: 3000
     - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: identity
+      ports:
+        - port: 3000
+    - to:
         - namespaceSelector:
             matchLabels:
               kubernetes.io/metadata.name: kube-system
@@ -169,9 +175,8 @@ spec:
         - { port: 53, protocol: UDP }
         - { port: 53, protocol: TCP }
 ---
-# Identity: its pages are reached through Traefik, and its session checks
-# (/internal/sessions/validate) by the components; it calls only Postgres. (The components
-# don't check sessions yet: they're added to `from` as phase 3 moves them behind it.)
+# Identity: its pages are reached through the Bank, and its session checks
+# (/internal/sessions/validate) by the Bank and the components; it calls only Postgres.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -180,6 +185,44 @@ spec:
   podSelector:
     matchLabels:
       app.kubernetes.io/name: identity
+  policyTypes: ["Ingress", "Egress"]
+  ingress:
+    - from:
+        - podSelector:
+            matchExpressions:
+              - key: app.kubernetes.io/name
+                operator: In
+                values: [bank, payment-app, transfer-app, account-app, money-app, settlement-app]
+      ports:
+        - port: 3000
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: db
+      ports:
+        - port: 5432
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - { port: 53, protocol: UDP }
+        - { port: 53, protocol: TCP }
+---
+# The Bank: the only pod Traefik reaches. It calls Identity and the components, nothing
+# else (not the Broker, not the database).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: bank
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: bank
   policyTypes: ["Ingress", "Egress"]
   ingress:
     - from:
@@ -194,10 +237,12 @@ spec:
   egress:
     - to:
         - podSelector:
-            matchLabels:
-              app.kubernetes.io/name: db
+            matchExpressions:
+              - key: app.kubernetes.io/name
+                operator: In
+                values: [identity, payment-app, transfer-app, account-app, money-app, settlement-app]
       ports:
-        - port: 5432
+        - port: 3000
     - to:
         - namespaceSelector:
             matchLabels:

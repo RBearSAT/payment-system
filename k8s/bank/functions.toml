@@ -1,0 +1,59 @@
+# The Bank's function list: which component owns which path (see services/bank/src/functions.rs).
+# Adding a function (Loans, say) is a new entry here; the Bank's code doesn't change.
+
+[[function]]
+name = "Identity"
+prefix = "/identity"
+url = "https://identity:3000"
+slug = "users"
+description = "Your account, where you're signed in, and your password."
+links = [{ label = "Your account", href = "/identity/account" }]
+# The old Users app's host: admins now manage users at /identity/users.
+old_hosts = ["users.localhost"]
+
+[[function]]
+name = "Account Management"
+prefix = "/accounts"
+url = "https://account-app:3000"
+slug = "accounts"
+summary = "/accounts/summary.json"
+description = "Open and manage accounts."
+old_hosts = ["accounts.localhost"]
+
+[[function]]
+name = "Money"
+prefix = "/money"
+url = "https://money-app:3000"
+slug = "money"
+summary = "/money/summary.json"
+description = "Payments, transfers and settlement with the banks."
+links = [
+  { label = "Payments", href = "/money/payments" },
+  { label = "Transfers", href = "/money/transfers" },
+  { label = "Settlement", href = "/money/settlement" },
+  { label = "Activity", href = "/money/activity" },
+]
+old_hosts = ["money.localhost"]
+
+# Money's components: each reached directly at its own path, not through Money.
+
+[[function]]
+name = "Payments"
+prefix = "/money/payments"
+url = "https://payment-app:3000"
+card = false
+old_hosts = ["payments.localhost"]
+
+[[function]]
+name = "Transfers"
+prefix = "/money/transfers"
+url = "https://transfer-app:3000"
+card = false
+old_hosts = ["transfers.localhost"]
+
+[[function]]
+name = "Settlement"
+prefix = "/money/settlement"
+url = "https://settlement-app:3000"
+card = false
+old_hosts = ["settlement.localhost"]

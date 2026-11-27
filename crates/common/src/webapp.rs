@@ -1,16 +1,20 @@
-//! The shell every web app (Payments, Transfers, Accounts, Settlement, Money) runs on.
+//! The shell every component (Payments, Transfers, Accounts, Settlement, Money) runs on.
 //!
-//! Every app gets, for free: the shared layout (`templates/base.html`) with a header
-//! and nav, the connectivity page at `/connectivity` (app → Broker → database), the
-//! stylesheet, `/health`, error pages and security headers. Each app passes in its own
-//! pages as a [`Router<AppContext>`] when it calls [`run`].
+//! Each component lives under its own path on the Bank (`AppInfo::base`, e.g.
+//! `/money/payments`), and the Bank passes it every request under that path. Every app
+//! gets, for free: the shared layout (`templates/base.html`) with the Bank's header, the
+//! connectivity page at `{base}/connectivity` (app → Broker → database), the stylesheet,
+//! `/health`, error pages and security headers. Each app passes in its own pages as a
+//! [`Router<AppContext>`] (with paths relative to its base) when it calls [`run`].
 //!
-//! Every page needs a personal sign-in (HTTP Basic, checked by the Broker against its
-//! `users` table, see [`crate::users`]); only `/health` (for probes and the Money hub) and
-//! the stylesheet are open. Who signed in goes to the Broker with each call, for its audit
-//! log, and everyone can change their own password at `/password`. Forms only work when sent from the app's own pages: a `POST` from another site
-//! is refused (see [`is_cross_origin`]), so a page elsewhere can't use a signed-in
-//! browser to create payments or write files.
+//! Every page needs a session: the browser's `__Host-session` cookie, checked with
+//! Identity (see [`crate::session`]). Without one, a page sends the browser to
+//! `/identity/sign-in` and back; a form sent without one isn't carried out. Only `/health`
+//! (for probes and the Bank's home page) and the stylesheet are open. Who signed in goes to
+//! the Broker with each call (their name and Identity's token), for its audit log. Forms
+//! only work when sent from the Bank's own pages: a `POST` from another site is refused
+//! (see [`is_cross_origin`]), so a page elsewhere can't use a signed-in browser to create
+//! payments or write files.
 //!
 //! For a list of one instruction kind, use [`crate::instruction_pages`] (as the Payments
 //! and Transfers apps do). For pages of its own, an app's templates can extend the shared
@@ -28,18 +32,15 @@ use std::{
 use askama::Template;
 use axum::{
     Json, Router,
-    extract::{ConnectInfo, Form, Request, State},
+    extract::{ConnectInfo, Request, State},
     http::{
         HeaderMap, HeaderValue, Method, StatusCode,
-        header::{
-            AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, HOST, ORIGIN, RETRY_AFTER, WWW_AUTHENTICATE,
-        },
+        header::{CACHE_CONTROL, CONTENT_TYPE, HOST, ORIGIN, RETRY_AFTER},
     },
     middleware::{self, Next},
     response::{Html, IntoResponse, Redirect, Response},
     routing::get,
 };
-use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use serde::Serialize;
 use tracing::Instrument;
 use zeroize::Zeroizing;
@@ -47,7 +48,8 @@ use zeroize::Zeroizing;
 use crate::{
     broker::{BrokerClient, BrokerError, BrokerStatus},
     server::{self, VERSION},
-    users::{self, PasswordChange, Role, SignIns},
+    session::{self, Checked, SessionChecker},
+    users::{self, Role},
 };
 
 /// What makes each web app different.
@@ -56,15 +58,30 @@ pub struct AppInfo {
     pub name: &'static str,
     /// Used for the CSS theme class, e.g. "payments".
     pub slug: &'static str,
+    /// Where it lives on the Bank, e.g. "/money/payments": every page is under it.
+    pub base: &'static str,
     pub description: &'static str,
-    /// The app's own header links ("Connectivity" is always added after them).
+    /// The app's own header links, relative to `base` ("" is its home page;
+    /// "Connectivity" is always added after them).
     pub nav: &'static [NavLink],
     /// The setting holding this app's Broker token, sent on every call (including the
     /// connectivity check): `APP_TOKEN` for most apps, `SETTLEMENT_TOKEN` for Settlement,
-    /// `ADMIN_TOKEN` for Users.
     pub broker_token: &'static str,
-    /// Only admins may sign in (the Users app).
+    /// Only admins may use it.
     pub admins_only: bool,
+}
+
+/// A function's headline numbers for its card on the Bank's home page: what its
+/// `summary.json` answers (see the Bank's function list).
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+pub struct HomeSummary {
+    pub lines: Vec<HomeLine>,
+}
+
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+pub struct HomeLine {
+    pub label: String,
+    pub value: String,
 }
 
 pub struct NavLink {
@@ -78,32 +95,23 @@ pub struct AppContext {
     pub app: &'static AppInfo,
     pub broker: BrokerClient,
     hostname: Arc<str>,
-    sign_ins: Arc<SignIns>,
-    /// `BEHIND_PROXY=true`: only a proxy (Traefik) can reach this app, so the browser's
-    /// address is the last one in `X-Forwarded-For`, which the proxy added.
-    behind_proxy: bool,
+    sessions: Arc<SessionChecker>,
 }
 
 /// Set once in `run`, so error pages (which have no request state) can show the header.
 static CURRENT_APP: OnceLock<&'static AppInfo> = OnceLock::new();
 
-/// Where the header's "Payment System" link goes: the Money hub. From HUB_URL; when it's
-/// unset (as in the hub itself) the link goes to this app's own home page.
-static HUB_URL: OnceLock<String> = OnceLock::new();
-
-/// The Money hub's address, for the shared header.
-pub fn hub_url() -> &'static str {
-    HUB_URL.get().map(String::as_str).unwrap_or("/")
+/// This app's base path, for templates and redirects ("" outside an app).
+pub fn base() -> &'static str {
+    CURRENT_APP.get().map_or("", |app| app.base)
 }
 
-/// Start a web app with its own `pages` merged in. Reads BROKER_URL (default
-/// http://localhost:8080), PORT (default 3000) and the app's Broker token.
+/// Start a web app with its own `pages` under `app.base`. Reads BROKER_URL (default
+/// http://localhost:8080), PORT (default 3000), the app's Broker token, and IDENTITY_URL
+/// and SESSION_CHECK_TOKEN for the session check.
 pub async fn run(app: &'static AppInfo, pages: Router<AppContext>) -> anyhow::Result<()> {
     server::init_tracing();
     CURRENT_APP.set(app).ok();
-    if let Ok(url) = env::var("HUB_URL") {
-        HUB_URL.set(url).ok();
-    }
     let token = env::var(app.broker_token).map_err(|_| {
         anyhow::anyhow!(
             "{} must be set (generate keys with `settlement-app keygen`)",
@@ -118,27 +126,14 @@ pub async fn run(app: &'static AppInfo, pages: Router<AppContext>) -> anyhow::Re
         app,
         broker: BrokerClient::new(&broker_url, token)?,
         hostname: server::hostname().into(),
-        sign_ins: Arc::new(SignIns::default()),
-        behind_proxy: env::var("BEHIND_PROXY").is_ok_and(|v| v == "true"),
+        sessions: Arc::new(SessionChecker::from_env()?),
     };
     tracing::info!(
         "{} app starting, using the Broker at {broker_url}",
         app.name
     );
 
-    // Everything here needs a sign-in, unknown paths included (the fallback), so a 404
-    // doesn't tell anyone which pages exist.
-    let signed_in = pages
-        .route("/connectivity", get(connectivity))
-        .route("/status", get(status_json))
-        .route("/password", get(password_page).post(change_password))
-        .fallback(|| async { PageError::NotFound })
-        .layer(middleware::from_fn(same_origin_forms))
-        .layer(middleware::from_fn_with_state(ctx.clone(), require_login));
-    let open = Router::new()
-        .route("/health", get(|| async { "ok" }))
-        .route("/static/style.css", get(stylesheet));
-    let router = signed_in.merge(open).with_state(ctx);
+    let router = app_router(app, pages, ctx);
 
     server::serve(
         server::security_headers(router),
@@ -147,9 +142,36 @@ pub async fn run(app: &'static AppInfo, pages: Router<AppContext>) -> anyhow::Re
     .await
 }
 
-/// For apps with no pages of their own yet: send `/` to the connectivity page.
+/// Everything an app serves: its pages and the shared ones under `app.base`, all behind
+/// the session check (unknown paths included, so a 404 doesn't tell anyone which pages
+/// exist), plus the open `/health` and stylesheet.
+fn app_router(app: &'static AppInfo, pages: Router<AppContext>, ctx: AppContext) -> Router {
+    let signed_in = pages
+        .route("/connectivity", get(connectivity))
+        .route("/status", get(status_json))
+        .fallback(|| async { PageError::NotFound })
+        .layer(middleware::from_fn(same_origin_forms))
+        .layer(middleware::from_fn_with_state(ctx.clone(), require_session));
+    let base = app.base;
+    Router::new()
+        .nest(base, signed_in)
+        // "/money/payments/" is the same page as "/money/payments".
+        .route(
+            &format!("{base}/"),
+            get(move || async move { Redirect::permanent(base) }),
+        )
+        .route("/health", get(|| async { "ok" }))
+        .route(&format!("{base}/static/style.css"), get(stylesheet))
+        .fallback(|| async { PageError::NotFound })
+        .with_state(ctx)
+}
+
+/// For apps with no pages of their own yet: send the home page to the connectivity page.
 pub fn connectivity_home() -> Router<AppContext> {
-    Router::new().route("/", get(|| async { Redirect::to("/connectivity") }))
+    Router::new().route(
+        "/",
+        get(|| async { Redirect::to(&format!("{}/connectivity", base())) }),
+    )
 }
 
 /// Render a template, turning a template failure into an error page.
@@ -198,32 +220,7 @@ impl Notice {
     }
 }
 
-// ---- Sign-in ----
-
-/// The name and password in `Authorization: Basic …`. `None` when there's no such header
-/// (a browser's first request, before it asks the user), `Some(None)` when it's garbled.
-#[allow(clippy::type_complexity)]
-fn basic_credentials(headers: &HeaderMap) -> Option<Option<(String, Zeroizing<Vec<u8>>)>> {
-    let encoded = headers
-        .get(AUTHORIZATION)?
-        .to_str()
-        .ok()?
-        .strip_prefix("Basic ")?;
-    let Ok(decoded) = BASE64.decode(encoded.trim()).map(Zeroizing::new) else {
-        return Some(None);
-    };
-    // Only the first colon separates: the password may contain more.
-    let Some(colon) = decoded.iter().position(|&b| b == b':') else {
-        return Some(None);
-    };
-    let Ok(name) = std::str::from_utf8(&decoded[..colon]) else {
-        return Some(None);
-    };
-    Some(Some((
-        name.to_string(),
-        Zeroizing::new(decoded[colon + 1..].to_vec()),
-    )))
-}
+// ---- Sessions ----
 
 /// The browser's address: the connection's, or with `behind_proxy` the last
 /// `X-Forwarded-For` entry (added by the proxy itself; any earlier ones came from the
@@ -247,129 +244,49 @@ pub fn client_address(request: &Request, behind_proxy: bool) -> Option<IpAddr> {
     forwarded.or(peer)
 }
 
-async fn require_login(State(ctx): State<AppContext>, request: Request, next: Next) -> Response {
-    let (name, password) = match basic_credentials(request.headers()) {
-        Some(Some(credentials)) => credentials,
-        Some(None) => {
-            tracing::warn!(path = %request.uri().path(), "sign-in refused: garbled");
-            return ask_to_sign_in();
+/// Let the request through only with a good session (checked with Identity), as that
+/// person: their name and identity token go with every Broker call it makes.
+async fn require_session(State(ctx): State<AppContext>, request: Request, next: Next) -> Response {
+    let checked = match session::cookie_token(request.headers()) {
+        Some(token) => ctx.sessions.check(&token).await,
+        None => Checked::SignIn,
+    };
+    let who = match checked {
+        Checked::Valid(who) => who,
+        Checked::SignIn => return to_sign_in(ctx.app, &request),
+        Checked::Unavailable(e) => {
+            tracing::error!("can't check the session: {e}");
+            return PageError::IdentityUnavailable.into_response();
         }
-        None => return ask_to_sign_in(),
     };
-    // A name that isn't valid can't be anyone's: refuse it without asking the Broker, and
-    // never log it as typed.
-    if !users::valid_name(&name) {
-        tracing::warn!(path = %request.uri().path(), "sign-in refused: not a valid name");
-        return ask_to_sign_in();
-    }
-    let Ok(password_text) = std::str::from_utf8(&password) else {
-        return ask_to_sign_in();
-    };
-    let client = client_address(&request, ctx.behind_proxy);
-    let role = match ctx.sign_ins.recall(&name, &password) {
-        Some(role) => role,
-        None => match ctx.broker.sign_in(&name, password_text, client).await {
-            Ok(Some(who)) => {
-                ctx.sign_ins.remember(&name, &password, who.role);
-                who.role
-            }
-            Ok(None) => {
-                tracing::warn!(path = %request.uri().path(), user = %name, "sign-in refused");
-                return ask_to_sign_in();
-            }
-            // Not a prompt: the browser would just send the next guess.
-            Err(BrokerError::TooManyAttempts(msg)) => {
-                tracing::warn!(user = %name, client = ?client, "sign-in refused: {msg}");
-                return PageError::TooManyAttempts(msg).into_response();
-            }
-            // The Broker can't be asked: say so, rather than asking for the password again.
-            Err(e) => return PageError::from(e).into_response(),
-        },
-    };
-    if ctx.app.admins_only && role != Role::Admin {
-        tracing::warn!(user = %name, "refused: only admins may use {}", ctx.app.name);
+    if ctx.app.admins_only && who.role != Role::Admin {
+        tracing::warn!(user = %who.user, "refused: only admins may use {}", ctx.app.name);
         return PageError::AdminsOnly.into_response();
     }
-    // Everything this request does (logs, Broker calls) is done as `name`.
-    let span = tracing::info_span!("signed_in", user = %name);
-    users::act_as(name.into(), next.run(request).instrument(span)).await
-}
-
-fn ask_to_sign_in() -> Response {
-    (
-        StatusCode::UNAUTHORIZED,
-        [(
-            WWW_AUTHENTICATE,
-            r#"Basic realm="Payment System", charset="UTF-8""#,
-        )],
-        "Sign in to use the Payment System.",
+    // Everything this request does (logs, Broker calls) is done as this person.
+    let span = tracing::info_span!("signed_in", user = %who.user);
+    users::act_as_verified(
+        who.user.into(),
+        who.token.into(),
+        next.run(request).instrument(span),
     )
-        .into_response()
+    .await
 }
 
-// ---- Changing your own password ----
-
-#[derive(Template)]
-#[template(path = "password.html")]
-struct PasswordPage {
-    app: &'static AppInfo,
-    user: String,
-    notice: Option<Notice>,
-    min_len: usize,
-}
-
-#[derive(serde::Deserialize)]
-struct PasswordForm {
-    current_password: String,
-    new_password: String,
-    confirm_password: String,
-}
-
-fn password_view(ctx: &AppContext, notice: Option<Notice>) -> Result<Html<String>, PageError> {
-    render(PasswordPage {
-        app: ctx.app,
-        user: users::acting_user()
-            .map(|u| u.to_string())
-            .unwrap_or_default(),
-        notice,
-        min_len: users::MIN_PASSWORD_LEN,
-    })
-}
-
-async fn password_page(State(ctx): State<AppContext>) -> Result<Html<String>, PageError> {
-    password_view(&ctx, None)
-}
-
-async fn change_password(
-    State(ctx): State<AppContext>,
-    Form(form): Form<PasswordForm>,
-) -> Result<Html<String>, PageError> {
-    let refuse = |msg: String| password_view(&ctx, Some(Notice::error(capitalize(&msg))));
-    if form.new_password != form.confirm_password {
-        return refuse("the new password and its confirmation don't match".into());
-    }
-    let me = users::acting_user().unwrap_or_default();
-    if let Err(msg) = users::check_new_password(&me, &form.new_password) {
-        return refuse(msg);
-    }
-    let change = PasswordChange {
-        current_password: form.current_password,
-        new_password: form.new_password,
-    };
-    match ctx.broker.change_password(&change).await {
-        Ok(()) => {
-            if let Some(user) = users::acting_user() {
-                ctx.sign_ins.forget(&user);
-            }
-            password_view(
-                &ctx,
-                Some(Notice::info(
-                    "Password changed. Your browser will ask you to sign in again: use the new one.",
-                )),
-            )
-        }
-        Err(BrokerError::Rejected(msg)) => refuse(msg),
-        Err(e) => Err(e.into()),
+/// To sign in, and back. A page comes back to itself; a form sent without a session
+/// isn't carried out, and comes back to the app's home page with a notice.
+fn to_sign_in(app: &AppInfo, request: &Request) -> Response {
+    if matches!(*request.method(), Method::GET | Method::HEAD) {
+        // Inside the nested router the base is stripped from `uri()`; the original
+        // (as the browser asked for it) is kept in the extensions.
+        let uri = request
+            .extensions()
+            .get::<axum::extract::OriginalUri>()
+            .map_or_else(|| request.uri().clone(), |o| o.0.clone());
+        let back = uri.path_and_query().map_or(app.base, |p| p.as_str());
+        session::sign_in_redirect(back, false)
+    } else {
+        session::sign_in_redirect(app.base, true)
     }
 }
 
@@ -430,6 +347,8 @@ pub enum PageError {
     Forbidden,
     /// Signed in, but this app is for admins only.
     AdminsOnly,
+    /// Identity couldn't be asked whether the browser is signed in.
+    IdentityUnavailable,
     /// The Broker couldn't be reached or failed.
     Unavailable(String),
     /// Too many sign-in attempts; the message says how long to wait.
@@ -469,7 +388,13 @@ impl IntoResponse for PageError {
             PageError::AdminsOnly => (
                 StatusCode::FORBIDDEN,
                 "Admins only",
-                "Only admins may use this app. Ask an admin if you need a user changed."
+                "Only admins may use this. Ask an admin if you need a user changed.".to_string(),
+            ),
+            PageError::IdentityUnavailable => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Can't check your sign-in",
+                "Identity isn't responding, so this page can't tell whether you're signed in. \
+                 Try again shortly."
                     .to_string(),
             ),
             PageError::Forbidden => (
@@ -493,11 +418,7 @@ impl IntoResponse for PageError {
             PageError::TooManyAttempts(msg) => (
                 StatusCode::TOO_MANY_REQUESTS,
                 "Too many sign-in attempts",
-                format!(
-                    "{}. Then reload this page: your browser will ask for your name and \
-                     password again.",
-                    capitalize(&msg)
-                ),
+                format!("{}.", capitalize(&msg)),
             ),
             PageError::Internal => (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -634,18 +555,77 @@ mod tests {
 
     use super::*;
 
+    static TEST_APP: AppInfo = AppInfo {
+        name: "Payments",
+        slug: "payments",
+        base: "/money/payments",
+        description: "",
+        nav: &[],
+        broker_token: "APP_TOKEN",
+        admins_only: false,
+    };
+
+    /// Without a session, a page under the base goes to sign in and comes back to the
+    /// whole path, base included (the nested router sees it without the base).
+    #[tokio::test]
+    async fn sign_in_comes_back_to_the_whole_path() {
+        let ctx = AppContext {
+            app: &TEST_APP,
+            broker: BrokerClient::new("http://127.0.0.1:9", None).unwrap(),
+            hostname: "test".into(),
+            sessions: Arc::new(SessionChecker::new("http://127.0.0.1:9", &"x".repeat(43)).unwrap()),
+        };
+        let router = app_router(
+            &TEST_APP,
+            Router::new().route("/", get(|| async { "page" })),
+            ctx,
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let location = |path: &'static str| {
+            let client = client.clone();
+            async move {
+                let r = client
+                    .get(format!("http://{addr}{path}"))
+                    .send()
+                    .await
+                    .unwrap();
+                (
+                    r.status().as_u16(),
+                    r.headers()
+                        .get("location")
+                        .map(|v| v.to_str().unwrap().to_string()),
+                )
+            }
+        };
+        assert_eq!(
+            location("/money/payments?status=pending").await,
+            (
+                303,
+                Some("/identity/sign-in?return=/money/payments%3Fstatus%3Dpending".into())
+            )
+        );
+        assert_eq!(
+            location("/money/payments/connectivity").await,
+            (
+                303,
+                Some("/identity/sign-in?return=/money/payments/connectivity".into())
+            )
+        );
+        assert_eq!(location("/health").await, (200, None));
+        assert_eq!(location("/money/payments/").await.0, 308);
+    }
+
     fn headers(pairs: &[(&'static str, &'static str)]) -> HeaderMap {
         let mut h = HeaderMap::new();
         for (k, v) in pairs {
             h.insert(*k, HeaderValue::from_static(v));
         }
-        h
-    }
-
-    fn basic(user_pass: &str) -> HeaderMap {
-        let mut h = HeaderMap::new();
-        let value = format!("Basic {}", BASE64.encode(user_pass));
-        h.insert(AUTHORIZATION, HeaderValue::from_str(&value).unwrap());
         h
     }
 
@@ -678,25 +658,6 @@ mod tests {
         );
         assert_eq!(client_address(&request(&[]), true), ip("10.0.0.9"));
         assert_eq!(client_address(&request(&["junk"]), true), ip("10.0.0.9"));
-    }
-
-    #[test]
-    fn reads_basic_credentials() {
-        let (name, pass) = basic_credentials(&basic("alice:pass:word"))
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            (name.as_str(), pass.as_slice()),
-            ("alice", &b"pass:word"[..])
-        );
-        assert!(basic_credentials(&basic("no colon")).unwrap().is_none());
-        assert!(
-            basic_credentials(&headers(&[("authorization", "Basic !!!")]))
-                .unwrap()
-                .is_none()
-        );
-        assert!(basic_credentials(&headers(&[("authorization", "Bearer x")])).is_none());
-        assert!(basic_credentials(&HeaderMap::new()).is_none());
     }
 
     #[test]

@@ -20,9 +20,7 @@ use axum::{
     extract::{Path, Query, Request, State},
     http::{
         HeaderMap, HeaderValue, Method, StatusCode,
-        header::{
-            CACHE_CONTROL, CONTENT_TYPE, COOKIE as COOKIE_HEADER, LOCATION, SET_COOKIE, USER_AGENT,
-        },
+        header::{CACHE_CONTROL, CONTENT_TYPE, LOCATION, SET_COOKIE, USER_AGENT},
     },
     middleware::{self, Next},
     response::{Html, IntoResponse, Redirect, Response},
@@ -30,6 +28,7 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use common::{
+    session::{cookie_token, sign_in_redirect},
     throttle::Throttle,
     users::{MAX_PASSWORD_LEN, MIN_PASSWORD_LEN, Role, valid_name},
     webapp::{client_address, is_cross_origin},
@@ -47,6 +46,8 @@ use crate::{
 
 const STYLE: &str = include_str!("../../../crates/common/static/style.css");
 const HOME: &str = "/identity/account";
+/// Where sign-in goes when it wasn't told where (or was told somewhere it won't go).
+const ELSEWHERE: &str = "/";
 const SIGN_IN: &str = "/identity/sign-in";
 
 static THROTTLE: LazyLock<Throttle> = LazyLock::new(Throttle::default);
@@ -84,18 +85,6 @@ pub fn routes(state: AppState) -> Router<AppState> {
 
 // ---- Cookies, addresses, where to go back to ----
 
-/// The session token in a request's cookies, if any.
-fn cookie_token(headers: &HeaderMap) -> Option<String> {
-    headers
-        .get_all(COOKIE_HEADER)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(';'))
-        .filter_map(|pair| pair.trim().split_once('='))
-        .find(|(name, _)| *name == COOKIE)
-        .map(|(_, value)| value.to_string())
-}
-
 fn set_cookie(token: &str) -> HeaderValue {
     // No Max-Age: the database says when a session ends, not the cookie.
     HeaderValue::from_str(&format!(
@@ -122,10 +111,10 @@ async fn browser_address(State(s): State<AppState>, mut request: Request, next: 
 
 /// Where sign-in may send a browser back to: a path on this host (one `/`, never `//` or
 /// a backslash, which some browsers read as another host) under a known prefix.
-/// Anything else goes to the account page.
+/// Anything else goes to the Bank's home page.
 pub fn safe_return(wanted: Option<&str>, prefixes: &[String]) -> String {
     let Some(path) = wanted else {
-        return HOME.into();
+        return ELSEWHERE.into();
     };
     let ok = path.starts_with('/')
         && !path.starts_with("//")
@@ -134,28 +123,11 @@ pub fn safe_return(wanted: Option<&str>, prefixes: &[String]) -> String {
         && !path.chars().any(|c| c.is_control() || c.is_whitespace())
         && !path.starts_with(SIGN_IN)
         && prefixes.iter().any(|p| path.starts_with(p.as_str()));
-    if ok { path.to_string() } else { HOME.into() }
-}
-
-fn sign_in_redirect(back_to: &str, expired: bool) -> Response {
-    let mut url = format!("{SIGN_IN}?return={}", encode(back_to));
-    if expired {
-        url.push_str("&expired=1");
+    if ok {
+        path.to_string()
+    } else {
+        ELSEWHERE.into()
     }
-    Redirect::to(&url).into_response()
-}
-
-/// Percent-encode a path for a query string (everything but unreserved characters and /).
-fn encode(s: &str) -> String {
-    let mut out = String::new();
-    for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || b"-._~/".contains(&b) {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
 }
 
 // ---- Middleware ----
@@ -885,7 +857,7 @@ mod tests {
             safe_return(Some("/money/payments"), &money),
             "/money/payments"
         );
-        assert_eq!(safe_return(Some("/elsewhere"), &money), HOME);
+        assert_eq!(safe_return(Some("/elsewhere"), &money), ELSEWHERE);
         for bad in [
             "https://evil.example/",
             "//evil.example/",
@@ -896,20 +868,12 @@ mod tests {
             "/money/\ttab",
             "/identity/sign-in?return=/x",
         ] {
-            assert_eq!(safe_return(Some(bad), &any), HOME, "{bad:?}");
+            assert_eq!(safe_return(Some(bad), &any), ELSEWHERE, "{bad:?}");
         }
-        assert_eq!(safe_return(None, &any), HOME);
+        assert_eq!(safe_return(None, &any), ELSEWHERE);
         assert_eq!(
             safe_return(Some(&format!("/{}", "a".repeat(600))), &any),
-            HOME
-        );
-    }
-
-    #[test]
-    fn encodes_return_paths() {
-        assert_eq!(
-            encode("/money/payments?status=pending&x=1"),
-            "/money/payments%3Fstatus%3Dpending%26x%3D1"
+            ELSEWHERE
         );
     }
 

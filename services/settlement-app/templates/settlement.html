@@ -19,7 +19,7 @@
       <h2>{{ r.label }}</h2>
       <p class="muted">{{ r.format }}</p>
       <p class="rail-count"><strong>{{ r.pending }}</strong> <span class="muted">pending</span></p>
-      <form method="post" action="/files">
+      <form method="post" action="{{ app.base }}/files">
         <input type="hidden" name="rail" value="{{ r.rail }}">
         <button type="submit"{% if r.pending == 0 || key_mismatch.is_some() %} disabled{% endif %}>Write {{ r.label }} file</button>
       </form>
@@ -49,7 +49,7 @@
               <td class="muted">#{{ a.batch_id }}</td>
               <td class="row-actions">
                 {% if a.file_written %}
-                  <form method="post" action="/results/{{ a.id }}">
+                  <form method="post" action="{{ app.base }}/results/{{ a.id }}">
                     <button name="status" value="completed" class="small" title="The bank confirmed it">Complete</button>
                     <button name="status" value="failed" class="small secondary" title="The bank rejected it">Fail</button>
                   </form>

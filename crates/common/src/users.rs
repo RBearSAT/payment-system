@@ -36,26 +36,54 @@ pub const MIN_PASSWORD_LEN: usize = 16;
 pub const MAX_PASSWORD_LEN: usize = 256;
 
 tokio::task_local! {
-    /// The person signed in for the request being handled (set by the sign-in check).
-    static SIGNED_IN: Arc<str>;
+    /// The person signed in for the request being handled (set by the session check).
+    static SIGNED_IN: Acting;
+}
+
+/// Who a request is being handled for: their name, and the identity token Identity
+/// signed for them (for the Broker), when the session check gave one.
+#[derive(Clone)]
+struct Acting {
+    user: Arc<str>,
+    token: Option<Arc<str>>,
 }
 
 /// Run `f` as `user`: Broker calls made inside it carry their name.
 pub async fn act_as<F: Future>(user: Arc<str>, f: F) -> F::Output {
-    SIGNED_IN.scope(user, f).await
+    SIGNED_IN.scope(Acting { user, token: None }, f).await
+}
+
+/// Run `f` as `user`, with the identity token Identity signed for them: Broker calls made
+/// inside it carry both, and the Broker takes the name from the token.
+pub async fn act_as_verified<F: Future>(user: Arc<str>, token: Arc<str>, f: F) -> F::Output {
+    SIGNED_IN
+        .scope(
+            Acting {
+                user,
+                token: Some(token),
+            },
+            f,
+        )
+        .await
 }
 
 /// Who is signed in for the current request, if anyone.
 pub fn acting_user() -> Option<Arc<str>> {
-    SIGNED_IN.try_with(Arc::clone).ok()
+    SIGNED_IN.try_with(|a| Arc::clone(&a.user)).ok()
 }
 
-/// Add who is signed in (if anyone) to a Broker call, for its audit log. Every Broker
-/// client uses this.
+/// Add who is signed in (if anyone) to a Broker call, for its audit log: their name, and
+/// their identity token when there is one. Every Broker client uses this.
 pub fn with_acting_user(request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-    match acting_user() {
-        Some(user) => request.header(ACTING_USER_HEADER, &*user),
-        None => request,
+    match SIGNED_IN.try_with(Acting::clone) {
+        Ok(Acting { user, token }) => {
+            let request = request.header(ACTING_USER_HEADER, &*user);
+            match token {
+                Some(token) => request.header(crate::identity_token::HEADER, &*token),
+                None => request,
+            }
+        }
+        Err(_) => request,
     }
 }
 

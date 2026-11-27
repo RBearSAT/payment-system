@@ -1,57 +1,65 @@
 # Payment System
 
-A Payment Broker in front of a Postgres database, used by four web apps, with a hub page
-(**Money**, https://money.localhost) that links them all:
+A Bank with one front door, https://bank.localhost. The **Bank** routes each path to the
+component that owns it; **Identity** signs people in; the components call the **Payment
+Broker**, the only thing that talks to the Postgres database:
 
 ```
-                 ┌────────────────┐
-  browser ──────▶│ Payment app    │──┐
-                 ├────────────────┤  │
-  browser ──────▶│ Transfer app   │──┤     ┌────────────────┐     ┌──────────┐
-                 ├────────────────┤  ├────▶│ Payment Broker │────▶│ Postgres │
-  browser ──────▶│ Account app    │──┤     └────────────────┘     └──────────┘
-                 ├────────────────┤  │       internal API          internal
-  browser ──────▶│ Settlement app │──┘
-                 └───────┬────────┘
-                         └──▶ outbox: NACHA / Bacs / SEPA / card files for the banks
+                    ┌──────────────────────────────────────────────┐
+                    │ Bank (bank.localhost): routing, home page    │
+  browser ─────────▶│  /identity      → Identity                   │
+                    │  /accounts      → Account Management         │
+                    │  /money         → Money (the overview)       │
+                    │  /money/payments, /money/transfers,          │
+                    │  /money/settlement → their components        │
+                    └───────┬───────────────────────┬──────────────┘
+                            │ session checks        │
+                     ┌──────▼─────┐           ┌─────▼──────────┐     ┌──────────┐
+                     │ Identity   │           │ Payment Broker │────▶│ Postgres │
+                     └────────────┘           └────────────────┘     └──────────┘
+                                                Settlement ──▶ outbox: NACHA / Bacs / SEPA / card files
 ```
 
 | Service | Folder | Role |
 |---|---|---|
+| `bank` | `services/bank/` | **The Bank**: the one public address. Routes each path to its function (`k8s/bank/functions.toml`) and serves the home page. |
+| `identity` | `services/identity/` | Sign-in, sessions and users. |
 | `broker` | `services/broker/` | JSON API. The only service that talks to the database. Manages payment instructions (payments, transfers, disbursements) and accounts. |
 | `payment-app` | `services/payment-app/` | Web interface for payments. |
 | `transfer-app` | `services/transfer-app/` | Web interface for transfers. |
-| `account-app` | `services/account-app/` | Web interface for accounts. |
+| `account-app` | `services/account-app/` | **Account Management**: opens, freezes and closes accounts. |
 | `settlement-app` | `services/settlement-app/` | Writes the transaction files sent to the banks. The only holder of the private key. |
-| `money-app` | `services/money-app/` | **Money**, the hub: links every component with its live status and headline numbers. |
+| `money-app` | `services/money-app/` | **Money**: the overview of Payments, Transfers and Settlement, with live status and headline numbers, and the Activity page. |
 | `common` | `crates/common/` | Shared code: server setup, the Broker client and its API types, account rules, and the web app shell. |
 | `sealing` | `crates/sealing/` | Encrypts ("seals") account numbers to a public key and opens them with the private key. |
 
 All of it is Rust (axum, sqlx, askama) in one Cargo workspace.
 
-**Start at Money** (https://money.localhost). It has a card for Payments, Transfers,
-Accounts and Settlement, each with an up/down indicator, headline numbers (instruction
-counts and completed volume per currency, account counts by status, or files written) and
-a link to open it, plus the Broker and database status. Every app's "Payment System" header link leads back to it. If
-the Broker is down the hub still loads, just without numbers.
+**Start at the Bank** (https://bank.localhost). Its home page has a card for each function
+you may use (Account Management, Identity, Money), each with an up/down indicator and
+headline numbers. **Money** (`/money`) has a card for Payments, Transfers, Accounts and
+Settlement, with instruction counts and completed volume per currency, account counts by
+status, or files written, plus the Broker and database status. The "Bank" header link
+leads back to the home page. If the Broker is down the pages still load, just without
+numbers.
 
 **Current stage:** the Broker stores accounts (US, UK and EU bank accounts and test cards,
-with their numbers encrypted) and payment instructions. The **Accounts** app opens them and
-freezes, unfreezes or closes them. The **Payments** and **Transfers** apps create
-instructions between accounts picked from a list; both are the same shared page
-(`crates/common/src/instruction_pages.rs`) set up for their kind. The **Settlement** app
-writes each rail's transaction file (NACHA, Bacs, SEPA, card batch) to its outbox, and then
-records the bank's answer for each instruction (Complete / Fail). The **Users** app
-(https://users.localhost, admins only) manages who may sign in.
+with their numbers encrypted) and payment instructions. **Account Management** opens them
+and freezes, unfreezes or closes them. **Payments** and **Transfers** create instructions
+between accounts picked from a list; both are the same shared page
+(`crates/common/src/instruction_pages.rs`) set up for their kind. **Settlement** writes each
+rail's transaction file (NACHA, Bacs, SEPA, card batch) to its outbox, and then records the
+bank's answer for each instruction (Complete / Fail). **Identity** (`/identity/users`,
+admins only) manages who may sign in.
 
-**Sign in** to every web app with your own name and password (see
-[Sign-ins and the audit log](#sign-ins-and-the-audit-log)); the browser asks once per
-app. Every change is recorded with who made it: the Money hub's **Activity** page lists
-them. See also [Who may do what](#who-may-do-what).
+**Sign in** once, at Identity, with your own name and password (see
+[Identity: sign-in and sessions](#identity-sign-in-and-sessions)); every component then
+knows who you are. Every change is recorded with who made it: Money's **Activity** page
+lists them. See also [Who may do what](#who-may-do-what).
 
-Every app has a **Connectivity** page (`/connectivity`, linked in the header): the full path
-(app → Broker → database), checked live, hop by hop, with pod names, versions and timings
-(also as JSON at `/status`).
+Every component has a **Connectivity** page (`/connectivity` under its path, linked in the
+header): the full path (component → Broker → database), checked live, hop by hop, with
+pod names, versions and timings (also as JSON at `/status`).
 
 ## Payment instructions
 
@@ -205,35 +213,43 @@ prints a fresh set:
 | `SEAL_PRIVATE_KEY` | **Settlement app only** | open numbers to write files |
 | `SETTLEMENT_TOKEN` | Broker, Settlement app | the Settlement app's calls: `/settlement`, bank results |
 | `APP_TOKEN` | Broker, Payments, Transfers, Accounts, Money | the other web apps' calls to the Broker |
-| `ADMIN_TOKEN` | Broker, Users | the Users app's calls: managing users |
+| `ADMIN_TOKEN` | Broker | the Broker's own `/users` (left from the old Users app; goes in phase 6) |
+| `IDENTITY_SIGNING_KEY` | **Identity only** | signs the identity tokens the components pass to the Broker |
+| `IDENTITY_PUBLIC_KEY` | Broker | checks them |
+| `SESSION_CHECK_TOKEN` | Identity, the Bank, every component | asking Identity whether a session is good |
 
 If the keys don't match, the Settlement page says so and won't write files. Losing the
 private key means the stored numbers can't be decrypted again: keep a copy safe.
 
 ### Who may do what
 
-- **People** sign in to each web app as themselves (HTTP Basic, see below). Only
-  `/health` (for probes and the Money hub) and the stylesheet are open. A form sent from another site (another app
-  included) is refused with 403, so a page elsewhere can't use a signed-in browser.
-- **The web apps** call the Broker with `APP_TOKEN`: open and change accounts, create,
+- **People** sign in at Identity and get a session (below). Every page of every
+  component needs one; only `/health` (for probes and the home page) and the stylesheet
+  are open. A form sent from another site is refused with 403, so a page elsewhere can't
+  use a signed-in browser.
+- **The Bank** passes requests on, but never the browser's `Authorization`,
+  `X-Acting-User`, `X-Identity-Token`, `X-Forwarded-*` or `Forwarded` headers: it sets
+  `X-Forwarded-For` to the address it saw. It refuses paths that aren't plain (`..`,
+  `//`, encoded dots or slashes: 400), bodies over 1 MiB (413), and never routes
+  `/internal` (Identity's session check).
+- **The components** call the Broker with `APP_TOKEN`, naming the signed-in person with
+  `X-Acting-User` and Identity's token for them (`X-Identity-Token`, 60 seconds, PASETO
+  v4.public). The Broker checks the token against `IDENTITY_PUBLIC_KEY`: a bad one gets
+  401, a name that isn't the token's 400. They may open and change accounts, create,
   list and cancel instructions, read `/summary`.
 - **The Settlement app** calls it with `SETTLEMENT_TOKEN`: claim batches and receive
   sealed numbers, read instructions, and record bank results. It's the only caller that
   can mark an instruction completed or failed, and it can't open accounts or create or
   cancel instructions.
-- **The Users app** calls it with `ADMIN_TOKEN`: list, add and change users. It's the
-  only caller that can, and only for a signed-in admin.
-- **Every app** may check a sign-in and change the signed-in person's own password.
+- **Admins** manage users at Identity (`/identity/users`). The Broker's own `/users`
+  (with `ADMIN_TOKEN`) stays until phase 6.
 - Anything else that can reach the Broker gets 401; only `/health`, `/health/db` and
   answer without a token (`/status`, with the Broker's version, host and database details,
   needs one of the two). Rules: `services/broker/src/auth.rs`.
 
 ### Identity: sign-in and sessions
 
-The Bank redesign (see the design doc) moves sign-in out of the web apps and the Broker
-into **Identity** (`services/identity`), at https://bank.localhost/identity. For now it
-runs beside the existing apps, which still use the sign-in below; phase 3 moves them
-behind it.
+Sign-in lives in **Identity** (`services/identity`), at https://bank.localhost/identity.
 
 - **Its own database**, `identity`, on the same Postgres, with its own role. `identity
   migrate` (as the admin) creates it, sets up the role and copies the users, with their
@@ -248,11 +264,15 @@ behind it.
   `/identity/sign-in?return=<path>`, and back afterwards. Only paths on this host under
   `RETURN_PREFIXES` (default `/`) are followed. A form sent after the session ended isn't
   carried out: the browser goes back to its page, with a notice.
+- **Every component checks the session** with Identity (`crates/common/src/session.rs`),
+  and remembers a good answer for at most 10 seconds (never past the session's end). So a
+  signed-out or disabled user is refused everywhere within 10 seconds. If Identity can't
+  be reached, the component shows "Can't check your sign-in" (503) and lets no one in.
 - **Checking a session.** Components `POST /internal/sessions/validate` with
   `{"session": "<cookie value>"}` and `Authorization: Bearer <SESSION_CHECK_TOKEN>`. A good
   session answers 200 with `user`, `role`, `expires_at` and a 60-second identity token for
   the Broker (PASETO v4.public, signed with `IDENTITY_SIGNING_KEY`); anything else 401.
-  The Ingress doesn't route `/internal`, so browsers can't reach it.
+  The Bank doesn't route `/internal`, so browsers can't reach it.
 - **Pages:** `/identity/account` (who you are, your sessions, change your password) and
   `/identity/users` (admins: add people, change roles, disable, set passwords). Sign-ins
   are limited as in the Broker, and changes go to Identity's own `audit_log`.
@@ -263,61 +283,59 @@ add-admin <name>`.
 
 ### Sign-ins and the audit log
 
-Each person has their own name and password, in the database's `users` table: an
-argon2id hash of the password (never the password itself), a role, and whether they're
-active. The web apps never see the hashes. They pass the name and password a browser sends
-to the Broker (`POST /auth/sign-in`), which checks them, and they remember a correct
-answer for a minute so a browser doesn't cost a check on every request (keyed with a
-random secret each app makes at start-up, so that memory can't be used to test guesses).
-Names are 1-64 letters, digits, `.`, `_`, `-` or `@`.
+Each person has their own name and password, in Identity's `users` table: an argon2id
+hash of the password (never the password itself), a role, and whether they're active.
+The components never see passwords or hashes. Names are 1-64 letters, digits, `.`, `_`,
+`-` or `@`.
 
 A new password must be 16 to 256 characters with no space at either end, have at least 6
 different characters, not be one piece repeated (`horsebatteryhorsebattery`), not contain
 the person's name, and not contain a very common password or keyboard run (`password`,
 `qwerty`, `123456`, `letmein`, …). Existing passwords keep working.
 
-The Broker limits sign-in attempts, so passwords can't be guessed quickly and a flood of
-guesses can't hold everyone else up (`services/broker/src/throttle.rs`):
+Identity limits sign-in attempts, so passwords can't be guessed quickly and a flood of
+guesses can't hold everyone else up (`crates/common/src/throttle.rs`; the Broker's
+`/auth/sign-in` has the same limits):
 
 - **5 wrong passwords in a row** for a name, from one address: then one more try a
   minute, even with the right password. A right one clears it. It's per address, so
   someone guessing elsewhere can't lock a person out.
 - **30 attempts that aren't right a minute** from one address, whatever the names.
-- Either way the app shows **Too many sign-in attempts** (429) with how long to wait,
-  instead of asking for the password again.
+- Either way the sign-in page shows **Too many sign-in attempts** (429) with how long to
+  wait.
 - At most two password checks run at once. One that can't start within 2 seconds gets
-  503 ("too many sign-ins at once") rather than waiting, so the apps never time out.
+  503 ("too many sign-ins at once") rather than waiting.
 
-The address is the browser's as the app sees it. In Kubernetes only Traefik reaches the
-apps, so they're told so (`BEHIND_PROXY=true`) and use the last `X-Forwarded-For`
-entry, the one Traefik added. Anywhere else that header is ignored, since a browser
-could send anything in it. The limits are kept in the Broker's memory: a restart clears
-them.
+The address is the browser's as the Bank sees it. In Kubernetes only Traefik reaches the
+Bank (`BEHIND_PROXY=true`: it takes the last `X-Forwarded-For` entry, the one Traefik
+added) and only the Bank reaches Identity's pages, so Identity trusts the one address the
+Bank passes on. Anywhere else that header is ignored. The limits are kept in memory: a
+restart clears them.
 
-- **Admins** use the **Users** app to add people, choose their role (`admin` or
-  `user`), set a new password, and disable or re-enable them. Nobody is deleted (the
-  Broker's database role can't), so a name in the audit log always means the same
-  person. An admin can't disable or demote themselves, so there's always one admin left.
-  A user who isn't an admin gets 403 there, and the Broker checks the role again on
-  every user change.
-- **Everyone** can change their own password on the **Password** page, linked in every
-  app's header, by giving the current one.
-- A disabled user, or an old password, stops working within a minute in every app, and
-  at once for changes: the Broker checks that the person is active as part of each one.
+- **Admins** use **Identity** (`/identity/users`) to add people, choose their role
+  (`admin` or `user`), set a new password, and disable or re-enable them. Nobody is
+  deleted, so a name in the audit log always means the same person. An admin can't
+  disable or demote themselves, so there's always one admin left. A user who isn't an
+  admin gets 403 there.
+- **Everyone** can change their own password, and see and end their sessions, on
+  **Your account** (`/identity/account`), linked in every header.
+- A disabled user, or one whose password was changed, has their sessions ended at once:
+  every component refuses them within 10 seconds.
 
 **The first admin** comes from the command line, with a password typed twice (hidden):
 
 ```bash
-kubectl -n payment-system exec -it deploy/broker -c broker -- service add-admin <name>  # Kubernetes
-docker compose exec broker service add-admin <name>                                    # Compose
+kubectl -n payment-system exec -it deploy/identity -c identity -- service add-admin <name>  # Kubernetes
+docker compose exec identity service add-admin <name>                                      # Compose
 ```
 
-It runs inside the Broker's container with the Broker's own database login, so it needs
-nothing extra. It won't replace an existing user. Everyone else is then added in the
-Users app.
+It runs inside Identity's container with its own database login, so it needs nothing
+extra. It won't replace an existing user. Everyone else is then added at
+`/identity/users`. (Identity's `migrate` also copies the Broker's users, so a Broker
+`add-admin` from before Identity still works.)
 
-Every change goes through the Broker with the signed-in person's name (`X-Acting-User`,
-trusted only next to an app's token), and the Broker refuses a change without one. It
+Every change goes through the Broker with the signed-in person's name and Identity's
+token for them (above), and the Broker refuses a change without one. It
 writes an `audit_log` row in the same transaction as the change: when, who, from which
 app, what, and to what. A change never happens without its row, and the row never
 contains account numbers. Its database role may add and read rows there but never change
@@ -397,19 +415,21 @@ cargo run -p settlement-app -- certgen k8s/certs
 cp k8s/broker-keys.env.example k8s/broker-keys.env          # paste the Broker section
 cp k8s/web-keys.env.example k8s/web-keys.env                # paste the web apps' section
 cp k8s/settlement-keys.env.example k8s/settlement-keys.env  # paste the Settlement section
-cp k8s/users-keys.env.example k8s/users-keys.env            # paste the Users section
 cargo run -p identity -- keygen                             # Identity's own keys:
-cp k8s/identity-keys.env.example k8s/identity-keys.env      # paste all but IDENTITY_PUBLIC_KEY
+cp k8s/identity-keys.env.example k8s/identity-keys.env      # paste all four
 docker compose build                         # the cluster uses these locally built images
 kubectl apply -k k8s/                        # create / update everything
 kubectl -n payment-system get pods           # all nine should be Running
 # First time only: the first admin (see Sign-ins and the audit log)
-kubectl -n payment-system exec -it deploy/broker -c broker -- service add-admin <your-name>
+kubectl -n payment-system exec -it deploy/identity -c identity -- service add-admin <your-name>
 ```
 
-> **Adding Identity:** create `k8s/identity-keys.env` as above, and re-run
-> `certgen k8s/certs` for Identity's certificate and `bank.localhost` (a new CA: trust it
-> again). Its `migrate` step copies the existing users, so everyone keeps their password.
+> **Moving to the Bank:** re-run `certgen k8s/certs` for the Bank's certificate (a new
+> CA: trust it again), add `IDENTITY_PUBLIC_KEY` to `k8s/identity-keys.env` (the Broker
+> needs it to start), and delete `k8s/users-keys.env` (the Users app is gone: users are
+> managed at Identity). Identity's `migrate` step copies the existing users, so everyone
+> keeps their password. Old addresses (money.localhost, payments.localhost, …) are sent
+> to their path on bank.localhost.
 >
 > **Upgrading to the 14-day outbox:** the Settlement app now writes to `/outbox/files`.
 > Move the existing files there once, after re-applying, or they're kept for good:
@@ -417,11 +437,6 @@ kubectl -n payment-system exec -it deploy/broker -c broker -- service add-admin 
 > (then restart it, `kubectl -n payment-system rollout restart deploy/settlement-app`, to
 > tidy them at once, or wait up to an hour).
 >
-> **Upgrading from the shared sign-in:** the web apps no longer read `WEB_PASSWORD`;
-> delete it from `k8s/web-keys.env` and `k8s/settlement-keys.env`. Add an `ADMIN_TOKEN`
-> (from `keygen`, the same value) to `k8s/broker-keys.env` and a new
-> `k8s/users-keys.env`, and re-run `certgen k8s/certs` for the Users app's certificate (a
-> new CA: trust it again). After re-applying, create the first admin with `add-admin`.
 >
 > **Upgrading an older cluster:** the Broker and web apps need `APP_TOKEN`, and won't
 > start without it. Run `keygen`, copy just that value
@@ -454,24 +469,19 @@ The Broker refuses to start if its login can administer the database, or if migr
 are missing. Running `migrate` again re-applies these rights and sets the password, so
 changing `BROKER_DB_PASSWORD` and restarting rotates it.
 
-Then open:
-
-- https://money.localhost (the hub)
-- https://payments.localhost
-- https://transfers.localhost
-- https://accounts.localhost
-- https://settlement.localhost
-
-`*.localhost` always points at your own machine, so there's nothing to add to the hosts
-file. The Broker and database have no Ingress: they're reachable only inside the cluster,
+Then open https://bank.localhost. `*.localhost` always points at your own machine, so
+there's nothing to add to the hosts file. Only the Bank has an Ingress. The Broker and
+database have none: they're reachable only inside the cluster,
 and `k8s/network-policy.yaml` narrows that further:
 
 | Pod | May be reached by | May connect to |
 |---|---|---|
-| Payments, Transfers, Accounts, Settlement, Users | Traefik, and the Money hub's `/health` checks, on 3000 | the Broker (8080), DNS |
-| Money hub | Traefik, on 3000 | the Broker, the four apps (3000), DNS |
-| Broker | the six web apps, on 8080 | Postgres (5432), DNS |
-| Postgres | the Broker, on 5432 | nothing |
+| Bank | Traefik, on 3000 | Identity and the components (3000), DNS |
+| Identity | the Bank and the components, on 3000 | Postgres (5432), DNS |
+| Payments, Transfers, Accounts, Settlement | the Bank, and Money's `/health` checks, on 3000 | Identity, the Broker (8080), DNS |
+| Money | the Bank, on 3000 | Identity, the Broker, the four components (3000), DNS |
+| Broker | the five components, on 8080 | Postgres (5432), DNS |
+| Postgres | the Broker and Identity, on 5432 | nothing |
 
 Everything else is refused by a default-deny, both ways and for any pod added later. So
 no pod can reach the internet, other services or the Kubernetes API. In particular the
@@ -499,11 +509,11 @@ kubectl delete -k k8s/                                     # remove it all, INCL
 cp .env.example .env    # then set a password, and paste the keys from `keygen`
 cargo run -p settlement-app -- certgen certs   # first time only (see TLS above)
 docker compose up -d --build
-docker compose exec broker service add-admin <your-name>   # first time only
+docker compose exec identity service add-admin <your-name>   # first time only
 ```
 
-The apps are then at http://localhost:8000 (Money hub), :8001 (payments), :8002 (transfers),
-:8003 (accounts), :8004 (settlement) and :8005 (users), from this machine only (127.0.0.1). Compose gives
+The Bank is then at http://localhost:8000 (`BANK_PORT`), from this machine only
+(127.0.0.1); nothing else has a published port. Compose gives
 the Broker only the public key and the Settlement app only the private key, and keeps
 Postgres on a network of its own that only the Broker joins (`data`, with no way out).
 
@@ -537,8 +547,13 @@ DATABASE_URL=postgres://identity:…@localhost:5432/identity PORT=3006 cargo run
 BROKER_URL=https://localhost:8080 BROKER_CA=certs/ca.crt OUTBOX_DIR=./outbox PORT=3004 \
   cargo run -p settlement-app
 
-# A web app (needs APP_TOKEN, or ADMIN_TOKEN for the Users app; Broker defaults to http://localhost:8080)
-BROKER_URL=https://localhost:8080 BROKER_CA=certs/ca.crt PORT=3001 cargo run -p payment-app
+# A component (needs APP_TOKEN, IDENTITY_URL and SESSION_CHECK_TOKEN; Broker defaults to
+# http://localhost:8080). Its pages are under its path: http://localhost:3001/money/payments
+BROKER_URL=https://localhost:8080 BROKER_CA=certs/ca.crt IDENTITY_URL=http://localhost:3006 PORT=3001 \
+  cargo run -p payment-app
+
+# The Bank in front of them (services/bank/functions.compose.toml lists where each one is)
+FUNCTIONS_FILE=my-functions.toml IDENTITY_URL=http://localhost:3006 PORT=8000 cargo run -p bank
 ```
 
 ## Tests
@@ -587,7 +602,7 @@ outbox files for a look afterwards; `--no-build` skips the build. Postgres uses 
 | Change a transaction file format | `services/settlement-app/src/files/` (`nacha.rs`, `bacs.rs`, `sepa.rs`, `card.rs`) |
 | Change how batches are claimed | `services/broker/src/settlement.rs` (types: `crates/common/src/settlement.rs`) |
 | Change the Accounts page | `services/account-app/src/pages.rs`, `services/account-app/templates/accounts.html` |
-| Change the hub | `services/money-app/src/hub.rs`, `services/money-app/templates/hub.html`; its numbers come from `services/broker/src/summary.rs` |
+| Change Money's overview | `services/money-app/src/hub.rs`, `services/money-app/templates/hub.html`; its numbers come from `services/broker/src/summary.rs` |
 | Change a type the Broker returns | `crates/common/src/broker.rs` (shared by the Broker and the apps) |
 | Call a new Broker endpoint from the apps | `crates/common/src/broker.rs` (`BrokerClient`) |
 | Change the shared layout, connectivity or error pages, or styles | `crates/common/templates/`, `crates/common/static/style.css` |
@@ -595,6 +610,9 @@ outbox files for a look afterwards; `--no-build` skips the build. Postgres uses 
 | Change the payment / transfer pages (both at once) | `crates/common/src/instruction_pages.rs`, `crates/common/templates/instructions.html` |
 | Change one app's wording (labels, placeholders) | the `PAGES` settings in its `src/main.rs` |
 | Give an app pages of its own | add `src/pages.rs` + `templates/` and pass the routes to `webapp::run`. To extend the shared `base.html`, add an `askama.toml` with `[general] dirs = ["templates", "../../crates/common/templates"]` |
+| Add a function to the Bank, or move one | `k8s/bank/functions.toml` (and `services/bank/functions.compose.toml`); the component's `AppInfo.base` |
+| Change the Bank's routing, proxying or home page | `services/bank/src/` (`functions.rs`, `proxy.rs`, `pages.rs`), `services/bank/templates/` |
+| Change how components check sessions | `crates/common/src/session.rs`, `require_session` in `crates/common/src/webapp.rs` |
 | Change sign-in, sessions or the account / users pages | `services/identity/src/` (`sessions.rs`, `web.rs`, `users.rs`), `services/identity/templates/` |
 | Change Identity's database | add a new file in `services/identity/migrations/` |
 | Change the identity token | `crates/common/src/identity_token.rs` |
@@ -632,6 +650,18 @@ Without the right one: 401 (none or unknown) or 403 (the other token).
 | POST | `/settlement/batches/{id}/written` | settlement | `{"file_name", "file_sha256"}` |
 | POST | `/settlement/batches/{id}/release` | settlement | `{"error"}`: its instructions go back to pending |
 
+**The Bank** (https://bank.localhost; port 3000 in the cluster)
+
+| Method | Path | What |
+|---|---|---|
+| GET | `/` | Home page: a card per function for your role, with its health and `summary.json` numbers |
+| any | everything else | Passed to the function with the longest matching `prefix`; 404 if none |
+| GET | `/health` | Process is up (open) |
+
+Settings: `FUNCTIONS_FILE` (the list), `PUBLIC_URL` (where old hosts are sent),
+`BEHIND_PROXY`, `IDENTITY_URL`, `SESSION_CHECK_TOKEN`, `BROKER_CA` (for https components),
+`TLS_CERT` / `TLS_KEY`.
+
 **Identity** (https://bank.localhost/identity; port 3000 in the cluster)
 
 | Method | Path | Who | What |
@@ -645,10 +675,13 @@ Without the right one: 401 (none or unknown) or 403 (the other token).
 | GET / POST | `/identity/users` | admins | List; add someone |
 | POST | `/identity/users/{id}` | admins | `to=admin\|user\|disable\|enable` |
 | POST | `/identity/users/{id}/password` | admins | Set their password; their sessions end |
-| POST | `/internal/sessions/validate` | `SESSION_CHECK_TOKEN` | `{"session"}` → 200 `{user, role, expires_at, token}` or 401 (not routed by the Ingress) |
+| POST | `/internal/sessions/validate` | `SESSION_CHECK_TOKEN` | `{"session"}` → 200 `{user, role, expires_at, token}` or 401 (not routed by the Bank) |
 | GET | `/health`, `/health/db` | none | Process / database |
 
-**Payments app** (https://payments.localhost) and **Transfers app** (https://transfers.localhost)
+Each component's paths below are under its own path on the Bank: `/` is the component's
+page itself.
+
+**Payments** (`/money/payments`) and **Transfers** (`/money/transfers`)
 
 Same pages; `{kind}` is `payments` or `transfers`.
 
@@ -658,25 +691,28 @@ Same pages; `{kind}` is `payments` or `transfers`.
 | POST | `/{kind}` | Create one, then redirect to the list |
 | POST | `/{kind}/{id}/status` | Cancel a pending one, then redirect (bank results are recorded in the Settlement app) |
 
-**Money hub** (https://money.localhost)
+**Money** (`/money`)
 
 | Method | Path | What |
 |---|---|---|
-| GET | `/` | The hub page |
+| GET | `/` | The overview |
+| GET | `/activity` | Recent changes, with who made them |
+| GET | `/summary.json` | The Bank's home-page numbers |
 
-Settings: `PAYMENTS_URL` / `TRANSFERS_URL` / `ACCOUNTS_URL` / `SETTLEMENT_URL` (links the browser follows) and
-`PAYMENTS_INTERNAL_URL` etc. (where the hub checks `/health`); defaults suit Kubernetes. The
-other apps' `HUB_URL` sets where their header link points.
+Settings: `PAYMENTS_URL` / `TRANSFERS_URL` / `ACCOUNTS_URL` / `SETTLEMENT_URL` (links; paths
+on the Bank by default) and `PAYMENTS_INTERNAL_URL` etc. (where it checks `/health`);
+defaults suit Kubernetes.
 
-**Accounts app** (https://accounts.localhost)
+**Account Management** (`/accounts`)
 
 | Method | Path | What |
 |---|---|---|
 | GET | `/` | Account list (`?status=frozen` etc.) and the open-account form (`?new=us_bank` / `uk_bank` / `eu_bank` / `card`) |
 | POST | `/accounts` | Open an account, then redirect to the list |
 | POST | `/accounts/{id}/status` | Freeze / unfreeze / close, then redirect |
+| GET | `/summary.json` | The Bank's home-page numbers (active and frozen accounts) |
 
-**Settlement app** (https://settlement.localhost)
+**Settlement** (`/money/settlement`)
 
 | Method | Path | What |
 |---|---|---|
@@ -684,12 +720,13 @@ other apps' `HUB_URL` sets where their header link points.
 | POST | `/files` | `rail=ach` etc.: write that rail's file, then redirect |
 | POST | `/results/{id}` | `status=completed` or `failed`: record the bank's answer, then redirect |
 
-**Every web app** (port 3000 in the container). Every page above needs the sign-in, and
-every `POST` must come from the app's own pages; these two are the only open paths:
+**Every component** (port 3000 in the container). Every page above needs a session, and
+every `POST` must come from the Bank's own pages; `/health` and the stylesheet are the
+only open paths:
 
 | Method | Path | What |
 |---|---|---|
-| GET | `/connectivity` | Connectivity page (sign-in) |
-| GET | `/status` | The same check as JSON (sign-in) |
-| GET | `/health` | Process is up (open) |
+| GET | `/connectivity` | Connectivity page (session) |
+| GET | `/status` | The same check as JSON (session) |
+| GET | `/health` | Process is up (open; at the root, not under the path) |
 | GET | `/static/style.css` | Stylesheet, compiled into the binary (open) |

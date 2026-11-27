@@ -1,16 +1,12 @@
-# Identity: sign-in, sessions and users. Public through the Ingress at
-# https://bank.localhost/identity (it sets the session cookie for that host); other
-# components check sessions at its internal /internal/sessions/validate. It has a database
+# Identity: sign-in, sessions and users. Reached through the Bank at
+# https://bank.localhost/identity (it sets the session cookie for that host); the
+# components and the Bank check sessions at its internal /internal/sessions/validate,
+# which the Bank never routes. It has a database
 # of its own on the same Postgres server (`identity`), which the Broker can't reach.
 apiVersion: v1
 kind: Service
 metadata:
   name: identity
-  annotations:
-    # Identity serves HTTPS: Traefik connects with TLS, checking the certificate against
-    # the internal CA and the name identity.payment-system.svc (traefik-backend-tls.yaml).
-    traefik.ingress.kubernetes.io/service.serversscheme: https
-    traefik.ingress.kubernetes.io/service.serverstransport: payment-system-identity@kubernetescrd
 spec:
   selector:
     app.kubernetes.io/name: identity
@@ -97,8 +93,8 @@ spec:
             # What components send to check a session.
             - name: SESSION_CHECK_TOKEN
               valueFrom: { secretKeyRef: { name: identity-keys, key: SESSION_CHECK_TOKEN } }
-            # Only Traefik reaches the pages (network-policy.yaml): the browser's address is
-            # the last X-Forwarded-For entry, for the sign-in limits.
+            # Only the Bank reaches the pages (network-policy.yaml), and it sets
+            # X-Forwarded-For to the browser's address: the sign-in limits use it.
             - name: BEHIND_PROXY
               value: "true"
             - name: TLS_CERT

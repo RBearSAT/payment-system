@@ -1,13 +1,8 @@
-# Transfers web app. Public through the Ingress; talks only to the Broker.
+# Transfers web app. Reached through the Bank; talks only to the Broker.
 apiVersion: v1
 kind: Service
 metadata:
   name: transfer-app
-  annotations:
-    # The app serves HTTPS: Traefik connects with TLS, checking the certificate against
-    # the internal CA and the name transfer-app.payment-system.svc (traefik-backend-tls.yaml).
-    traefik.ingress.kubernetes.io/service.serversscheme: https
-    traefik.ingress.kubernetes.io/service.serverstransport: payment-system-transfer-app@kubernetescrd
 spec:
   selector:
     app.kubernetes.io/name: transfer-app
@@ -48,14 +43,12 @@ spec:
               value: https://broker:8080
             - name: BROKER_CA
               value: /certs/ca.crt
-            # Only Traefik can reach this app (see network-policy.yaml), so the browser's
-            # address is the last X-Forwarded-For entry: the sign-in limits use it.
-            - name: BEHIND_PROXY
-              value: "true"
-            # The header's "Payment System" link goes to the Money hub.
-            - name: HUB_URL
-              value: https://money.localhost
-            # Its own HTTPS certificate (from `certgen`): Traefik and the Money hub connect
+            # Every page checks the browser's session with Identity (cached 10 s).
+            - name: IDENTITY_URL
+              value: https://identity:3000
+            - name: SESSION_CHECK_TOKEN
+              valueFrom: { secretKeyRef: { name: identity-keys, key: SESSION_CHECK_TOKEN } }
+            # Its own HTTPS certificate (from `certgen`): the Bank and the Money hub connect
             # over TLS.
             - name: TLS_CERT
               value: /certs/transfer-app.crt

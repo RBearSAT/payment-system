@@ -10,11 +10,12 @@ use common::webapp::{self, AppInfo, NavLink};
 static APP: AppInfo = AppInfo {
     name: "Money",
     slug: "money",
-    description: "Every part of the Payment System in one place.",
+    base: "/money",
+    description: "Every part of moving money in one place.",
     nav: &[
         NavLink {
             label: "Overview",
-            href: "/",
+            href: "",
         },
         NavLink {
             label: "Activity",

@@ -1,66 +1,12 @@
-# How Traefik connects to each web app: over TLS, trusting only the internal CA, and
-# checking the app's own name. Traefik connects to pod IPs, which no certificate names,
-# so serverName says which name to expect. Each app's Service picks its transport
+# How Traefik connects to the Bank, its only backend: over TLS, trusting only the internal
+# CA, and checking the Bank's own name. Traefik connects to pod IPs, which no certificate
+# names, so serverName says which name to expect. The Bank's Service picks this transport
 # (traefik.ingress.kubernetes.io/service.serverstransport).
 apiVersion: traefik.io/v1alpha1
 kind: ServersTransport
 metadata:
-  name: payment-app
+  name: bank
 spec:
-  serverName: payment-app.payment-system.svc
-  rootCAs:
-    - configMap: traefik-internal-ca
----
-apiVersion: traefik.io/v1alpha1
-kind: ServersTransport
-metadata:
-  name: transfer-app
-spec:
-  serverName: transfer-app.payment-system.svc
-  rootCAs:
-    - configMap: traefik-internal-ca
----
-apiVersion: traefik.io/v1alpha1
-kind: ServersTransport
-metadata:
-  name: account-app
-spec:
-  serverName: account-app.payment-system.svc
-  rootCAs:
-    - configMap: traefik-internal-ca
----
-apiVersion: traefik.io/v1alpha1
-kind: ServersTransport
-metadata:
-  name: money-app
-spec:
-  serverName: money-app.payment-system.svc
-  rootCAs:
-    - configMap: traefik-internal-ca
----
-apiVersion: traefik.io/v1alpha1
-kind: ServersTransport
-metadata:
-  name: settlement-app
-spec:
-  serverName: settlement-app.payment-system.svc
-  rootCAs:
-    - configMap: traefik-internal-ca
----
-apiVersion: traefik.io/v1alpha1
-kind: ServersTransport
-metadata:
-  name: users-app
-spec:
-  serverName: users-app.payment-system.svc
-  rootCAs:
-    - configMap: traefik-internal-ca
----
-apiVersion: traefik.io/v1alpha1
-kind: ServersTransport
-metadata:
-  name: identity
-spec:
-  serverName: identity.payment-system.svc
+  serverName: bank.payment-system.svc
   rootCAs:
     - configMap: traefik-internal-ca

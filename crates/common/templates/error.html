@@ -6,6 +6,6 @@
 <section class="card">
   <h1>{{ title }} <span class="muted">({{ status }})</span></h1>
   <p>{{ message }}</p>
-  <p><a href="/">← Back to {{ app.name }}</a></p>
+  <p><a href="{{ app.base }}">← Back to {{ app.name }}</a></p>
 </section>
 {% endblock %}

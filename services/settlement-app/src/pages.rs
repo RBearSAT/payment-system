@@ -306,7 +306,11 @@ async fn record_result(
     match s.client.record_result(id, status).await {
         Ok(_) => {
             tracing::info!(instruction_id = id, %status, "bank result recorded");
-            Ok(Redirect::to(&format!("/?recorded={id}&to={status}")).into_response())
+            Ok(Redirect::to(&format!(
+                "{}?recorded={id}&to={status}",
+                common::webapp::base()
+            ))
+            .into_response())
         }
         // E.g. it was already recorded, or its file isn't written yet: show why.
         Err(BrokerError::Rejected(msg)) => {
@@ -335,7 +339,11 @@ async fn write_file(s: Arc<Settlement>, form: FileForm) -> Result<Response, Page
         tracing::info!(instruction_id = sk.instruction_id, reason = %sk.reason, "left out of the batch");
     }
     let Some(batch) = claim.batch else {
-        return Ok(Redirect::to(&format!("/?empty={rail}&skipped={skipped}")).into_response());
+        return Ok(Redirect::to(&format!(
+            "{}?empty={rail}&skipped={skipped}",
+            common::webapp::base()
+        ))
+        .into_response());
     };
 
     match produce(&s, rail, batch.id, claim.items) {
@@ -363,12 +371,22 @@ async fn write_file(s: Arc<Settlement>, form: FileForm) -> Result<Response, Page
                 }
             }
             tracing::info!(batch_id = batch.id, %rail, file = %name, "transaction file written");
-            Ok(Redirect::to(&format!("/?written={}&skipped={skipped}", batch.id)).into_response())
+            Ok(Redirect::to(&format!(
+                "{}?written={}&skipped={skipped}",
+                common::webapp::base(),
+                batch.id
+            ))
+            .into_response())
         }
         Err(reason) => {
             tracing::error!(batch_id = batch.id, %rail, %reason, "couldn't write the transaction file");
             s.client.release(batch.id, &reason).await?;
-            Ok(Redirect::to(&format!("/?failed={}&skipped={skipped}", batch.id)).into_response())
+            Ok(Redirect::to(&format!(
+                "{}?failed={}&skipped={skipped}",
+                common::webapp::base(),
+                batch.id
+            ))
+            .into_response())
         }
     }
 }

@@ -1,0 +1,32 @@
+{% extends "layout.html" %}
+
+{% block nav %}
+<a href="/identity/account">Your account</a>
+{% if is_admin %}<a href="/identity/users">Users</a>{% endif %}
+<form method="post" action="/identity/sign-out" class="inline-form"><button class="small secondary">Sign out</button></form>
+{% endblock %}
+
+{% block content %}
+<h1>Bank</h1>
+<p class="muted">Signed in as <strong>{{ user }}</strong>. Everything the Bank does, one function per card.</p>
+
+<div class="hub-grid">
+  {% for c in cards %}
+    <div class="hub-card theme-{{ c.slug }}">
+      <div class="hub-card-head">
+        <h2><a href="{{ c.href }}">{{ c.name }}</a></h2>
+        <span class="hub-health {% if c.up %}ok{% else %}down{% endif %}"><span class="dot" aria-hidden="true"></span>{{ c.health }}</span>
+      </div>
+      <p class="muted">{{ c.description }}</p>
+      {% if !c.lines.is_empty() %}
+        <dl class="hub-stats">
+          {% for (label, value) in c.lines %}<div><dt>{{ label }}</dt><dd>{{ value }}</dd></div>{% endfor %}
+        </dl>
+      {% endif %}
+      {% if !c.links.is_empty() %}
+        <p class="small">{% for (label, href) in c.links %}<a href="{{ href }}">{{ label }}</a>{% if !loop.last %} · {% endif %}{% endfor %}</p>
+      {% endif %}
+    </div>
+  {% endfor %}
+</div>
+{% endblock %}

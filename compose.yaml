@@ -1,14 +1,15 @@
 # Builds the images Kubernetes runs (`docker compose build`), and can also run the whole
 # system locally without Kubernetes (`docker compose up -d`).
 #
-#   browser -> money-app (hub) / payment-app / transfer-app / account-app / settlement-app
-#           -> broker -> db
+#   browser -> bank (http://localhost:8000) -> identity, money-app, payment-app,
+#              transfer-app, account-app, settlement-app -> broker -> db
 #
-# Two networks keep the hops apart:
-#   apps: the web apps and the Broker. The web apps publish ports on 127.0.0.1 only, so
-#         they're reachable from this machine but not from the rest of the network.
-#   data: the Broker and Postgres only, with no way out (internal). The web apps can't
-#         reach the database at all.
+# Only the Bank publishes a port (on 127.0.0.1, so it's reachable from this machine but
+# not from the rest of the network); it routes each path to its component
+# (services/bank/functions.compose.toml). Two networks keep the hops apart:
+#   apps: the Bank, the components, Identity and the Broker.
+#   data: the Broker, Identity and Postgres only, with no way out (internal). The
+#         components can't reach the database at all.
 #
 # TLS (certificates from `settlement-app certgen certs`, see the README): the apps call
 # the Broker over HTTPS and trust only certs/ca.crt; the Broker connects to Postgres with
@@ -30,7 +31,8 @@ x-app: &web-app
   environment:
     BROKER_URL: https://broker:8080
     BROKER_CA: /certs/ca.crt
-    HUB_URL: http://localhost:${MONEY_PORT:-8000}
+    IDENTITY_URL: http://identity:3000
+    SESSION_CHECK_TOKEN: ${SESSION_CHECK_TOKEN}
     RUST_LOG: ${RUST_LOG:-info}
     APP_TOKEN: ${APP_TOKEN}
   volumes:
@@ -38,21 +40,37 @@ x-app: &web-app
   networks: [apps]
   depends_on:
     - broker
+    - identity
 
 services:
+  # The front door: the only published port. Routes each path to its component.
+  bank:
+    <<: *hardened
+    build: { context: ., args: { SERVICE: bank } }
+    image: paysys-bank:latest
+    restart: unless-stopped
+    ports: ["127.0.0.1:${BANK_PORT:-8000}:3000"]
+    environment:
+      FUNCTIONS_FILE: /config/functions.toml
+      IDENTITY_URL: http://identity:3000
+      SESSION_CHECK_TOKEN: ${SESSION_CHECK_TOKEN}
+      RUST_LOG: ${RUST_LOG:-info}
+    volumes:
+      - ./services/bank/functions.compose.toml:/config/functions.toml:ro
+    networks: [apps]
+    depends_on:
+      - identity
+
   money-app:
     <<: *hardened
     build: { context: ., args: { SERVICE: money-app } }
     image: paysys-money-app:latest
     restart: unless-stopped
-    ports: ["127.0.0.1:${MONEY_PORT:-8000}:3000"]
     environment:
       BROKER_URL: https://broker:8080
       BROKER_CA: /certs/ca.crt
-      PAYMENTS_URL: http://localhost:${PAYMENTS_PORT:-8001}
-      TRANSFERS_URL: http://localhost:${TRANSFERS_PORT:-8002}
-      ACCOUNTS_URL: http://localhost:${ACCOUNTS_PORT:-8003}
-      SETTLEMENT_URL: http://localhost:${SETTLEMENT_PORT:-8004}
+      IDENTITY_URL: http://identity:3000
+      SESSION_CHECK_TOKEN: ${SESSION_CHECK_TOKEN}
       PAYMENTS_INTERNAL_URL: http://payment-app:3000
       TRANSFERS_INTERNAL_URL: http://transfer-app:3000
       ACCOUNTS_INTERNAL_URL: http://account-app:3000
@@ -64,43 +82,22 @@ services:
     networks: [apps]
     depends_on:
       - broker
+      - identity
 
   payment-app:
     <<: *web-app
     build: { context: ., args: { SERVICE: payment-app } }
     image: paysys-payment-app:latest
-    ports: ["127.0.0.1:${PAYMENTS_PORT:-8001}:3000"]
 
   transfer-app:
     <<: *web-app
     build: { context: ., args: { SERVICE: transfer-app } }
     image: paysys-transfer-app:latest
-    ports: ["127.0.0.1:${TRANSFERS_PORT:-8002}:3000"]
 
   account-app:
     <<: *web-app
     build: { context: ., args: { SERVICE: account-app } }
     image: paysys-account-app:latest
-    ports: ["127.0.0.1:${ACCOUNTS_PORT:-8003}:3000"]
-
-  # Admins only: who may sign in. Its own token (ADMIN_TOKEN) instead of APP_TOKEN.
-  users-app:
-    <<: *hardened
-    build: { context: ., args: { SERVICE: users-app } }
-    image: paysys-users-app:latest
-    restart: unless-stopped
-    ports: ["127.0.0.1:${USERS_PORT:-8005}:3000"]
-    environment:
-      BROKER_URL: https://broker:8080
-      BROKER_CA: /certs/ca.crt
-      HUB_URL: http://localhost:${MONEY_PORT:-8000}
-      RUST_LOG: ${RUST_LOG:-info}
-      ADMIN_TOKEN: ${ADMIN_TOKEN}
-    volumes:
-      - *ca
-    networks: [apps]
-    depends_on:
-      - broker
 
   # The only holder of the private key; writes transaction files to its own volume.
   settlement-app:
@@ -108,11 +105,11 @@ services:
     build: { context: ., args: { SERVICE: settlement-app } }
     image: paysys-settlement-app:latest
     restart: unless-stopped
-    ports: ["127.0.0.1:${SETTLEMENT_PORT:-8004}:3000"]
     environment:
       BROKER_URL: https://broker:8080
       BROKER_CA: /certs/ca.crt
-      HUB_URL: http://localhost:${MONEY_PORT:-8000}
+      IDENTITY_URL: http://identity:3000
+      SESSION_CHECK_TOKEN: ${SESSION_CHECK_TOKEN}
       RUST_LOG: ${RUST_LOG:-info}
       OUTBOX_DIR: /outbox
       OUTBOX_KEEP_DAYS: ${OUTBOX_KEEP_DAYS:-14}
@@ -125,6 +122,7 @@ services:
     networks: [apps]
     depends_on:
       - broker
+      - identity
 
   # Identity: sign-in, sessions and users, with its own database (`identity`) on the same
   # Postgres. identity-migrate (as the admin) creates and migrates it and copies the users
@@ -150,7 +148,6 @@ services:
     image: paysys-identity:latest
     restart: unless-stopped
     mem_limit: 192m
-    ports: ["127.0.0.1:${IDENTITY_PORT:-8006}:3000"]
     environment:
       DATABASE_URL: postgres://identity:${IDENTITY_DB_PASSWORD}@db:5432/identity?sslmode=verify-full&sslrootcert=/certs/ca.crt
       IDENTITY_SIGNING_KEY: ${IDENTITY_SIGNING_KEY}
@@ -198,6 +195,7 @@ services:
       SETTLEMENT_TOKEN: ${SETTLEMENT_TOKEN}
       APP_TOKEN: ${APP_TOKEN}
       ADMIN_TOKEN: ${ADMIN_TOKEN}
+      IDENTITY_PUBLIC_KEY: ${IDENTITY_PUBLIC_KEY}
     volumes:
       - *ca
       - ./certs/broker.crt:/certs/broker.crt:ro

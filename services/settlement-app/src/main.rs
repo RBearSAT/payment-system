@@ -32,10 +32,11 @@ use crate::{
 static APP: AppInfo = AppInfo {
     name: "Settlement",
     slug: "settlement",
+    base: "/money/settlement",
     description: "Send instructions to the banks in transaction files.",
     nav: &[NavLink {
         label: "Settlement",
-        href: "/",
+        href: "",
     }],
     broker_token: "SETTLEMENT_TOKEN",
     admins_only: false,

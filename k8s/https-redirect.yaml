@@ -1,4 +1,4 @@
-# Plain HTTP on port 80 for the six app hosts: a permanent redirect to the same URL over
+# Plain HTTP on port 80 for the Bank and the old app hosts: a permanent redirect to the same URL over
 # HTTPS, so http://money.localhost still works (and the sign-in is only ever asked for,
 # and sent, over HTTPS: the redirect happens before any app sees the request).
 # Other hosts on port 80 are untouched: Traefik prefers these exact host names over a
@@ -28,42 +28,42 @@ spec:
     - host: bank.localhost
       http:
         paths:
-          - path: /identity
+          - path: /
             pathType: Prefix
-            backend: { service: { name: identity, port: { name: http } } }
+            backend: { service: { name: bank, port: { name: http } } }
     - host: money.localhost
       http:
         paths:
           - path: /
             pathType: Prefix
-            backend: { service: { name: money-app, port: { name: http } } }
+            backend: { service: { name: bank, port: { name: http } } }
     - host: payments.localhost
       http:
         paths:
           - path: /
             pathType: Prefix
-            backend: { service: { name: payment-app, port: { name: http } } }
+            backend: { service: { name: bank, port: { name: http } } }
     - host: transfers.localhost
       http:
         paths:
           - path: /
             pathType: Prefix
-            backend: { service: { name: transfer-app, port: { name: http } } }
+            backend: { service: { name: bank, port: { name: http } } }
     - host: accounts.localhost
       http:
         paths:
           - path: /
             pathType: Prefix
-            backend: { service: { name: account-app, port: { name: http } } }
+            backend: { service: { name: bank, port: { name: http } } }
     - host: settlement.localhost
       http:
         paths:
           - path: /
             pathType: Prefix
-            backend: { service: { name: settlement-app, port: { name: http } } }
+            backend: { service: { name: bank, port: { name: http } } }
     - host: users.localhost
       http:
         paths:
           - path: /
             pathType: Prefix
-            backend: { service: { name: users-app, port: { name: http } } }
+            backend: { service: { name: bank, port: { name: http } } }

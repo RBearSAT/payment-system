@@ -6,8 +6,8 @@
 //! | `ca.crt`                 | everyone that connects: the apps (`BROKER_CA`), the Broker (Postgres' `sslrootcert`), and your browser if you choose to trust it |
 //! | `broker.crt`, `broker.key` | the Broker's HTTPS (`TLS_CERT`, `TLS_KEY`)                  |
 //! | `db.crt`, `db.key`       | Postgres                                                      |
-//! | `web.crt`, `web.key`     | the Kubernetes Ingress (`*.localhost`)                        |
-//! | `<app>.crt`, `<app>.key` | each web app's own HTTPS in Kubernetes (`payment-app`, `transfer-app`, `account-app`, `money-app`, `settlement-app`, `users-app`, `identity`); Traefik and the Money hub connect to it |
+//! | `web.crt`, `web.key`     | the Kubernetes Ingress (bank.localhost and the old app hosts) |
+//! | `<app>.crt`, `<app>.key` | each web app's own HTTPS in Kubernetes (`payment-app`, `transfer-app`, `account-app`, `money-app`, `settlement-app`, `identity`, `bank`); the Bank, Traefik (to the Bank) and the Money hub connect to them |
 //!
 //! The CA's private key is never written: it signs these certificates and is gone. To
 //! renew (they last two years), or if a key leaks, run `certgen` again and replace every
@@ -32,8 +32,8 @@ pub const APPS: [&str; 7] = [
     "account-app",
     "money-app",
     "settlement-app",
-    "users-app",
     "identity",
+    "bank",
 ];
 
 /// The names each server certificate answers to: Compose and Kubernetes service names,
@@ -182,6 +182,8 @@ mod tests {
             "settlement-app.key",
             "identity.crt",
             "identity.key",
+            "bank.crt",
+            "bank.key",
         ] {
             let text = fs::read_to_string(dir.join(f)).unwrap();
             assert!(text.starts_with("-----BEGIN "), "{f}");

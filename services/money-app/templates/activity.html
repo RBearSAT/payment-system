@@ -7,7 +7,7 @@
 <p class="muted">
   Every change, who made it and when, newest first ({{ rows.len() }} shown). Entries can be
   added but never changed or removed.
-  {% if let Some(a) = actor %}Only <strong>{{ a }}</strong>'s changes: <a href="/activity">show everyone's</a>.{% endif %}
+  {% if let Some(a) = actor %}Only <strong>{{ a }}</strong>'s changes: <a href="{{ app.base }}/activity">show everyone's</a>.{% endif %}
 </p>
 
 <section class="card flush">
@@ -23,7 +23,7 @@
           {% for r in rows %}
             <tr>
               <td class="nowrap">{{ r.at }}</td>
-              <td><a href="/activity?actor={{ r.actor|urlencode }}">{{ r.actor }}</a></td>
+              <td><a href="{{ app.base }}/activity?actor={{ r.actor|urlencode }}">{{ r.actor }}</a></td>
               <td class="muted nowrap">{{ r.via }}</td>
               <td class="nowrap"><code>{{ r.action }}</code></td>
               <td class="nowrap">{{ r.target }}</td>

@@ -180,8 +180,8 @@ fn tabs(active: Option<InstructionStatus>) -> Vec<Tab> {
 
 fn list_url(filter: Option<InstructionStatus>) -> String {
     match filter {
-        Some(s) => format!("/?status={s}"),
-        None => "/".into(),
+        Some(s) => format!("{}?status={s}", crate::webapp::base()),
+        None => crate::webapp::base().into(),
     }
 }
 
@@ -342,7 +342,12 @@ async fn create(
         }
     };
     match ctx.broker.create_instruction(&new).await {
-        Ok(created) => Ok(Redirect::to(&format!("/?created={}", created.id)).into_response()),
+        Ok(created) => {
+            Ok(
+                Redirect::to(&format!("{}?created={}", crate::webapp::base(), created.id))
+                    .into_response(),
+            )
+        }
         // Our checks passed but the Broker still refused: show its reason on the form.
         Err(BrokerError::Rejected(msg)) => {
             list_page(pages, &ctx, None, None, form, Some(capitalize(&msg))).await

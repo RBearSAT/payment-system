@@ -11,10 +11,11 @@ use common::{
 static APP: AppInfo = AppInfo {
     name: "Transfers",
     slug: "transfers",
+    base: "/money/transfers",
     description: "Move money between accounts.",
     nav: &[NavLink {
         label: "Transfers",
-        href: "/",
+        href: "",
     }],
     broker_token: "APP_TOKEN",
     admins_only: false,
