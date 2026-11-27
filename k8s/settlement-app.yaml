@@ -57,8 +57,10 @@ spec:
         runAsUser: 10001
         runAsGroup: 10001
         seccompProfile: { type: RuntimeDefault }
-        # Makes the outbox volume writable for user 10001.
+        # Makes the outbox volume writable for user 10001. Only on first mount: by default
+        # the kubelet would make every file group-writable again on each start.
         fsGroup: 10001
+        fsGroupChangePolicy: OnRootMismatch
       containers:
         - name: settlement-app
           image: paysys-settlement-app:latest
@@ -70,8 +72,13 @@ spec:
               value: /certs/ca.crt
             - name: HUB_URL
               value: https://money.localhost
+            # A folder of its own on the volume: the volume's root is world-writable and
+            # owned by root, but this one the app keeps owner-only (0700).
             - name: OUTBOX_DIR
-              value: /outbox
+              value: /outbox/files
+            # Bank files are deleted this many days after they're written.
+            - name: OUTBOX_KEEP_DAYS
+              value: "14"
             # Our details at each scheme (test values; see services/settlement-app/src/main.rs).
             - name: ORIGINATOR_NAME
               value: Payment System Test

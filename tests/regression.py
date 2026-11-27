@@ -270,6 +270,16 @@ def boot():
     web = {}
     outbox = os.path.join(WORK, "outbox")
     os.makedirs(outbox, exist_ok=True)
+    # Left from earlier runs: one file past the 14 days, one recent but loosened.
+    os.makedirs(os.path.join(outbox, "ach"), exist_ok=True)
+    for name, days in (("ach-expired.ach", 15), ("ach-recent.ach", 13)):
+        path = os.path.join(outbox, "ach", name)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("old\n")
+        old = time.time() - days * 86400
+        os.utime(path, (old, old))
+        os.chmod(path, 0o666)
+    os.chmod(outbox, 0o777)
     os.makedirs(os.path.join(WORK, "outbox-wrong"), exist_ok=True)
     tls = dict(TLS_CERT=os.path.join(CERTS, "broker.crt"), TLS_KEY=os.path.join(CERTS, "broker.key"))
     ca = dict(BROKER_CA=os.path.join(CERTS, "ca.crt"))
@@ -312,6 +322,15 @@ def boot():
     for app in ("settlement", "wrongkey", "accounts", "payments", "transfers", "money", "users", "othercak",
                 "tlsapp", "tlshub"):
         check(f"{app} app starts", wait_up(P[app]))
+    ach = os.path.join(outbox, "ach")
+    check("outbox: a file past 14 days is deleted at start-up",
+          not os.path.exists(os.path.join(ach, "ach-expired.ach")))
+    check("... and logged", "ach/ach-expired.ach" in open(os.path.join(WORK, "settlement.log"), encoding="utf-8", errors="replace").read())
+    check("outbox: a recent file is kept", os.path.exists(os.path.join(ach, "ach-recent.ach")))
+    if os.name == "posix":
+        modes = [oct(os.stat(p).st_mode & 0o7777) for p in (outbox, ach, os.path.join(ach, "ach-recent.ach"))]
+        check("outbox: folders made 0700 and files 0600 again", modes == ["0o700", "0o700", "0o600"], str(modes))
+    os.remove(os.path.join(ach, "ach-recent.ach"))
     return outbox, keys
 
 

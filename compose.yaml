@@ -115,6 +115,7 @@ services:
       HUB_URL: http://localhost:${MONEY_PORT:-8000}
       RUST_LOG: ${RUST_LOG:-info}
       OUTBOX_DIR: /outbox
+      OUTBOX_KEEP_DAYS: ${OUTBOX_KEEP_DAYS:-14}
       SEAL_PRIVATE_KEY: ${SEAL_PRIVATE_KEY}
       SETTLEMENT_TOKEN: ${SETTLEMENT_TOKEN}
       # Its own token instead of APP_TOKEN.
