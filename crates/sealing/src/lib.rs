@@ -212,6 +212,7 @@ impl Fingerprinter {
     }
 
     pub fn fingerprint(&self, identity: &Sensitive) -> Vec<u8> {
+        // Can't fail: HMAC accepts a key of any length.
         let mut mac =
             <Hmac<Sha256> as KeyInit>::new_from_slice(&self.key).expect("HMAC takes any key size");
         mac.update(identity.expose().as_bytes());
@@ -241,6 +242,8 @@ pub fn generate_keys() -> GeneratedKeys {
     let (private, public) = Kem::gen_keypair();
     let random = |n: usize| {
         let mut bytes = Zeroizing::new(vec![0u8; n]);
+        // `keygen` only. Without the OS random number generator there are no safe keys to
+        // print, so stopping is the right answer.
         getrandom::fill(&mut bytes).expect("the OS random number generator failed");
         Zeroizing::new(BASE64.encode(&*bytes))
     };

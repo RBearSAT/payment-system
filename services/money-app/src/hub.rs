@@ -50,7 +50,8 @@ enum Shows {
 }
 
 struct Hub {
-    components: Vec<Component>,
+    /// Payments, Transfers, Accounts, Settlement: in that order.
+    components: [Component; 4],
     http: reqwest::Client,
 }
 
@@ -69,7 +70,7 @@ pub fn routes() -> anyhow::Result<Router<AppContext>> {
             shows,
         };
     let hub = Arc::new(Hub {
-        components: vec![
+        components: [
             component(
                 "Payments",
                 "payments",
@@ -150,9 +151,7 @@ struct Card {
 
 async fn page(hub: Arc<Hub>, ctx: AppContext) -> Result<Html<String>, PageError> {
     // Ask everything at once: four health checks, the Broker's numbers and its status.
-    let [payments, transfers, accounts, settlement] = &hub.components[..] else {
-        unreachable!("the hub has exactly four components")
-    };
+    let [payments, transfers, accounts, settlement] = &hub.components;
     let (h1, h2, h3, h4, summary, status) = tokio::join!(
         health(&hub.http, &payments.health_url),
         health(&hub.http, &transfers.health_url),
