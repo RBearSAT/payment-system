@@ -23,6 +23,7 @@ hyper-util = { version = "0.1", features = ["server-auto", "tokio"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 zeroize.workspace = true
+argon2 = { version = "0.6", features = ["zeroize"] }
 
 [dev-dependencies]
 serde_json = "1"

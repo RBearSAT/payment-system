@@ -39,6 +39,21 @@ impl From<sqlx::Error> for AppError {
     }
 }
 
+/// For command-line use (`broker add-admin`), where there's no response to send.
+impl std::fmt::Display for AppError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AppError::NotFound => f.write_str("not found"),
+            AppError::Unauthorized => f.write_str("no valid token"),
+            AppError::Forbidden(m)
+            | AppError::BadRequest(m)
+            | AppError::Conflict(m)
+            | AppError::Internal(m) => f.write_str(m),
+            AppError::Database(e) => write!(f, "database error: {e}"),
+        }
+    }
+}
+
 #[derive(Serialize)]
 struct ErrorBody {
     error: String,

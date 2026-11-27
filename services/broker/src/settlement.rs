@@ -16,7 +16,7 @@
 use std::collections::{HashMap, HashSet};
 
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::{Path, State, rejection::JsonRejection},
     http::StatusCode,
     middleware,
@@ -36,7 +36,8 @@ use crate::{
     AppState,
     account_checks::{self, Parties},
     accounts::{self, PUBLIC_COLUMNS},
-    auth,
+    audit,
+    auth::{self, Actor},
     error::AppError,
     instructions,
 };
@@ -173,9 +174,11 @@ struct SealedRow {
 
 async fn claim(
     State(s): State<AppState>,
+    Extension(actor): Extension<Actor>,
     payload: Result<Json<ClaimRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<Claim>), AppError> {
     let req = body(payload)?;
+    actor.user()?;
     let limit = req.limit.unwrap_or(MAX_BATCH);
     if !(1..=MAX_BATCH).contains(&limit) {
         return Err(AppError::BadRequest(format!(
@@ -327,6 +330,19 @@ async fn claim(
     items.sort_by_key(|item| item.instruction.id);
 
     let batch = load_batch(&mut tx, batch_id).await?;
+    audit::record(
+        &mut tx,
+        &actor,
+        "settlement.claim",
+        &format!("batch {batch_id}"),
+        &format!(
+            "{}: {} instructions, {} skipped",
+            req.rail,
+            items.len(),
+            skipped.len()
+        ),
+    )
+    .await?;
     tx.commit().await?;
     tracing::info!(
         batch_id,
@@ -367,10 +383,12 @@ fn check_file(w: &BatchWritten) -> Result<(), AppError> {
 
 async fn written(
     State(s): State<AppState>,
+    Extension(actor): Extension<Actor>,
     Path(id): Path<i64>,
     payload: Result<Json<BatchWritten>, JsonRejection>,
 ) -> Result<Json<Batch>, AppError> {
     let w = body(payload)?;
+    actor.user()?;
     check_file(&w)?;
     let mut tx = s.db.begin().await?;
     let updated = sqlx::query_scalar::<_, i64>(
@@ -391,6 +409,14 @@ async fn written(
             batch.status
         )));
     }
+    audit::record(
+        &mut tx,
+        &actor,
+        "settlement.written",
+        &format!("batch {id}"),
+        &format!("file {}", w.file_name),
+    )
+    .await?;
     tx.commit().await?;
     tracing::info!(batch_id = id, file = %w.file_name, "settlement file written");
     Ok(Json(batch))
@@ -400,10 +426,12 @@ async fn written(
 
 async fn release(
     State(s): State<AppState>,
+    Extension(actor): Extension<Actor>,
     Path(id): Path<i64>,
     payload: Result<Json<BatchReleased>, JsonRejection>,
 ) -> Result<Json<Batch>, AppError> {
     let r = body(payload)?;
+    actor.user()?;
     let error = r.error.trim();
     let error = if error.is_empty() {
         "unknown error"
@@ -436,6 +464,14 @@ async fn release(
     .await?
     .rows_affected();
     let batch = load_batch(&mut tx, id).await?;
+    audit::record(
+        &mut tx,
+        &actor,
+        "settlement.release",
+        &format!("batch {id}"),
+        &format!("{back} instructions back to pending: {error}"),
+    )
+    .await?;
     tx.commit().await?;
     tracing::warn!(batch_id = id, instructions = back, %error, "settlement batch released");
     Ok(Json(batch))

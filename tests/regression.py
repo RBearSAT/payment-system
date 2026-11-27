@@ -18,6 +18,7 @@ passes. Ports: Postgres on $REGRESSION_DB_PORT (55433), the services on 18181 an
 
 import argparse
 import base64
+import secrets
 import csv
 import datetime
 import http.client
@@ -53,7 +54,7 @@ TODAY = datetime.datetime.now(datetime.timezone.utc).date()
 FAR = TODAY.year + 4
 LAST_MONTH = (TODAY.year, TODAY.month - 1) if TODAY.month > 1 else (TODAY.year - 1, 12)
 P = dict(broker=18181, money=13100, payments=13101, transfers=13102, accounts=13103,
-         settlement=13104, wrongkey=13105, othercak=13106, tlsapp=13107, tlshub=13108)
+         settlement=13104, wrongkey=13105, othercak=13106, tlsapp=13107, tlshub=13108, users=13109)
 # Served over HTTPS (our CA), like every hop in Kubernetes: the Broker, and one web app.
 TLS_PORTS = (P["broker"], P["tlsapp"])
 
@@ -78,7 +79,9 @@ def start(name):
 
 # ---------------------------------------------------------------- HTTP helpers
 
-WEB_AUTH = None  # "Basic …" for the web apps, set in boot()
+WEB_AUTH = None  # "Basic …" for the web apps, as alice; set in boot()
+BOB_AUTH = None  # the same, as bob (role user)
+ADMIN_TOKEN = None  # the Users app's token
 
 
 def req(port, method, path, body=None, headers=None, form=None, raw=None, anon=False):
@@ -118,12 +121,15 @@ TOKEN = None      # SETTLEMENT_TOKEN
 APP_TOKEN = None  # the web apps' token
 
 
-def broker(method, path, body=None, raw=None, auth=False, token=None, anon=False):
+def broker(method, path, body=None, raw=None, auth=False, token=None, anon=False, user="regress-bot"):
     """A Broker call with the web apps' token; `auth` = the Settlement token instead,
-    `token` = that exact token, `anon` = none."""
+    `token` = that exact token, `anon` = none. `user` is the person it's made for
+    (X-Acting-User), None for no one."""
     h = {}
     if not anon:
         h["authorization"] = f"Bearer {token or (TOKEN if auth else APP_TOKEN)}"
+    if user is not None:
+        h["x-acting-user"] = user
     return req(P["broker"], method, path, body=body, raw=raw, headers=h)
 
 
@@ -212,6 +218,24 @@ def wait_up(port):
     return False
 
 
+def add_admin(name, password):
+    """`broker add-admin`, with the password on stdin (as the Broker's own role)."""
+    e = dict(os.environ, DATABASE_URL=DB_URL, RUST_LOG="info")
+    return subprocess.run([os.path.join(BIN, "broker" + EXE), "add-admin", name], env=e,
+                          input=password + "\n", capture_output=True, text=True, encoding="utf-8",
+                          timeout=120)
+
+
+def make_user(name, password, role="user"):
+    """Add a user through the Broker, as alice (an admin) with the Users app's token."""
+    return broker("POST", "/users", {"name": name, "password": password, "role": role},
+                  token=ADMIN_TOKEN, user="alice")
+
+
+def basic(name, password):
+    return "Basic " + base64.b64encode(f"{name}:{password}".encode()).decode()
+
+
 def broker_migrate(password, url=None):
     e = dict(os.environ, DATABASE_URL=url or ADMIN_URL, BROKER_DB_PASSWORD=password, RUST_LOG="info")
     return subprocess.run([os.path.join(BIN, "broker" + EXE), "migrate"], env=e, capture_output=True,
@@ -219,7 +243,7 @@ def broker_migrate(password, url=None):
 
 
 def boot():
-    global TOKEN, APP_TOKEN, WEB_AUTH, DB_URL, BROKER_DB_PASSWORD
+    global TOKEN, APP_TOKEN, ADMIN_TOKEN, WEB_AUTH, BOB_AUTH, DB_URL, BROKER_DB_PASSWORD
     keys, other = keygen(), keygen()
     BROKER_DB_PASSWORD = keys["BROKER_DB_PASSWORD"]
     out = broker_migrate(BROKER_DB_PASSWORD)
@@ -229,8 +253,21 @@ def boot():
     DB_URL = ADMIN_URL.replace("postgres://payments:regress@", f"postgres://broker:{BROKER_DB_PASSWORD}@")
     TOKEN = keys["SETTLEMENT_TOKEN"]
     APP_TOKEN = keys["APP_TOKEN"]
-    WEB_AUTH = "Basic " + base64.b64encode(f"admin:{keys['WEB_PASSWORD']}".encode()).decode()
-    web = dict(WEB_PASSWORD=keys["WEB_PASSWORD"])
+    ADMIN_TOKEN = keys["ADMIN_TOKEN"]
+    # The first admin, alice, from the command line; then bob and regress-bot (the tests'
+    # direct Broker calls) through the Broker, once it's up.
+    alice_pw, bob_pw = secrets.token_urlsafe(18), secrets.token_urlsafe(18)
+    out = add_admin("alice", alice_pw)
+    check("`broker add-admin` creates the first admin", out.returncode == 0 and "alice is an admin" in out.stderr,
+          (out.stdout + out.stderr)[-300:])
+    out = add_admin("alice", secrets.token_urlsafe(18))
+    check("... and won't replace an existing user", out.returncode != 0 and "already" in out.stderr,
+          (out.stdout + out.stderr)[-200:])
+    out = add_admin("eve", "short")
+    check("... or take a short password", out.returncode != 0 and "16" in out.stderr, (out.stdout + out.stderr)[-200:])
+    WEB_AUTH = basic("alice", alice_pw)
+    BOB_AUTH = basic("bob", bob_pw)
+    web = {}
     outbox = os.path.join(WORK, "outbox")
     os.makedirs(outbox, exist_ok=True)
     os.makedirs(os.path.join(WORK, "outbox-wrong"), exist_ok=True)
@@ -239,8 +276,10 @@ def boot():
     launch("broker", "broker", dict(DATABASE_URL=DB_URL, PORT=str(P["broker"]), **tls,
                                     SEAL_PUBLIC_KEY=keys["SEAL_PUBLIC_KEY"],
                                     FINGERPRINT_KEY=keys["FINGERPRINT_KEY"], SETTLEMENT_TOKEN=TOKEN,
-                                    APP_TOKEN=APP_TOKEN))
+                                    APP_TOKEN=APP_TOKEN, ADMIN_TOKEN=ADMIN_TOKEN))
     check("Broker starts as the broker role", wait_up(P["broker"]))
+    made = [make_user("bob", bob_pw)[0], make_user("regress-bot", secrets.token_urlsafe(18))[0]]
+    check("an admin adds users through the Broker", made == [201, 201], str(made))
     burl = f"https://127.0.0.1:{P['broker']}"
     launch("settlement", "settlement-app", dict(BROKER_URL=burl, PORT=str(P["settlement"]),
                                                 SEAL_PRIVATE_KEY=keys["SEAL_PRIVATE_KEY"],
@@ -258,6 +297,7 @@ def boot():
         TRANSFERS_INTERNAL_URL=f"http://127.0.0.1:{P['transfers']}",
         ACCOUNTS_INTERNAL_URL=f"http://127.0.0.1:{P['accounts']}",
         SETTLEMENT_INTERNAL_URL=f"http://127.0.0.1:{P['settlement']}"))
+    launch("users", "users-app", dict(BROKER_URL=burl, PORT=str(P["users"]), ADMIN_TOKEN=ADMIN_TOKEN, **ca))
     launch("othercak", "payment-app", dict(BROKER_URL=burl, PORT=str(P["othercak"]), APP_TOKEN=APP_TOKEN,
                                            BROKER_CA=os.path.join(WORK, "other-certs", "ca.crt"), **web))
     # As in Kubernetes: an app serving HTTPS with its own certificate, and a Money hub that
@@ -269,7 +309,7 @@ def boot():
     launch("tlshub", "money-app", dict(
         BROKER_URL=burl, PORT=str(P["tlshub"]), APP_TOKEN=APP_TOKEN, **web, **ca,
         **{f"{c}_INTERNAL_URL": tls_app for c in ("PAYMENTS", "TRANSFERS", "ACCOUNTS", "SETTLEMENT")}))
-    for app in ("settlement", "wrongkey", "accounts", "payments", "transfers", "money", "othercak",
+    for app in ("settlement", "wrongkey", "accounts", "payments", "transfers", "money", "users", "othercak",
                 "tlsapp", "tlshub"):
         check(f"{app} app starts", wait_up(P[app]))
     return outbox, keys
@@ -911,10 +951,13 @@ def access_tests(R):
     challenge = r.getheader("www-authenticate") or ""
     c.close()
     check("401 asks the browser to sign in", challenge.startswith("Basic realm="), challenge)
-    wrong = "Basic " + base64.b64encode(b"admin:not-the-password-at-all").decode()
+    wrong = "Basic " + base64.b64encode(b"alice:not-the-password-at-all").decode()
     check("wrong password (401)", req(P["payments"], "GET", "/", headers={"authorization": wrong})[0] == 401)
-    wrong_user = "Basic " + base64.b64encode(f"root:{WEB_AUTH}".encode()).decode()
-    check("wrong name (401)", req(P["payments"], "GET", "/", headers={"authorization": wrong_user})[0] == 401)
+    alice_pw = base64.b64decode(WEB_AUTH.split()[1]).decode().split(":", 1)[1]
+    for label, name in (("someone not in the users file", "admin"), ("bob, with alice's password", "bob")):
+        s = req(P["payments"], "GET", "/", headers={"authorization": basic(name, alice_pw)})[0]
+        check(f"{label} can't sign in (401)", s == 401, str(s))
+    check("bob signs in with his own password", req(P["payments"], "GET", "/", headers={"authorization": BOB_AUTH})[0] == 200)
     for path in ("/connectivity", "/status", "/no-such-page"):
         s, _, _, _ = req(P["accounts"], "GET", path, anon=True)
         check(f"{path} needs signing in too (401)", s == 401, str(s))
@@ -1011,10 +1054,12 @@ def tls_tests():
     except ssl.SSLCertVerificationError:
         wrong_name = "verify failed"
     check("nor under a name it doesn't carry", wrong_name == "verify failed", wrong_name)
-    s, js, _, _ = req(P["othercak"], "GET", "/status")
-    check("an app that trusts another CA can't reach the Broker",
-          s == 200 and js["broker"]["reachable"] is False and "certificate" in (js["broker"]["error"] or "").lower(),
-          str(js and js["broker"]))
+    # Signing in needs the Broker, so an app that can't reach it says so (502) rather than
+    # asking for the password again; its log says why.
+    s, _, _, _ = req(P["othercak"], "GET", "/status")
+    with open(os.path.join(WORK, "othercak.log"), encoding="utf-8") as f:
+        log = f.read().lower()
+    check("an app that trusts another CA can't reach the Broker", s == 502 and "certificate" in log, str(s))
     s, js, _, _ = req(P["payments"], "GET", "/status")
     check("the apps reach it over HTTPS", s == 200 and js["broker"]["reachable"]
           and js["broker"]["url"].startswith("https://"), str(js and js["broker"]))
@@ -1059,7 +1104,7 @@ def tls_tests():
           s == 200 and page.count("Up ·") == 4 and "Not responding" not in page,
           f"{page.count('Up ·')} up")
     hub_env = dict(os.environ, BROKER_URL=f"https://127.0.0.1:{P['broker']}", PORT="13198", APP_TOKEN=APP_TOKEN,
-                   WEB_PASSWORD="x" * 20, BROKER_CA=os.path.join(CERTS, "ca.crt"),
+                   BROKER_CA=os.path.join(CERTS, "ca.crt"),
                    PAYMENTS_INTERNAL_URL=f"https://127.0.0.1:{P['tlsapp']}",
                    TRANSFERS_INTERNAL_URL=f"http://127.0.0.1:{P['transfers']}",
                    ACCOUNTS_INTERNAL_URL=f"http://127.0.0.1:{P['accounts']}",
@@ -1101,12 +1146,150 @@ def tls_tests():
     check("the web apps tell browsers to use only HTTPS (HSTS)", hsts.startswith("max-age="), repr(hsts))
 
     # A web app told to use HTTPS without a CA won't start.
-    e = dict(os.environ, BROKER_URL=f"https://127.0.0.1:{P['broker']}", PORT="13199", APP_TOKEN=APP_TOKEN,
-             WEB_PASSWORD="x" * 20)
+    e = dict(os.environ, BROKER_URL=f"https://127.0.0.1:{P['broker']}", PORT="13199", APP_TOKEN=APP_TOKEN)
     e.pop("BROKER_CA", None)
     out = subprocess.run([os.path.join(BIN, "payment-app" + EXE)], env=e, capture_output=True, text=True, timeout=30)
     check("an app with an https Broker URL but no BROKER_CA refuses to start",
           out.returncode != 0 and "BROKER_CA" in (out.stdout + out.stderr), (out.stdout + out.stderr)[-200:])
+
+
+def audit_tests(R):
+    start("Sign-ins and the audit log")
+    # Changes made through the web apps are recorded with who made them.
+    def pay(auth, ref):
+        return req(P["payments"], "POST", "/payments", headers={"authorization": auth},
+                   form={"amount": "2.50", "currency": "USD", "debtor_account": R["Jane Doe"],
+                         "creditor_account": R["Acme Supplies"], "reference": ref})[0]
+    s1, s2 = pay(WEB_AUTH, "audit-alice"), pay(BOB_AUTH, "audit-bob")
+    rows = psql("SELECT actor || '|' || via || '|' || action || '|' || target || '|' || detail FROM audit_log "
+                "WHERE action = 'instruction.create' ORDER BY id DESC LIMIT 2").splitlines()
+    check("a payment made in the web app is logged with who made it",
+          s1 == 303 and s2 == 303 and len(rows) == 2 and rows[1].startswith("alice|web apps|instruction.create|instruction ")
+          and rows[0].startswith("bob|web apps|instruction.create|"), f"{s1} {s2} {rows}")
+    check("... and what was done: kind, amount, and the accounts by reference",
+          "USD" in rows[0] and R["Jane Doe"] in rows[0], rows[0] if rows else "")
+    # Everything in the earlier tests was logged too: one row per change.
+    for label, table, action in (("instruction", "payment_instructions", "instruction.create"),
+                                 ("account", "accounts", "account.open")):
+        made, logged = psql(f"SELECT (SELECT count(*) FROM {table}) || ' ' || "
+                            f"(SELECT count(*) FROM audit_log WHERE action = '{action}')").split()
+        check(f"every {label} created has its audit row ({made})", made == logged, f"{made} vs {logged}")
+    s = psql("SELECT count(*) FROM audit_log WHERE action = 'settlement.written' AND actor = 'alice' "
+             "AND via = 'settlement'")
+    check("files written in the Settlement app are logged as alice's", s.isdigit() and int(s) > 0, s)
+
+    # The Broker refuses a change that doesn't say who it's for.
+    b = {"kind": "payment", "amount_minor": 100, "currency": "USD", "debtor_account": R["Jane Doe"],
+         "creditor_account": R["Acme Supplies"], "reference": "nobody"}
+    before = psql("SELECT count(*) FROM payment_instructions")
+    s, js, _, _ = broker("POST", "/instructions", b, user=None)
+    check("a change without X-Acting-User is refused (400)", s == 400 and "X-Acting-User".lower() in str(js).lower(),
+          f"{s} {js}")
+    s, _, _, _ = broker("POST", "/instructions", b, user="not a name")
+    check("... and so is one with a garbled name (400)", s == 400, str(s))
+    check("... and neither was created", psql("SELECT count(*) FROM payment_instructions") == before)
+    s, js, _, _ = broker("GET", "/instructions?limit=1", user=None)
+    check("reading still works without a name", s == 200, str(s))
+
+    # The Money hub's Activity page.
+    s, _, page, _ = req(P["money"], "GET", "/activity")
+    check("the hub's Activity page lists changes and who made them",
+          s == 200 and "instruction.create" in page and ">alice<" in page and ">bob<" in page, str(s))
+    s, _, page, _ = req(P["money"], "GET", "/activity?actor=bob")
+    check("... and can show one person's", s == 200 and ">bob<" in page and ">alice<" not in page, str(s))
+    s, js, _, _ = broker("GET", "/audit?limit=5", auth=True)
+    check("only the web apps may read the log (the Settlement token gets 403)", s == 403, str(s))
+
+    users_tests()
+
+
+def users_tests():
+    start("Users app and passwords")
+    s, _, page, _ = req(P["users"], "GET", "/")
+    check("an admin opens the Users app", s == 200 and ">alice<" in page and ">bob<" in page, str(s))
+    s, _, page, _ = req(P["users"], "GET", "/", headers={"authorization": BOB_AUTH})
+    check("a user who isn't an admin can't (403)", s == 403 and "Admins only" in page, str(s))
+    s, js, _, _ = broker("GET", "/users", token=ADMIN_TOKEN, user="bob")
+    check("... nor list users at the Broker with the Users app's token (403)", s == 403, f"{s} {js}")
+    s, js, _, _ = broker("GET", "/users", user="alice")
+    check("only the Users app's token reaches /users (APP_TOKEN gets 403)", s == 403, str(s))
+    s, js, _, _ = broker("GET", "/users", token=ADMIN_TOKEN, user="alice")
+    check("the user list never includes password hashes",
+          s == 200 and "argon2" not in json.dumps(js) and "password_hash" not in json.dumps(js), str(s))
+
+    # Add carol in the Users app; she signs in.
+    carol_pw = secrets.token_urlsafe(18)
+    s, _, page, _ = req(P["users"], "POST", "/users",
+                        form={"name": "carol", "role": "user", "password": "too-short", "confirm_password": "too-short"})
+    check("the Users app refuses a short password", s == 400 and "16 characters" in page, str(s))
+    s, _, _, loc = req(P["users"], "POST", "/users",
+                       form={"name": "carol", "role": "user", "password": carol_pw, "confirm_password": carol_pw})
+    check("an admin adds carol in the Users app", s == 303 and "added=carol" in loc, f"{s} {loc}")
+    s, _, page, _ = req(P["users"], "POST", "/users",
+                        form={"name": "carol", "role": "user", "password": carol_pw, "confirm_password": carol_pw})
+    check("... and can't add a second carol", s == 400 and "already" in page, str(s))
+    carol = basic("carol", carol_pw)
+    check("carol signs in", req(P["transfers"], "GET", "/", headers={"authorization": carol})[0] == 200)
+    carol_id = int(psql("SELECT id FROM users WHERE name = 'carol'"))
+
+    # Set her password: the old one stops working (here at once; the app had forgotten it).
+    new_pw = secrets.token_urlsafe(18)
+    s, _, _, loc = req(P["users"], "POST", f"/users/{carol_id}/password",
+                       form={"password": new_pw, "confirm_password": new_pw})
+    check("an admin sets carol's password", s == 303 and "password=carol" in loc, f"{s} {loc}")
+    check("... her new password works", req(P["accounts"], "GET", "/", headers={"authorization": basic("carol", new_pw)})[0] == 200)
+    check("... and the old one doesn't", req(P["accounts"], "GET", "/", headers={"authorization": carol})[0] == 401)
+    carol = basic("carol", new_pw)
+
+    # carol changes her own password on the Password page.
+    own_pw = secrets.token_urlsafe(18)
+    s, _, page, _ = req(P["accounts"], "POST", "/password", headers={"authorization": carol},
+                        form={"current_password": "not her password at all", "new_password": own_pw,
+                              "confirm_password": own_pw})
+    check("changing your password needs the current one",
+          s == 200 and "current password isn" in page and "Password changed" not in page, str(s))
+    s, _, page, _ = req(P["accounts"], "POST", "/password", headers={"authorization": carol},
+                        form={"current_password": new_pw, "new_password": own_pw, "confirm_password": own_pw})
+    check("carol changes her own password", s == 200 and "Password changed" in page, str(s))
+    check("... the old one stops working in that app at once",
+          req(P["accounts"], "GET", "/", headers={"authorization": carol})[0] == 401)
+    carol = basic("carol", own_pw)
+    check("... and the new one works in every app", all(
+        req(P[a], "GET", "/", headers={"authorization": carol})[0] == 200 for a in ("payments", "settlement", "money")))
+
+    # Disable carol: she can't sign in, and the Broker refuses her changes at once (even
+    # in an app that still remembers her sign-in).
+    s, _, _, loc = req(P["users"], "POST", f"/users/{carol_id}", form={"to": "disable"})
+    check("an admin disables carol", s == 303, f"{s} {loc}")
+    check("... she can't sign in to an app that hasn't seen her",
+          req(P["transfers"], "GET", "/", headers={"authorization": carol})[0] == 401)
+    acct = psql("SELECT id FROM accounts WHERE status = 'active' ORDER BY id LIMIT 1")
+    s, js, _, _ = broker("PATCH", f"/accounts/{acct}", {"status": "frozen"}, user="carol")
+    check("... and the Broker refuses a change made as her (403), leaving nothing changed",
+          s == 403 and "active" in str(js) and psql(f"SELECT status FROM accounts WHERE id = {acct}") == "active",
+          f"{s} {js}")
+    s, _, _, _ = req(P["users"], "POST", f"/users/{carol_id}", form={"to": "enable"})
+    check("an admin re-enables carol", s == 303 and req(P["transfers"], "GET", "/", headers={"authorization": carol})[0] == 200)
+
+    # Roles.
+    s, _, _, _ = req(P["users"], "POST", f"/users/{carol_id}", form={"to": "admin"})
+    check("an admin makes carol an admin", s == 303 and req(P["users"], "GET", "/", headers={"authorization": carol})[0] == 200)
+    alice_id = int(psql("SELECT id FROM users WHERE name = 'alice'"))
+    for to in ("user", "disable"):
+        s, _, page, _ = req(P["users"], "POST", f"/users/{alice_id}", form={"to": to})
+        check(f"an admin can't {to == 'user' and 'demote' or 'disable'} themselves", s == 400 and "yourself" in page, str(s))
+
+    rows = psql("SELECT actor || ' ' || action || ' ' || target || ' ' || detail FROM audit_log "
+                "WHERE action LIKE 'user.%' ORDER BY id").splitlines()
+    want = ["alice user.create user alice role admin, by broker add-admin", "alice user.create user bob role user",
+            "alice user.create user carol role user", "alice user.password user carol set by an admin",
+            "carol user.password user carol changed their own password", "alice user.change user carol disabled",
+            "alice user.change user carol enabled", "alice user.change user carol role user \u2192 admin"]
+    check("every user change is in the audit log, with who made it",
+          [r for r in rows if "regress-bot" not in r] == want, "\n".join(rows))
+    check("passwords never appear in any app's log",
+          not any(pw in open(os.path.join(WORK, f), encoding="utf-8", errors="replace").read()
+                  for f in os.listdir(WORK) if f.endswith(".log") for pw in (carol_pw, new_pw, own_pw)))
 
 
 def database_tests(keys):
@@ -1134,6 +1317,9 @@ def database_tests(keys):
             ("change a table", "ALTER TABLE accounts ADD COLUMN intruder int"),
             ("drop a table", "DROP TABLE settlement_batches"),
             ("rewrite the migration history", "UPDATE _sqlx_migrations SET success = success WHERE false"),
+            ("rewrite the audit log", "UPDATE audit_log SET actor = 'mallory' WHERE false"),
+            ("delete from the audit log", "DELETE FROM audit_log WHERE false"),
+            ("delete a user", "DELETE FROM users WHERE false"),
             ("run a program on the server (COPY ... PROGRAM)", "COPY (SELECT 1) TO PROGRAM 'true'"),
             ("read a server file", "SELECT pg_read_file('/etc/passwd')"),
             ("read the password hashes", "SELECT rolpassword FROM pg_authid"),
@@ -1144,7 +1330,8 @@ def database_tests(keys):
             "permission denied" in out.stderr or "must be" in out.stderr), (out.stdout + out.stderr).strip()[:160])
     # The Broker won't run with more rights than it needs.
     e = dict(os.environ, DATABASE_URL=ADMIN_URL, PORT="13197", SEAL_PUBLIC_KEY=keys["SEAL_PUBLIC_KEY"],
-             FINGERPRINT_KEY=keys["FINGERPRINT_KEY"], SETTLEMENT_TOKEN=TOKEN, APP_TOKEN=APP_TOKEN)
+             FINGERPRINT_KEY=keys["FINGERPRINT_KEY"], SETTLEMENT_TOKEN=TOKEN, APP_TOKEN=APP_TOKEN,
+             ADMIN_TOKEN=ADMIN_TOKEN)
     out = subprocess.run([os.path.join(BIN, "broker" + EXE)], env=e, capture_output=True, text=True,
                          encoding="utf-8", timeout=60)
     check("the Broker refuses to start as the database admin",
@@ -1294,6 +1481,7 @@ def main():
         access_tests(R)
         tls_tests()
         database_tests(keys)
+        audit_tests(R)
         web_tests(R)
         leak_tests(outbox)
     except Exception as e:  # report and stop, don't hang

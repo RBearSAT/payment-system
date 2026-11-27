@@ -1,4 +1,4 @@
-# Plain HTTP on port 80 for the five app hosts: a permanent redirect to the same URL over
+# Plain HTTP on port 80 for the six app hosts: a permanent redirect to the same URL over
 # HTTPS, so http://money.localhost still works (and the sign-in is only ever asked for,
 # and sent, over HTTPS: the redirect happens before any app sees the request).
 # Other hosts on port 80 are untouched: Traefik prefers these exact host names over a
@@ -55,3 +55,9 @@ spec:
           - path: /
             pathType: Prefix
             backend: { service: { name: settlement-app, port: { name: http } } }
+    - host: users.localhost
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend: { service: { name: users-app, port: { name: http } } }

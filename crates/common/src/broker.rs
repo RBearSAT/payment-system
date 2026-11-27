@@ -12,6 +12,7 @@ use zeroize::Zeroizing;
 use crate::{
     accounts::{Account, AccountStatus, AccountStatusChange, NewAccount},
     instructions::{Instruction, InstructionKind, InstructionStatus, NewInstruction, StatusChange},
+    users::{NewUser, PasswordChange, PasswordReset, SignInRequest, SignedIn, User, UserChange},
 };
 
 /// Response of the Broker's `GET /status`.
@@ -105,6 +106,22 @@ impl Summary {
         v.sort_by(|a, b| a.currency.cmp(&b.currency));
         v
     }
+}
+
+/// One row of the Broker's audit log (`GET /audit`): who changed what, and when.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuditEntry {
+    pub id: i64,
+    pub at: chrono::DateTime<chrono::Utc>,
+    /// The person signed in to the web app.
+    pub actor: String,
+    /// "web apps" or "settlement".
+    pub via: String,
+    /// e.g. "instruction.create".
+    pub action: String,
+    /// e.g. "instruction 12".
+    pub target: String,
+    pub detail: String,
 }
 
 /// What went wrong calling the Broker.
@@ -201,6 +218,20 @@ impl BrokerClient {
         self.send(self.http.get(self.url("/status"))).await
     }
 
+    /// The newest audit log entries, optionally only `actor`'s.
+    pub async fn audit(
+        &self,
+        actor: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<AuditEntry>, BrokerError> {
+        let mut query = vec![("limit", limit.to_string())];
+        if let Some(a) = actor {
+            query.push(("actor", a.to_string()));
+        }
+        self.send(self.http.get(self.url("/audit")).query(&query))
+            .await
+    }
+
     pub async fn summary(&self) -> Result<Summary, BrokerError> {
         self.send(self.http.get(self.url("/summary"))).await
     }
@@ -270,6 +301,59 @@ impl BrokerClient {
 
     /// Opens an account. Invalid details, or a bank account or card that's already open,
     /// come back as `BrokerError::Rejected`.
+    /// Check a name and password: who they are if right, `None` if not.
+    pub async fn sign_in(
+        &self,
+        name: &str,
+        password: &str,
+    ) -> Result<Option<SignedIn>, BrokerError> {
+        let body = SignInRequest {
+            name: name.into(),
+            password: password.into(),
+        };
+        self.send(self.http.post(self.url("/auth/sign-in")).json(&body))
+            .await
+    }
+
+    /// The signed-in person changes their own password.
+    pub async fn change_password(&self, change: &PasswordChange) -> Result<(), BrokerError> {
+        self.send::<serde::de::IgnoredAny>(self.http.post(self.url("/auth/password")).json(change))
+            .await
+            .map(|_| ())
+    }
+
+    /// Everyone who may sign in (admins only: the Users app's token).
+    pub async fn list_users(&self) -> Result<Vec<User>, BrokerError> {
+        self.send(self.http.get(self.url("/users"))).await
+    }
+
+    pub async fn create_user(&self, new: &NewUser) -> Result<User, BrokerError> {
+        self.send(self.http.post(self.url("/users")).json(new))
+            .await
+    }
+
+    pub async fn change_user(&self, id: i64, change: &UserChange) -> Result<User, BrokerError> {
+        self.send(
+            self.http
+                .post(self.url(&format!("/users/{id}")))
+                .json(change),
+        )
+        .await
+    }
+
+    pub async fn reset_password(
+        &self,
+        id: i64,
+        reset: &PasswordReset,
+    ) -> Result<User, BrokerError> {
+        self.send(
+            self.http
+                .post(self.url(&format!("/users/{id}/password")))
+                .json(reset),
+        )
+        .await
+    }
+
     pub async fn create_account(&self, new: &NewAccount) -> Result<Account, BrokerError> {
         self.send(self.http.post(self.url("/accounts")).json(new))
             .await
@@ -309,6 +393,8 @@ impl BrokerClient {
             Some(token) => request.header(AUTHORIZATION, format!("Bearer {}", token.as_str())),
             None => request,
         };
+        // Who asked, for the Broker's audit log: the person signed in to this web app.
+        let request = crate::users::with_acting_user(request);
         let resp = request.send().await.map_err(unavailable)?;
         let status = resp.status();
         if status.is_success() {
@@ -327,7 +413,7 @@ impl BrokerClient {
             }
             StatusCode::NOT_FOUND => BrokerError::NotFound,
             StatusCode::UNAUTHORIZED => BrokerError::Unavailable(
-                "the Broker refused this app's APP_TOKEN: it must match the Broker's".into(),
+                "the Broker refused this app's token: it must match the Broker's".into(),
             ),
             _ => BrokerError::Unavailable(format!("the Broker returned {status}: {message}")),
         })

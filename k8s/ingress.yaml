@@ -23,6 +23,7 @@ spec:
         - transfers.localhost
         - accounts.localhost
         - settlement.localhost
+        - users.localhost
   rules:
     - host: money.localhost
       http:
@@ -54,3 +55,9 @@ spec:
           - path: /
             pathType: Prefix
             backend: { service: { name: settlement-app, port: { name: http } } }
+    - host: users.localhost
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend: { service: { name: users-app, port: { name: http } } }

@@ -262,3 +262,9 @@ button:disabled { opacity: 0.45; cursor: not-allowed; filter: none; }
 .batch-released { color: var(--down); }
 @media (max-width: 860px) { .rail-grid { grid-template-columns: 1fr 1fr; } }
 @media (max-width: 480px) { .rail-grid { grid-template-columns: 1fr; } }
+
+/* ---- Users app ---- */
+.theme-users { --accent: #5b6b3a; }
+@media (prefers-color-scheme: dark) { .theme-users { --accent: #a3b86f; } }
+.inline-form { display: inline-flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+.inline-form input { width: 14em; }

@@ -17,7 +17,7 @@
 //! messages only ever contain the account reference and the masked number.
 
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::{
         Path, Query, State,
         rejection::{JsonRejection, QueryRejection},
@@ -32,7 +32,11 @@ use serde::Deserialize;
 
 use sqlx::AssertSqlSafe;
 
-use crate::{AppState, auth, error::AppError};
+use crate::{
+    AppState, audit,
+    auth::{self, Actor},
+    error::AppError,
+};
 
 const DEFAULT_LIMIT: i64 = 50;
 const MAX_LIMIT: i64 = 200;
@@ -115,8 +119,10 @@ impl Row {
 
 async fn create(
     State(s): State<AppState>,
+    Extension(actor): Extension<Actor>,
     payload: Result<Json<NewAccount>, JsonRejection>,
 ) -> Result<(StatusCode, Json<Account>), AppError> {
+    actor.user()?;
     // Not `e.body_text()`: a JSON type error can quote the value it choked on, which
     // could be a card number sent as a JSON number.
     let Json(new) = payload.map_err(|_| {
@@ -196,6 +202,14 @@ async fn create(
         }
         Err(e) => return Err(e.into()),
     };
+    audit::record(
+        &mut tx,
+        &actor,
+        "account.open",
+        &format!("account {account_ref}"),
+        &format!("{} account in {}", valid.kind, valid.currency),
+    )
+    .await?;
     tx.commit().await?;
 
     let account = row.into_account()?;
@@ -257,16 +271,19 @@ async fn fetch(State(s): State<AppState>, Path(id): Path<i64>) -> Result<Json<Ac
 /// atomic step and concurrent requests can't both win.
 async fn change_status(
     State(s): State<AppState>,
+    Extension(actor): Extension<Actor>,
     Path(id): Path<i64>,
     payload: Result<Json<AccountStatusChange>, JsonRejection>,
 ) -> Result<Json<Account>, AppError> {
     let Json(change) = payload.map_err(|e| AppError::BadRequest(e.body_text()))?;
+    actor.user()?;
     let next = change.status;
     let from: Vec<&str> = AccountStatus::allowed_from(next)
         .into_iter()
         .map(AccountStatus::as_str)
         .collect();
 
+    let mut tx = s.db.begin().await?;
     let updated = sqlx::query_as::<_, Row>(AssertSqlSafe(format!(
         "UPDATE accounts SET status = $1, updated_at = now()
          WHERE id = $2 AND status = ANY($3)
@@ -275,7 +292,7 @@ async fn change_status(
     .bind(next.as_str())
     .bind(id)
     .bind(&from)
-    .fetch_optional(&s.db)
+    .fetch_optional(&mut *tx)
     .await?;
     // (No duplicate check needed: frozen accounts still count as open, so no status
     // change can make two open accounts share a fingerprint.)
@@ -283,6 +300,15 @@ async fn change_status(
     match updated {
         Some(row) => {
             let account = row.into_account()?;
+            audit::record(
+                &mut tx,
+                &actor,
+                "account.status",
+                &format!("account {}", account.account_ref),
+                &format!("now {next}"),
+            )
+            .await?;
+            tx.commit().await?;
             tracing::info!(id, account_ref = %account.account_ref, status = %next, "account status changed");
             Ok(Json(account))
         }
@@ -291,7 +317,7 @@ async fn change_status(
             let current =
                 sqlx::query_scalar::<_, String>("SELECT status FROM accounts WHERE id = $1")
                     .bind(id)
-                    .fetch_one(&s.db)
+                    .fetch_one(&mut *tx)
                     .await?;
             Err(AppError::Conflict(if current == next.as_str() {
                 format!("account {id} is already {current}")
