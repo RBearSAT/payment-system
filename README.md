@@ -962,7 +962,8 @@ FUNCTIONS_FILE=my-functions.toml IDENTITY_URL=http://localhost:3006 PORT=8000 ca
 
 ```bash
 cargo test --workspace         # unit tests (CI runs these, plus fmt and clippy)
-python tests/regression.py     # end-to-end regression: about 650 checks, a few minutes (CI runs it too)
+python tests/regression.py     # end-to-end regression: about 1,040 checks, a few minutes (CI runs it too)
+python tests/regression.py --only billers,web   # some areas, with what they need first
 cargo audit                    # known vulnerabilities in dependencies (cargo install cargo-audit)
 ```
 
@@ -993,10 +994,22 @@ when it's done. It covers:
 - skipped (frozen) accounts, a sealed number moved to another account, and a Settlement
   app with the wrong private key;
 - migrating a database from before the account families (built from the older
-  migrations), and the Settlement app re-sealing its numbers;
+  migrations), and the Settlement app re-sealing its numbers; and that the rules the
+  one-off data migrations left (an open bill has a biller, no external card is open, a
+  biller is private exactly while it has no bank details, every ledger entry balances)
+  still hold;
 - the web pages and the hub;
 - that full numbers appear in none of the database, the HTTP responses or the logs; only in
   the transaction files.
+
+**Running some areas.** `--only` takes area names (`owners`, `fx`, `settlement`, `book`,
+`billers`, `correspondent`, `recovery`, `idempotency`, `migration`, `settlement-api`,
+`ledger`, `fx-expiry`, `access`, `tls`, `database`, `audit`, `web`, `web-fx`, `bank`,
+`identity`, `leak`; `--help` lists them). Every area runs after the accounts and
+instructions they all use, and with the areas it needs first: most need `settlement`,
+which files what the others pending leave behind. Each area passes on its own. It's for
+working on one area: a PR runs everything. A new area goes in `STEPS`, naming what it
+needs.
 
 It prints each check and exits non-zero if any fail. `--keep` keeps the logs, keys and
 outbox files for a look afterwards; `--no-build` skips the build. Postgres uses port 55433
