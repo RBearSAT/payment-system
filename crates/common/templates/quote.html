@@ -14,7 +14,9 @@
   <dl class="quote">
     <dt>From</dt><dd><code>{{ quote.debtor_account }}</code> <span class="muted">{{ from }}</span></dd>
     <dt>To</dt><dd><code>{{ quote.creditor_account }}</code> <span class="muted">{{ to }}</span></dd>
-    <dt>You send</dt><dd><strong>{{ send }}</strong> {{ quote.source_currency }}</dd>
+    <dt>You send</dt><dd>{{ send }} {{ quote.source_currency }}</dd>
+    <dt>Fee</dt><dd>{{ fee }} {{ quote.source_currency }} <span class="muted">(the Bank's flat fee for a {{ rail_short }} payment)</span></dd>
+    <dt>Total from your account</dt><dd><strong>{{ total }}</strong> {{ quote.source_currency }}</dd>
     <dt>They receive</dt><dd><strong>{{ receive }}</strong> {{ quote.target_currency }}</dd>
     <dt>Rate</dt><dd>1 {{ quote.source_currency }} = {{ quote.rate }} {{ quote.target_currency }} <span class="muted">(mid-market {{ quote.mid_rate }}, less the Bank's {{ margin }})</span></dd>
     <dt>Goes by</dt><dd>{{ rail }}</dd>
