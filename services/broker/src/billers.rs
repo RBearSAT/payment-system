@@ -3,19 +3,29 @@
 //! | Method | Path               | What                                                       |
 //! |--------|--------------------|------------------------------------------------------------|
 //! | GET    | `/v1/billers?q=`   | Up to 20 billers whose name contains `q` (2+ characters)   |
+//! | GET    | `/v1/billers?mine=true` | The asker's own private billers (waiting for review)  |
+//! | GET    | `/v1/billers?review=true` | Every private biller, likely copies first (admins)  |
 //! | GET    | `/v1/billers`      | Every biller, by name; `?status=` (admins)                 |
 //! | GET    | `/v1/billers/{id}` | One                                                        |
 //! | POST   | `/v1/billers`      | Add one: anyone, paid by check; with `bank`, admins only   |
 //! | PATCH  | `/v1/billers/{id}` | Correct it, add bank details, retire it (admins)           |
+//! | POST   | `/v1/billers/{id}/merge` | Merge a private biller into a shared one (admins)    |
 //!
-//! Only the components call these, always for a signed-in person. Everyone sees active
-//! billers' names, categories, addresses and how they're paid; only admins see retired
-//! ones, who added each, and its bank details (the number masked: the Broker can't open
-//! it, it's sealed to the Settlement app's key under `biller:<id>`).
+//! Only the components call these, always for a signed-in person.
 //!
-//! When an admin gives a biller bank details, its bills are paid by ACH from then on:
-//! its pending check payments, not yet in a check file, move to ACH in the same
-//! transaction.
+//! **Only electronic billers are shared.** A biller without bank details is private to
+//! whoever added it (`added_by`): nobody else finds it, fetches it or adds a bill with it,
+//! and it never blocks anyone else adding the same one. Everyone sees active shared
+//! billers' names, categories, addresses and how they're paid. Admins see every biller,
+//! retired ones too, who added each private one, and their bank details (the number
+//! masked: the Broker can't open it, it's sealed to the Settlement app's key under
+//! `biller:<id>`).
+//!
+//! When an admin gives a biller bank details, it's **cleared for electronic payment**:
+//! shared with everyone, `added_by` cleared (the audit log keeps who added it), and its
+//! pending check payments, not yet in a check file, move to ACH, all in one transaction.
+//! A private copy of a biller that's already shared is **merged** into it instead: its
+//! bills move there (their pending payments to ACH) and it's retired.
 
 use axum::{
     Extension, Json, Router,
@@ -29,8 +39,8 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use common::billers::{
-    Biller, BillerBank, BillerCategory, BillerChange, BillerStatus, MAX_RESULTS, MIN_QUERY_LEN,
-    MailingAddress, NewBiller, NewBillerBank, PaidBy, ValidBillerBank, biller_name,
+    Biller, BillerBank, BillerCategory, BillerChange, BillerMerge, BillerStatus, MAX_RESULTS,
+    MIN_QUERY_LEN, MailingAddress, NewBiller, NewBillerBank, PaidBy, ValidBillerBank, biller_name,
 };
 use serde::Deserialize;
 use sqlx::PgConnection;
@@ -45,6 +55,7 @@ pub fn routes(state: AppState) -> Router<AppState> {
     Router::new()
         .route("/v1/billers", get(list).post(create))
         .route("/v1/billers/{id}", get(fetch).patch(change))
+        .route("/v1/billers/{id}/merge", axum::routing::post(merge))
         .route_layer(middleware::from_fn_with_state(state, auth::apps_only))
 }
 
@@ -63,14 +74,42 @@ struct Row {
     account_type: Option<String>,
     number_masked: Option<String>,
     status: String,
-    added_by: String,
+    added_by: Option<String>,
+    duplicate_of: Option<i64>,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
 }
 
+/// `duplicate_of`: for a private biller, the active shared one with its name and ZIP code.
 const COLUMNS: &str = "id, name, category, address_line1, address_line2, city, state, \
-    postal_code, routing_number, account_type, number_masked, status, added_by, created_at, \
-    updated_at";
+    postal_code, routing_number, account_type, number_masked, status, added_by, \
+    (SELECT d.id FROM billers d \
+      WHERE billers.added_by IS NOT NULL AND d.added_by IS NULL AND d.status = 'active' \
+        AND lower(d.name) = lower(billers.name) AND d.postal_code = billers.postal_code) \
+      AS duplicate_of, \
+    created_at, updated_at";
+
+/// Who is asking: what they may see of the directory.
+#[derive(Clone, Copy)]
+struct Viewer<'a> {
+    user: &'a str,
+    admin: bool,
+}
+
+impl<'a> Viewer<'a> {
+    fn of(actor: &'a Actor) -> Result<Self, AppError> {
+        Ok(Self {
+            user: actor.user()?,
+            admin: actor.is_admin(),
+        })
+    }
+}
+
+/// SQL: the biller is one `$user` may see (`$admin`: every one). Shared billers, and
+/// private ones they added; to anyone else a private biller doesn't exist.
+fn visible_to(user: &str, admin: &str) -> String {
+    format!("({admin} OR (status = 'active' AND (added_by IS NULL OR added_by = {user})))")
+}
 
 impl Row {
     /// The biller as `actor` may see it: bank details and who added it for admins only.
@@ -102,7 +141,8 @@ impl Row {
             },
             status: self.status.parse().map_err(bad)?,
             bank: bank.filter(|_| admin),
-            added_by: admin.then_some(self.added_by),
+            added_by: self.added_by.filter(|_| admin),
+            duplicate_of: self.duplicate_of.filter(|_| admin),
             created_at: self.created_at,
             updated_at: self.updated_at,
         })
@@ -123,6 +163,10 @@ fn body<T>(payload: Result<Json<T>, JsonRejection>, shape: &str) -> Result<T, Ap
 struct ListParams {
     q: Option<String>,
     status: Option<BillerStatus>,
+    #[serde(default)]
+    mine: bool,
+    #[serde(default)]
+    review: bool,
 }
 
 /// `LIKE` text for `q`, its wildcards taken literally.
@@ -139,10 +183,19 @@ async fn list(
     params: Result<Query<ListParams>, QueryRejection>,
 ) -> Result<Json<Vec<Biller>>, AppError> {
     let Query(p) = params.map_err(|e| AppError::BadRequest(e.body_text()))?;
-    actor.user()?;
-    let admin = actor.is_admin();
+    let me = Viewer::of(&actor)?;
+    if [p.q.is_some(), p.mine, p.review]
+        .iter()
+        .filter(|x| **x)
+        .count()
+        > 1
+    {
+        return Err(AppError::BadRequest(
+            "ask for one of q, mine or review".into(),
+        ));
+    }
     // Users see active billers only.
-    let status = match (admin, p.status) {
+    let status = match (me.admin, p.status) {
         (true, s) => s,
         (false, None | Some(BillerStatus::Active)) => Some(BillerStatus::Active),
         (false, Some(_)) => {
@@ -151,67 +204,91 @@ async fn list(
             ));
         }
     };
-    let rows = match p.q.as_deref().map(str::trim) {
-        Some(q) => {
-            if q.chars().count() < MIN_QUERY_LEN {
-                return Err(AppError::BadRequest(format!(
-                    "type at least {MIN_QUERY_LEN} characters of the biller's name"
-                )));
-            }
-            if q.chars().count() > 60 {
-                return Err(AppError::BadRequest(
-                    "that's longer than any biller's name".into(),
-                ));
-            }
-            let like = like_escaped(q);
-            // Names that start with it first, then the others, each by name.
-            sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(format!(
-                "SELECT {COLUMNS} FROM billers
-                 WHERE lower(name) LIKE '%' || $1 || '%' ESCAPE '\\'
-                   AND ($2::text IS NULL OR status = $2)
-                 ORDER BY lower(name) LIKE $1 || '%' ESCAPE '\\' DESC, lower(name), id
-                 LIMIT $3"
-            )))
-            .bind(&like)
-            .bind(status.map(|s| s.as_str()))
-            .bind(MAX_RESULTS)
-            .fetch_all(&s.db)
-            .await?
+    let rows = if let Some(q) = p.q.as_deref().map(str::trim) {
+        if q.chars().count() < MIN_QUERY_LEN {
+            return Err(AppError::BadRequest(format!(
+                "type at least {MIN_QUERY_LEN} characters of the biller's name"
+            )));
         }
-        None => {
-            actor.require_admin("list every biller (search by name instead)")?;
-            sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(format!(
-                "SELECT {COLUMNS} FROM billers
-                 WHERE ($1::text IS NULL OR status = $1)
-                 ORDER BY lower(name), id
-                 LIMIT 500"
-            )))
-            .bind(status.map(|s| s.as_str()))
-            .fetch_all(&s.db)
-            .await?
+        if q.chars().count() > 60 {
+            return Err(AppError::BadRequest(
+                "that's longer than any biller's name".into(),
+            ));
         }
+        let like = like_escaped(q);
+        // Names that start with it first, then the others, each by name.
+        sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(format!(
+            "SELECT {COLUMNS} FROM billers
+             WHERE lower(name) LIKE '%' || $1 || '%' ESCAPE '\\'
+               AND ($2::text IS NULL OR status = $2)
+               AND {}
+             ORDER BY lower(name) LIKE $1 || '%' ESCAPE '\\' DESC, lower(name), id
+             LIMIT $3",
+            visible_to("$4", "$5")
+        )))
+        .bind(&like)
+        .bind(status.map(|s| s.as_str()))
+        .bind(MAX_RESULTS)
+        .bind(me.user)
+        .bind(me.admin)
+        .fetch_all(&s.db)
+        .await?
+    } else if p.mine {
+        sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(format!(
+            "SELECT {COLUMNS} FROM billers
+             WHERE added_by = $1 AND status = 'active'
+             ORDER BY lower(name), id
+             LIMIT 500"
+        )))
+        .bind(me.user)
+        .fetch_all(&s.db)
+        .await?
+    } else if p.review {
+        actor.require_admin("review private billers")?;
+        // Likely copies of a shared biller first: they're merged rather than cleared.
+        sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(format!(
+            "SELECT * FROM (SELECT {COLUMNS} FROM billers
+                            WHERE added_by IS NOT NULL AND status = 'active') r
+             ORDER BY duplicate_of IS NULL, lower(name), postal_code, id
+             LIMIT 500"
+        )))
+        .fetch_all(&s.db)
+        .await?
+    } else {
+        actor.require_admin("list every biller (search by name instead)")?;
+        sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(format!(
+            "SELECT {COLUMNS} FROM billers
+             WHERE ($1::text IS NULL OR status = $1)
+             ORDER BY lower(name), id
+             LIMIT 500"
+        )))
+        .bind(status.map(|s| s.as_str()))
+        .fetch_all(&s.db)
+        .await?
     };
     let billers = rows
         .into_iter()
-        .map(|r| r.into_biller(admin))
+        .map(|r| r.into_biller(me.admin))
         .collect::<Result<_, _>>()?;
     Ok(Json(billers))
 }
 
 // ---- GET /v1/billers/{id} ----
 
-/// One biller (in the caller's transaction, if any). A retired one is, to a user, as
-/// missing as one that doesn't exist.
-async fn load(conn: &mut PgConnection, id: i64, admin: bool) -> Result<Biller, AppError> {
+/// One biller (in the caller's transaction, if any). A retired one, or someone else's
+/// private one, is to a user as missing as one that doesn't exist.
+async fn load(conn: &mut PgConnection, id: i64, me: Viewer<'_>) -> Result<Biller, AppError> {
     sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(format!(
-        "SELECT {COLUMNS} FROM billers WHERE id = $1 AND ($2 OR status = 'active')"
+        "SELECT {COLUMNS} FROM billers WHERE id = $1 AND {}",
+        visible_to("$2", "$3")
     )))
     .bind(id)
-    .bind(admin)
+    .bind(me.user)
+    .bind(me.admin)
     .fetch_optional(conn)
     .await?
     .ok_or_else(|| AppError::NotFound)?
-    .into_biller(admin)
+    .into_biller(me.admin)
 }
 
 async fn fetch(
@@ -219,9 +296,9 @@ async fn fetch(
     Extension(actor): Extension<Actor>,
     Path(id): Path<i64>,
 ) -> Result<Json<Biller>, AppError> {
-    actor.user()?;
+    let me = Viewer::of(&actor)?;
     let mut conn = s.db.acquire().await?;
-    Ok(Json(load(&mut conn, id, actor.is_admin()).await?))
+    Ok(Json(load(&mut conn, id, me).await?))
 }
 
 // ---- POST /v1/billers ----
@@ -249,7 +326,8 @@ fn seal_bank(s: &AppState, id: i64, bank: NewBillerBank) -> Result<SealedBank, A
     })
 }
 
-/// 409 for an active biller with this name and ZIP code (there's at most one).
+/// 409 for an active biller with this name and ZIP code that the asker can see (there's
+/// at most one shared, and one private per person).
 fn already_listed(name: &str, postal_code: &str, id: Option<i64>) -> AppError {
     AppError::Conflict(match id {
         Some(id) => format!("{name} at {postal_code} is already in the directory, as biller {id}"),
@@ -257,30 +335,44 @@ fn already_listed(name: &str, postal_code: &str, id: Option<i64>) -> AppError {
     })
 }
 
-/// The active biller with this name and ZIP code, if there is one.
+/// The active biller other than `except` with this name and ZIP code that a biller
+/// added by `owner` would clash with: the shared one, and (for a private biller, `owner`
+/// set) the private one `owner` already added. Someone else's private one never counts.
 async fn listed(
     conn: &mut PgConnection,
     name: &str,
     postal_code: &str,
+    owner: Option<&str>,
+    except: Option<i64>,
 ) -> Result<Option<i64>, AppError> {
     Ok(sqlx::query_scalar(
         "SELECT id FROM billers
-         WHERE lower(name) = lower($1) AND postal_code = $2 AND status = 'active'",
+         WHERE lower(name) = lower($1) AND postal_code = $2 AND status = 'active'
+           AND (added_by IS NULL OR added_by = $3)
+           AND ($4::bigint IS NULL OR id <> $4)
+         ORDER BY added_by IS NOT NULL
+         LIMIT 1",
     )
     .bind(name)
     .bind(postal_code)
+    .bind(owner)
+    .bind(except)
     .fetch_optional(conn)
     .await?)
 }
 
-/// Insert a biller (bank details optional) as `added_by`, returning its id.
+/// Insert a biller (bank details optional) added by `user`, returning its id. With bank
+/// details it's shared and belongs to no one; without, it's private to `user`.
 async fn insert(
     s: &AppState,
     conn: &mut PgConnection,
     new: NewBiller,
-    added_by: &str,
+    user: &str,
 ) -> Result<i64, AppError> {
-    if let Some(existing) = listed(conn, &new.name, &new.address.postal_code).await? {
+    let added_by = new.bank.is_none().then_some(user);
+    if let Some(existing) =
+        listed(conn, &new.name, &new.address.postal_code, added_by, None).await?
+    {
         return Err(already_listed(
             &new.name,
             &new.address.postal_code,
@@ -333,7 +425,7 @@ async fn create(
         payload,
         r#"a biller: {"name", "category", "address": {"line1", "city", "state", "postal_code"}}"#,
     )?;
-    let user = actor.user()?.to_string();
+    let me = Viewer::of(&actor)?;
     if new.bank.is_some() {
         actor.require_admin("give a biller bank details")?;
     }
@@ -348,16 +440,24 @@ async fn create(
     );
 
     let mut tx = s.db.begin().await?;
-    let id = insert(&s, &mut tx, new, &user).await?;
+    let id = insert(&s, &mut tx, new, me.user).await?;
     audit::record(
         &mut tx,
         &actor,
         "biller.add",
         &format!("biller {id}"),
-        &format!("{name}, paid {}", paid_by.label()),
+        &format!(
+            "{name}, paid {}{}",
+            paid_by.label(),
+            if paid_by == PaidBy::Check {
+                ": private until it has bank details"
+            } else {
+                ": shared"
+            }
+        ),
     )
     .await?;
-    let biller = load(&mut tx, id, actor.is_admin()).await?;
+    let biller = load(&mut tx, id, me).await?;
     tx.commit().await?;
     tracing::info!(id, %paid_by, "biller added");
     Ok((StatusCode::CREATED, Json(biller)))
@@ -408,7 +508,33 @@ async fn change(
     .ok_or_else(|| AppError::NotFound)?
     .into_biller(true)?;
 
+    // What it will be called and where, and whose: with bank details it's shared. A
+    // clash is with the shared biller of that name, or (still private) the adder's own.
     let a = address.as_ref();
+    let after_name = name.as_deref().unwrap_or(&before.name);
+    let after_zip = a.map_or(before.address.postal_code.as_str(), |a| &a.postal_code);
+    let after_owner = if bank.is_some() {
+        None
+    } else {
+        before.added_by.as_deref()
+    };
+    let reactivated = c.status == Some(BillerStatus::Active);
+    if (before.status == BillerStatus::Active || reactivated)
+        && c.status != Some(BillerStatus::Retired)
+        && let Some(other) = listed(&mut tx, after_name, after_zip, after_owner, Some(id)).await?
+    {
+        return Err(AppError::Conflict(
+            if bank.is_some() && !before.is_shared() {
+                format!(
+                    "{after_name} at {after_zip} is already shared, as biller {other}: merge this one into it instead"
+                )
+            } else {
+                format!(
+                    "{after_name} at {after_zip} is already in the directory, as biller {other}"
+                )
+            },
+        ));
+    }
     let updated = sqlx::query(
         "UPDATE billers SET
              name = COALESCE($2, name),
@@ -424,6 +550,8 @@ async fn change(
              number_masked = COALESCE($12, number_masked),
              fingerprint = COALESCE($13, fingerprint),
              status = COALESCE($14, status),
+             -- Electronic now: shared, and nobody's.
+             added_by = CASE WHEN $11::bytea IS NULL THEN added_by END,
              updated_at = now()
          WHERE id = $1",
     )
@@ -445,10 +573,9 @@ async fn change(
     .await;
     match updated {
         Ok(_) => {}
+        // Added or changed by someone else just now.
         Err(sqlx::Error::Database(ref db)) if db.is_unique_violation() => {
-            let n = name.as_deref().unwrap_or(&before.name);
-            let zip = a.map_or(before.address.postal_code.as_str(), |a| &a.postal_code);
-            return Err(already_listed(n, zip, None));
+            return Err(already_listed(after_name, after_zip, None));
         }
         Err(e) => return Err(e.into()),
     }
@@ -479,7 +606,10 @@ async fn change(
     }
     if bank.is_some() {
         what.push(match before.paid_by {
-            PaidBy::Check => format!("bank details added: paid by ACH now ({moved} pending moved)"),
+            PaidBy::Check => format!(
+                "cleared for electronic payment: paid by ACH and shared now, added by {} ({moved} pending moved)",
+                before.added_by.as_deref().unwrap_or("nobody")
+            ),
             PaidBy::Ach => format!("bank details replaced ({moved} pending moved)"),
         });
     }
@@ -499,17 +629,120 @@ async fn change(
         &detail,
     )
     .await?;
-    let biller = load(&mut tx, id, true).await?;
+    let biller = load(&mut tx, id, Viewer::of(&actor)?).await?;
     tx.commit().await?;
     tracing::info!(id, %detail, "biller changed");
+    Ok(Json(biller))
+}
+
+// ---- POST /v1/billers/{id}/merge ----
+
+/// Merge private biller `id` into shared biller `into`: its bills move there (their
+/// pending check payments to ACH, as `into` is paid) and it's retired.
+///
+/// A bill's fingerprint (the duplicate check) was taken with its old biller and can't be
+/// taken again here: the customer number is sealed to the Settlement app. So a person
+/// could still add the same customer number with `into` afterwards.
+async fn merge(
+    State(s): State<AppState>,
+    Extension(actor): Extension<Actor>,
+    Path(id): Path<i64>,
+    payload: Result<Json<BillerMerge>, JsonRejection>,
+) -> Result<Json<Biller>, AppError> {
+    let m = body(payload, r#"{"into": the shared biller's id}"#)?;
+    actor.require_admin("merge billers")?;
+    if m.into == id {
+        return Err(AppError::BadRequest(
+            "a biller can't be merged into itself".into(),
+        ));
+    }
+    let mut tx = s.db.begin().await?;
+    // Both locked, in id order, as bills are checked against them while payments are made.
+    let rows = sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLUMNS} FROM billers WHERE id = ANY($1) ORDER BY id FOR UPDATE"
+    )))
+    .bind([id, m.into].as_slice())
+    .fetch_all(&mut *tx)
+    .await?;
+    let mut found = rows
+        .into_iter()
+        .map(|r| r.into_biller(true))
+        .collect::<Result<Vec<_>, _>>()?;
+    let pos = |want: i64, found: &[Biller]| found.iter().position(|b| b.id == want);
+    let from = pos(id, &found)
+        .map(|i| found.remove(i))
+        .ok_or_else(|| AppError::NotFound)?;
+    let Some(into) = pos(m.into, &found).map(|i| found.remove(i)) else {
+        return Err(AppError::BadRequest(format!(
+            "biller {} isn't in the directory",
+            m.into
+        )));
+    };
+    if from.status != BillerStatus::Active || from.is_shared() {
+        return Err(AppError::Conflict(format!(
+            "biller {id} is {}: only an active private biller is merged",
+            if from.is_shared() {
+                "shared"
+            } else {
+                "retired"
+            }
+        )));
+    }
+    if into.status != BillerStatus::Active || !into.is_shared() {
+        return Err(AppError::Conflict(format!(
+            "biller {} isn't an active shared biller: give it bank details first",
+            into.id
+        )));
+    }
+
+    let bills = sqlx::query(
+        "UPDATE billing_accounts SET biller_id = $2, updated_at = now() WHERE biller_id = $1",
+    )
+    .bind(id)
+    .bind(into.id)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    let moved = sqlx::query(
+        "UPDATE payment_instructions SET rail = 'ach', updated_at = now()
+         WHERE status = 'pending' AND rail = 'check'
+           AND creditor_account IN (SELECT account_ref FROM billing_accounts WHERE biller_id = $1)",
+    )
+    .bind(into.id)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    sqlx::query("UPDATE billers SET status = 'retired', updated_at = now() WHERE id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    let detail = format!(
+        "{} (added by {}) merged into biller {} ({}): {bills} bills moved, {moved} pending moved to ACH",
+        from.name,
+        from.added_by.as_deref().unwrap_or("nobody"),
+        into.id,
+        into.name
+    );
+    audit::record(
+        &mut tx,
+        &actor,
+        "biller.merge",
+        &format!("biller {id}"),
+        &detail,
+    )
+    .await?;
+    let biller = load(&mut tx, into.id, Viewer::of(&actor)?).await?;
+    tx.commit().await?;
+    tracing::info!(id, into = into.id, bills, moved, "biller merged");
     Ok(Json(biller))
 }
 
 // ---- Development billers ----
 
 /// Mock billers for development (`SEED_BILLERS=true`), added once to an empty
-/// directory: some paid electronically, some by check, two of them card issuers. The
-/// names, addresses and bank accounts are made up.
+/// directory: some paid electronically (shared), some by check (private to `seed`, so
+/// only admins see them), two of them card issuers. The names, addresses and bank
+/// accounts are made up.
 pub async fn seed(s: &AppState) -> Result<(), AppError> {
     let mut tx = s.db.begin().await?;
     // One Broker at a time, and only into an empty directory.

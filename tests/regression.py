@@ -868,10 +868,10 @@ def accounts_tests():
     check("the directory starts empty (the regression adds its own billers)", s == 200 and js == [], str(js)[:160])
     cp_bank = {"routing_number": "021000021", "account_number": "7770001112", "account_type": "checking"}
     s, cp, text, _ = add_biller("City Power", "utility", addr(" 1  Grid Way "), bank=cp_bank, user="alice")
-    check("an admin adds a biller with bank details: paid by ACH, its number masked, the address tidied",
+    check("an admin adds a biller with bank details: paid by ACH, shared, its number masked, the address tidied",
           s == 201 and cp["paid_by"] == "ach" and cp["bank"]["number_masked"] == "XXXXXX1112"
           and cp["bank"]["routing_number"] == "021000021" and cp["address"]["line1"] == "1 Grid Way"
-          and cp["added_by"] == "alice" and "7770001112" not in text, f"{s} {text[:200]}")
+          and "added_by" not in cp and "7770001112" not in text, f"{s} {text[:200]}")
     B["City Power"] = cp if s == 201 else None
     s, js, text, _ = broker("GET", f"/v1/billers/{cp['id']}")
     check("... a user sees it, without its bank details or who added it",
@@ -884,6 +884,8 @@ def accounts_tests():
     check("a user adds a biller with only its mailing address: paid by check",
           s == 201 and wc["paid_by"] == "check" and wc["address"]["state"] == "OR" and "bank" not in wc,
           f"{s} {text[:200]}")
+    check("... and its row says it's private to them", psql(
+        f"SELECT added_by FROM billers WHERE id = {wc['id'] if s == 201 else 0}") == "regress-bot")
     B["Water Co"] = wc if s == 201 else None
     s, js, _, _ = add_biller("Erstwhile Cards", "card_issuer", addr("PO Box 2200", "Wilmington", "DE", "19801"))
     B["Erstwhile Cards"] = js if s == 201 else None
@@ -929,6 +931,43 @@ def accounts_tests():
     s, js, _, _ = broker("GET", "/v1/billers", user="alice")
     check("an admin lists it all, by name", s == 200 and [b["name"] for b in js][:1] == ["City Power"]
           and len(js) == 4, str([b["name"] for b in js]))
+
+    start("Billers: private until electronic")
+    s, js, _, _ = broker("GET", "/v1/billers?q=water", user="bob")
+    check("someone else's check-only biller isn't found (only shared ones and your own are)",
+          s == 200 and js == [], str(js)[:160])
+    s, js, _, _ = broker("GET", "/v1/billers?q=power", user="bob")
+    check("... a shared one is", s == 200 and [b["id"] for b in js] == [cp["id"]], str(js)[:160])
+    s, _, _, _ = broker("GET", f"/v1/billers/{wc['id']}", user="bob")
+    check("... nor fetched (404, as if it weren't there)", s == 404, str(s))
+    s, _, text, _ = open_bill(wc["id"], "BOB-W-1", user="bob")
+    check("... nor used for a bill (400, the same words as a missing one)",
+          s == 400 and "isn't in the directory" in text, f"{s} {text[:120]}")
+    s, bwc, text, _ = add_biller("Water Co", "utility", addr("8 Reservoir Rd", "Lakeview", "OR", "97630"), user="bob")
+    check("bob adds the same biller: his own private copy, and nothing says someone else has one",
+          s == 201 and bwc["id"] != wc["id"] and f"biller {wc['id']}" not in text, f"{s} {text[:160]}")
+    B["Bob Water Co"] = bwc if s == 201 else None
+    s, _, text, _ = add_biller("WATER CO", "utility", addr("1 Other St", "Lakeview", "OR", "97630"), user="bob")
+    check("... but not twice (409, naming his own)", s == 409 and f"biller {bwc['id']}" in text, f"{s} {text[:120]}")
+    s, js, _, _ = broker("GET", "/v1/billers?q=water", user="bob")
+    check("... and his search finds only his", s == 200 and [b["id"] for b in js] == [bwc["id"]], str(js)[:160])
+    s, js, _, _ = broker("GET", "/v1/billers?mine=true", user="bob")
+    check("mine=true: the billers he added that are still private", s == 200
+          and [b["id"] for b in js] == [bwc["id"]] and "added_by" not in js[0], str(js)[:160])
+    s, js, _, _ = broker("GET", "/v1/billers?mine=true")
+    check("... regress-bot's are theirs, not the shared one", s == 200
+          and sorted(b["name"] for b in js) == ["Erstwhile Cards", "Water Co", "Water Co"], str(js)[:200])
+    s, _, text, _ = broker("GET", "/v1/billers?mine=true&q=water")
+    check("... one of q, mine and review at a time (400)", s == 400, f"{s} {text[:120]}")
+    s, _, _, _ = broker("GET", "/v1/billers?review=true", user="bob")
+    check("only admins review private billers (403)", s == 403, str(s))
+    s, js, _, _ = broker("GET", "/v1/billers?review=true", user="alice")
+    added = {b["id"]: b.get("added_by") for b in js} if s == 200 else {}
+    check("an admin's review list: every private biller, with who added it",
+          added.get(wc["id"]) == "regress-bot" and added.get(bwc["id"]) == "bob" and cp["id"] not in added,
+          str(added))
+    s, js, _, _ = broker("GET", f"/v1/billers/{bwc['id']}", user="alice")
+    check("... and an admin fetches any of them", s == 200 and js.get("added_by") == "bob", str(js)[:160])
 
     start("Accounts: bills (BIL-)")
     s, js, text, _ = open_bill(cp["id"], "cp-1234-5678")
@@ -1281,7 +1320,7 @@ def owner_tests():
           and landlord["account_ref"] not in text, f"{s} {text[:160]}")
     s, _, text, _ = broker("PUT", acct_path(bl) + "/owner", {"owner": "regress-bot"}, user="alice")
     check("... and an admin can't give it to someone who already has it open (409)", s == 409, f"{s} {text[:160]}")
-    s, bob_bill, text, _ = open_bill(B["Water Co"]["id"], "5551234", user="bob")
+    s, bob_bill, text, _ = open_bill(B["Bob Water Co"]["id"], "5551234", user="bob")
     check("bob adds a bill: his own", s == 201 and bob_bill["owner"] == "bob", f"{s} {text[:160]}")
     PLAIN.add("5551234")
     s, _, text, _ = instr("bill_payment", 100, "USD", mine["account_ref"], bob_bill["account_ref"], "bob's bill")
@@ -1370,9 +1409,64 @@ def biller_switch_tests(R):
           and acct["details"]["biller_name"] == "Brook Gardens Homeowners", str(acct["details"]))
     row = psql(f"SELECT detail FROM audit_log WHERE action = 'biller.change' AND target = 'biller {b['id']}' "
                "ORDER BY id DESC LIMIT 1")
-    check("... logged, naming no number", "paid by ACH now (1 pending moved)" in row and "9090909" not in row, row)
+    check("... logged, naming who added it and no number",
+          "paid by ACH and shared now, added by regress-bot (1 pending moved)" in row and "9090909" not in row, row)
+    s, js, _, _ = broker("GET", f"/v1/billers/{b['id']}", user="bob")
+    check("... shared now: bob finds it, and nobody owns it", s == 200 and "added_by" not in js
+          and psql(f"SELECT added_by IS NULL FROM billers WHERE id = {b['id']}") == "t", f"{s} {str(js)[:120]}")
     for p in (p1, p2):
         set_status(p["id"], "cancelled")
+
+    start("Billers: review and merge")
+    bwc, wc_shared_bank = B["Bob Water Co"], {"routing_number": "026009593", "account_number": "4545454545",
+                                              "account_type": "checking"}
+    s, lw, _, _ = add_biller("Lakeview Water", "utility", addr("8 Reservoir Rd", "Lakeview", "OR", "97631"),
+                             bank=wc_shared_bank, user="alice")
+    PLAIN.add("4545454545")
+    s, _, text, _ = add_biller("Lakeview Water", "utility", addr("9 Lake Rd", "Lakeview", "OR", "97631"), user="bob")
+    check("adding a biller that's already shared finds the shared one (409)",
+          s == 409 and f"biller {lw['id']}" in text, f"{s} {text[:160]}")
+    # A copy made before the shared one existed: bob's, then the admin shares another.
+    s, mine_copy, _, _ = add_biller("Hill Gas", "utility", addr("1 Hill Rd", "Bend", "OR", "97701"), user="bob")
+    s, mine_bill, _, _ = open_bill(mine_copy["id"], "HG-42", user="bob")
+    PLAIN.add("HG42")
+    _, bob_dep, _, _ = broker("POST", "/v1/bank-accounts", {"name": "Bob Gas Money", "owner": "bob",
+                              "details": {"kind": "deposit", "account_type": "checking"}}, user="alice")
+    s, hp, text, _ = instr("bill_payment", 1200, "USD", bob_dep["account_ref"], mine_bill["account_ref"], "gas", user="bob")
+    check("bob pays his private biller: by check", s == 201 and hp["rail"] == "check", f"{s} {text[:160]}")
+    s, hg, _, _ = add_biller("Hill Gas", "utility", addr("1 Hill Rd", "Bend", "OR", "97701"),
+                             bank=wc_shared_bank, user="alice")
+    check("an admin adds the shared one (bob's private copy doesn't block it)", s == 201 and hg["paid_by"] == "ach",
+          str(hg)[:160])
+    s, js, _, _ = broker("GET", "/v1/billers?review=true", user="alice")
+    check("the review list puts likely copies first, naming the shared biller",
+          s == 200 and js and js[0]["id"] == mine_copy["id"] and js[0].get("duplicate_of") == hg["id"],
+          str([(b["id"], b.get("duplicate_of")) for b in js][:4]))
+    s, _, text, _ = broker("PATCH", f"/v1/billers/{mine_copy['id']}", {"bank": wc_shared_bank}, user="alice")
+    check("clearing the copy is refused: one shared biller per name and ZIP (409, says merge)",
+          s == 409 and "merge" in text and f"biller {hg['id']}" in text, f"{s} {text[:160]}")
+    s, _, _, _ = broker("POST", f"/v1/billers/{mine_copy['id']}/merge", {"into": hg["id"]}, user="bob")
+    check("only admins merge (403)", s == 403, str(s))
+    for label, frm, into, want in (("into itself", mine_copy["id"], mine_copy["id"], 400),
+                                   ("into a private biller", mine_copy["id"], bwc["id"], 409),
+                                   ("a shared biller", hg["id"], lw["id"], 409),
+                                   ("into a biller that isn't there", mine_copy["id"], 999999, 400)):
+        s, _, text, _ = broker("POST", f"/v1/billers/{frm}/merge", {"into": into}, user="alice")
+        check(f"refuse a merge {label} ({want})", s == want, f"{s} {text[:120]}")
+    s, js, text, _ = broker("POST", f"/v1/billers/{mine_copy['id']}/merge", {"into": hg["id"]}, user="alice")
+    check("an admin merges the copy into the shared biller", s == 200 and js["id"] == hg["id"], f"{s} {text[:160]}")
+    _, acct, _, _ = broker("GET", f"/v1/billing-accounts/{mine_bill['id']}", user="bob")
+    check("... bob's bill is with the shared biller now, paid by ACH",
+          acct["details"]["biller_id"] == hg["id"] and acct["details"]["paid_by"] == "ach", str(acct["details"]))
+    _, js, _, _ = broker("GET", f"/v1/transactions/{hp['id']}", user="alice")
+    check("... and its pending check payment goes by ACH", js.get("rail") == "ach", str(js)[:120])
+    s, js, _, _ = broker("GET", f"/v1/billers/{mine_copy['id']}", user="alice")
+    check("... the copy is retired", s == 200 and js["status"] == "retired", str(js)[:120])
+    s, _, _, _ = broker("POST", f"/v1/billers/{mine_copy['id']}/merge", {"into": hg["id"]}, user="alice")
+    check("... and can't be merged twice (409)", s == 409, str(s))
+    row = psql(f"SELECT detail FROM audit_log WHERE action = 'biller.merge' AND target = 'biller {mine_copy['id']}'")
+    check("... logged with who added it", "added by bob" in row and "1 bills moved, 1 pending moved" in row, row)
+    set_status(hp["id"], "cancelled")
 
     start("Billers: retired")
     s, js, _, _ = broker("PATCH", f"/v1/billers/{b['id']}", {"status": "retired"}, user="alice")
@@ -3677,8 +3771,17 @@ def web_tests(R):
     check("bob adds one: it joins the directory", s == 303 and "/billers?added=" in loc, f"{s} {loc}")
     sid = int(loc.split("added=")[1]) if "added=" in loc else 0
     s, _, page, _ = req(P["billpay"], "GET", f"/billers?added={sid}", headers={"authorization": BOB_AUTH})
-    check("... paid by check, and the page says where to go next", "Web Sewer is in the directory, paid by check"
-          in page and "My bills tab" in page)
+    check("... for him only, paid by check, and the page says where to go next",
+          "Web Sewer is added for you only, paid by check" in page and "My bills tab" in page)
+    s, _, page, _ = req(P["billpay"], "GET", "/billers", headers={"authorization": BOB_AUTH})
+    check("... it's listed as his, waiting for review", s == 200 and "Your billers waiting for review" in page
+          and "Web Sewer" in page, str(s))
+    s, _, page, _ = req(P["billpay"], "GET", "/billers?q=sewer")
+    check("... and an admin finds it too", s == 200 and "Web Sewer" in page, str(s))
+    s, _, page, _ = req(P["billpay"], "GET", "/billers?status=review")
+    check("the admin's Waiting for review tab lists it, with who added it and Clear / Merge",
+          s == 200 and "Web Sewer" in page and "Clear for electronic payment" in page and "Merge into" in page
+          and 'aria-current="page">Waiting for review' in page, str(s))
     s, _, page, _ = req(P["billpay"], "POST", "/billers", headers={"authorization": BOB_AUTH},
                         form=dict(form, name="Web Pipes", postal_code="89501", routing_number="021000021",
                                   account_number="31313131", account_type="checking"))
@@ -3694,7 +3797,21 @@ def web_tests(R):
           and js.get("name") == "Web Sewer Co" and js.get("paid_by") == "ach", f"{s} {loc} {js}")
     PLAIN.add("31313131")
     s, _, page, _ = req(P["billpay"], "GET", f"/billers?changed={sid}")
-    check("... and says so", "Web Sewer Co saved: paid electronically (ACH)." in page)
+    check("... and says so", "Web Sewer Co saved: paid electronically (ACH), shared with everyone." in page)
+    s, _, page, _ = req(P["billpay"], "GET", "/billers", headers={"authorization": BOB_AUTH})
+    check("... so it's no longer bob's, waiting for review", "Web Sewer" not in page, str(s))
+    s, _, _, loc = req(P["billpay"], "POST", "/billers", headers={"authorization": BOB_AUTH},
+                       form=dict(form, name="Web Drains", postal_code="89502"))
+    did = int(loc.split("added=")[1]) if "added=" in loc else 0
+    s, _, _, loc = req(P["billpay"], "POST", f"/billers/{did}/clear",
+                       form={"routing_number": "011000015", "account_number": "32323232", "account_type": "savings"})
+    PLAIN.add("32323232")
+    _, js, _, _ = broker("GET", f"/v1/billers/{did}", user="bob")
+    check("an admin clears one from the review list: shared, paid by ACH",
+          s == 303 and js.get("paid_by") == "ach", f"{s} {loc} {str(js)[:120]}")
+    s, _, page, _ = req(P["billpay"], "POST", f"/billers/{did}/clear", form={"routing_number": "", "account_number": ""})
+    check("... clearing without bank details is refused, on the review list", s == 400
+          and "routing and account number" in page, str(s))
 
     start("Web apps: Funds Transfer (payments and transfers)")
     s, _, page, _ = req(P["instructions"], "GET", "/")

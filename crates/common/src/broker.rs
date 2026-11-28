@@ -14,7 +14,7 @@ use crate::{
         Account, AccountFamily, AccountOwnerChange, AccountStatus, AccountStatusChange,
         NewBankAccount, NewBillingAccount, NewExternalAccount,
     },
-    billers::{Biller, BillerChange, BillerStatus, NewBiller},
+    billers::{Biller, BillerChange, BillerList, BillerMerge, NewBiller},
     instructions::{Collection, Instruction, InstructionKind, InstructionStatus, NewTransaction},
 };
 
@@ -445,20 +445,17 @@ impl BrokerClient {
         .await
     }
 
-    /// Billers whose name contains `q` (at least two characters), up to 20, active ones
-    /// first. Without `q`, every biller (admins only; the Broker checks).
-    pub async fn search_billers(
-        &self,
-        q: Option<&str>,
-        status: Option<BillerStatus>,
-    ) -> Result<Vec<Biller>, BrokerError> {
-        let mut query: Vec<(&str, String)> = Vec::new();
-        if let Some(q) = q {
-            query.push(("q", q.to_string()));
-        }
-        if let Some(s) = status {
-            query.push(("status", s.to_string()));
-        }
+    /// Billers, as `which` says: a search by name (up to 20, names that start with it
+    /// first), the asker's own private ones, admins' review list or the whole directory.
+    /// The Broker decides who may see what.
+    pub async fn list_billers(&self, which: BillerList<'_>) -> Result<Vec<Biller>, BrokerError> {
+        let query: Vec<(&str, String)> = match which {
+            BillerList::Search(q) => vec![("q", q.to_string())],
+            BillerList::Mine => vec![("mine", "true".into())],
+            BillerList::Review => vec![("review", "true".into())],
+            BillerList::All(None) => Vec::new(),
+            BillerList::All(Some(s)) => vec![("status", s.to_string())],
+        };
         self.send(self.http.get(self.url("/v1/billers")).query(&query))
             .await
     }
@@ -485,6 +482,16 @@ impl BrokerClient {
             self.http
                 .patch(self.url(&format!("/v1/billers/{id}")))
                 .json(change),
+        )
+        .await
+    }
+
+    /// Merge private biller `id` into shared biller `into` (admins only).
+    pub async fn merge_biller(&self, id: i64, into: i64) -> Result<Biller, BrokerError> {
+        self.send(
+            self.http
+                .post(self.url(&format!("/v1/billers/{id}/merge")))
+                .json(&BillerMerge { into }),
         )
         .await
     }

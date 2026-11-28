@@ -6,15 +6,19 @@
 //! | POST   | `/bills`             | Add a bill, then back to the list                       |
 //! | POST   | `/bills/{id}/status` | Freeze / unfreeze / close a bill (admins)               |
 //! | POST   | `/bills/{id}/owner`  | Give a bill to someone else (admins)                    |
-//! | GET    | `/billers`           | Search the directory (admins: all of it) + add-biller form |
-//! | POST   | `/billers`           | Add a biller to the directory (paid by check; admins may add bank details) |
+//! | GET    | `/billers`           | Search the directory + your billers waiting for review (admins: all of it, `?status=review` the review list) + add-biller form |
+//! | POST   | `/billers`           | Add a biller (private, paid by check; admins may add bank details: shared) |
 //! | POST   | `/billers/{id}`      | Correct a biller, add bank details, retire it (admins)  |
+//! | POST   | `/billers/{id}/clear` | Clear a private biller for electronic payment: its bank details (admins) |
+//! | POST   | `/billers/{id}/merge` | Merge a private biller into a shared one (admins)      |
 //!
 //! Everyone sees only their own bills, and adds them for themselves; an admin sees them
 //! all, with their owners, and may add one for someone else, freeze, close or give one
-//! away. Anyone may search the directory and add a biller with its mailing address
-//! (paid by check); only admins correct one, give it bank details (paid by ACH from then
-//! on) or retire it. The Broker enforces all of that; the page only offers what's allowed.
+//! away. Anyone may search the directory and add a biller with its mailing address: it's
+//! private to them, paid by check, until an admin reviews it and clears it for electronic
+//! payment (bank details: shared with everyone from then on), or merges it into the
+//! shared biller it copies. Only admins correct, clear, merge or retire a biller. The
+//! Broker enforces all of that; the page only offers what's allowed.
 //!
 //! Every write ends in a redirect (Post/Redirect/Get). A rejected form is re-shown with
 //! the user's input and the reason, **except** the customer number and the biller's
@@ -34,7 +38,7 @@ use axum::{
 use common::{
     accounts::{Account, AccountFamily, AccountStatus, NewBillingAccount, UsAccountType},
     billers::{
-        Biller, BillerCategory, BillerChange, BillerStatus, MailingAddress, NewBiller,
+        Biller, BillerCategory, BillerChange, BillerList, BillerStatus, MailingAddress, NewBiller,
         NewBillerBank, PaidBy,
     },
     broker::BrokerError,
@@ -53,6 +57,8 @@ pub fn routes() -> Router<AppContext> {
         .route("/bills/{id}/owner", post(change_bill_owner))
         .route("/billers", get(directory).post(create_directory_biller))
         .route("/billers/{id}", post(change_directory_biller))
+        .route("/billers/{id}/clear", post(clear_directory_biller))
+        .route("/billers/{id}/merge", post(merge_directory_biller))
 }
 
 /// One bill, formatted for display, with the actions its status allows.
@@ -263,7 +269,10 @@ struct BillerRow {
     retired: bool,
     /// Admins only: "Routing 021000021 · Checking · XXXXXX0001".
     bank: String,
+    /// Admins, private billers: who added it.
     added_by: String,
+    /// Admins, private billers: the shared biller it likely copies.
+    duplicate_of: Option<i64>,
     /// Admins: the current values, for the edit form.
     raw: Biller,
 }
@@ -292,6 +301,7 @@ impl From<Biller> for BillerRow {
                 })
                 .unwrap_or_default(),
             added_by: b.added_by.clone().unwrap_or_default(),
+            duplicate_of: b.duplicate_of,
             raw: b,
         }
     }
@@ -346,7 +356,7 @@ fn directory_url() -> String {
 /// Search the directory, as the bill and directory pages do: an error is the reason, to
 /// show (too short, say).
 async fn search(ctx: &AppContext, q: &str) -> Result<Result<Vec<BillerRow>, String>, PageError> {
-    match ctx.broker.search_billers(Some(q), None).await {
+    match ctx.broker.list_billers(BillerList::Search(q)).await {
         Ok(found) => Ok(Ok(found.into_iter().map(BillerRow::from).collect())),
         Err(BrokerError::Rejected(msg)) => Ok(Err(capitalize(&msg))),
         Err(e) => Err(e.into()),
@@ -525,10 +535,30 @@ async fn change_bill_status(
 #[derive(Deserialize)]
 struct DirectoryQuery {
     q: Option<String>,
-    /// Admins: `retired` or `active`; all if absent.
+    /// Admins: `review`, `active` or `retired`; all if absent.
     status: Option<String>,
     added: Option<i64>,
     changed: Option<i64>,
+    /// After a merge: the shared biller it went into.
+    merged: Option<i64>,
+}
+
+/// Which part of the directory an admin's list shows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DirectoryView {
+    All(Option<BillerStatus>),
+    /// Private billers, waiting for review.
+    Review,
+}
+
+impl DirectoryView {
+    fn parse(raw: Option<&str>) -> Result<Self, PageError> {
+        match raw {
+            None | Some("") => Ok(Self::All(None)),
+            Some("review") => Ok(Self::Review),
+            Some(s) => Ok(Self::All(Some(s.parse().map_err(PageError::BadRequest)?))),
+        }
+    }
 }
 
 /// The add-biller form, and (admins) the edit form: name, category, address and, for
@@ -628,10 +658,14 @@ struct DirectoryPage {
     notice: Option<Notice>,
     q: String,
     search_error: Option<String>,
-    /// Search results, or (admins, no search) every biller.
+    /// Search results, or (admins, no search) every biller or the review list.
     rows: Vec<BillerRow>,
     /// Whether `rows` is a search's results (rather than the whole directory).
     searched: bool,
+    /// Admins: `rows` is the review list (private billers).
+    reviewing: bool,
+    /// Users: the billers they added that are still private.
+    mine: Vec<BillerRow>,
     status_tabs: Vec<Tab>,
     form: BillerValues,
     form_error: Option<String>,
@@ -641,30 +675,44 @@ struct DirectoryPage {
     admin: bool,
 }
 
-fn directory_tabs(active: Option<BillerStatus>) -> Vec<Tab> {
+fn directory_tabs(active: DirectoryView) -> Vec<Tab> {
     let base = directory_url();
     [
-        ("All", None),
-        ("Active", Some(BillerStatus::Active)),
-        ("Retired", Some(BillerStatus::Retired)),
+        ("All", DirectoryView::All(None), ""),
+        ("Waiting for review", DirectoryView::Review, "review"),
+        (
+            "Active",
+            DirectoryView::All(Some(BillerStatus::Active)),
+            "active",
+        ),
+        (
+            "Retired",
+            DirectoryView::All(Some(BillerStatus::Retired)),
+            "retired",
+        ),
     ]
     .into_iter()
-    .map(|(label, s)| Tab {
+    .map(|(label, view, param)| Tab {
         label,
-        href: match s {
-            Some(s) => format!("{base}?status={s}"),
-            None => base.clone(),
+        href: if param.is_empty() {
+            base.clone()
+        } else {
+            format!("{base}?status={param}")
         },
-        active: active == s,
+        active: active == view,
     })
     .collect()
+}
+
+fn rows_of(billers: Vec<Biller>) -> Vec<BillerRow> {
+    billers.into_iter().map(BillerRow::from).collect()
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn directory_page(
     ctx: &AppContext,
     q: Option<&str>,
-    status: Option<BillerStatus>,
+    view: DirectoryView,
     notice: Option<Notice>,
     form: BillerValues,
     form_error: Option<String>,
@@ -677,17 +725,25 @@ async fn directory_page(
             Ok(r) => (r, None),
             Err(why) => (Vec::new(), Some(why)),
         },
-        // Admins see the whole directory; users search it.
+        // Admins see the whole directory (or the review list); users search it.
         None if admin => (
-            ctx.broker
-                .search_billers(None, status)
-                .await?
-                .into_iter()
-                .map(BillerRow::from)
-                .collect(),
+            rows_of(
+                ctx.broker
+                    .list_billers(match view {
+                        DirectoryView::All(status) => BillerList::All(status),
+                        DirectoryView::Review => BillerList::Review,
+                    })
+                    .await?,
+            ),
             None,
         ),
         None => (Vec::new(), None),
+    };
+    // A user's own private billers: only they (and admins) can find them.
+    let mine = if admin {
+        Vec::new()
+    } else {
+        rows_of(ctx.broker.list_billers(BillerList::Mine).await?)
     };
     let error = form_error.is_some()
         || search_error.is_some()
@@ -699,7 +755,9 @@ async fn directory_page(
         search_error,
         rows,
         searched: q.is_some(),
-        status_tabs: directory_tabs(status),
+        reviewing: admin && q.is_none() && view == DirectoryView::Review,
+        mine,
+        status_tabs: directory_tabs(view),
         form_open: form_open || form_error.is_some(),
         form,
         form_error,
@@ -719,30 +777,44 @@ async fn directory(
     State(ctx): State<AppContext>,
     Query(q): Query<DirectoryQuery>,
 ) -> Result<Response, PageError> {
-    let status = match q.status.as_deref() {
-        None | Some("") => None,
-        Some(s) => Some(s.parse().map_err(PageError::BadRequest)?),
-    };
+    let view = DirectoryView::parse(q.status.as_deref())?;
     // Named by the Broker, not echoed from the URL.
-    let notice = match (q.added, q.changed) {
-        (Some(id), _) => match ctx.broker.get_biller(id).await {
+    let notice = match (q.added, q.changed, q.merged) {
+        (Some(id), _, _) => match ctx.broker.get_biller(id).await {
+            Ok(b) if b.is_shared() => Some(Notice::info(format!(
+                "{} is in the directory for everyone, paid {}. Add your bill with it on the My bills tab.",
+                b.name,
+                b.paid_by.label()
+            ))),
             Ok(b) => Some(Notice::info(format!(
-                "{} is in the directory, paid {}. Add your bill with it on the My bills tab.",
+                "{} is added for you only, paid {}. Add your bill with it on the My bills tab. \
+                 Once the Bank has reviewed it and added its bank details, it's paid electronically \
+                 and everyone can find it.",
                 b.name,
                 b.paid_by.label()
             ))),
             Err(_) => None,
         },
-        (_, Some(id)) => match ctx.broker.get_biller(id).await {
+        (_, Some(id), _) => match ctx.broker.get_biller(id).await {
             Ok(b) => Some(Notice::info(format!(
                 "{} saved: paid {}{}.",
                 b.name,
                 b.paid_by.label(),
                 if b.status == BillerStatus::Retired {
                     ", retired"
+                } else if b.is_shared() {
+                    ", shared with everyone"
                 } else {
                     ""
                 }
+            ))),
+            Err(_) => None,
+        },
+        (_, _, Some(id)) => match ctx.broker.get_biller(id).await {
+            Ok(b) => Some(Notice::info(format!(
+                "Merged into {} (biller {id}): its bills are paid {} from now on.",
+                b.name,
+                b.paid_by.label()
             ))),
             Err(_) => None,
         },
@@ -751,7 +823,7 @@ async fn directory(
     directory_page(
         &ctx,
         q.q.as_deref(),
-        status,
+        view,
         notice,
         BillerValues::default(),
         None,
@@ -767,7 +839,18 @@ async fn create_directory_biller(
     let values = BillerValues::from(&form);
     let again = |msg: String| {
         let ctx = ctx.clone();
-        async move { directory_page(&ctx, None, None, None, values, Some(capitalize(&msg)), true).await }
+        async move {
+            directory_page(
+                &ctx,
+                None,
+                DirectoryView::All(None),
+                None,
+                values,
+                Some(capitalize(&msg)),
+                true,
+            )
+            .await
+        }
     };
     let category = match form.category.parse() {
         Ok(c) => c,
@@ -805,7 +888,7 @@ async fn change_directory_biller(
             directory_page(
                 &ctx,
                 None,
-                None,
+                DirectoryView::All(None),
                 notice,
                 BillerValues::default(),
                 None,
@@ -885,6 +968,77 @@ async fn change_bill_owner(
             )
             .await
         }
+        Err(e) => Err(e.into()),
+    }
+}
+
+// ---- POST /billers/{id}/clear, /billers/{id}/merge (admins, from the review list) ----
+
+/// Back to the review list with why the Broker refused.
+async fn review_refused(ctx: &AppContext, id: i64, msg: &str) -> Result<Response, PageError> {
+    let notice = Some(Notice::error(format!("Biller {id}: {}", capitalize(msg))));
+    directory_page(
+        ctx,
+        None,
+        DirectoryView::Review,
+        notice,
+        BillerValues::default(),
+        None,
+        false,
+    )
+    .await
+}
+
+/// Clear a private biller for electronic payment: its bank details, nothing else. It's
+/// shared with everyone from then on.
+async fn clear_directory_biller(
+    State(ctx): State<AppContext>,
+    Path(id): Path<i64>,
+    Form(form): Form<BillerForm>,
+) -> Result<Response, PageError> {
+    let bank = match form.bank() {
+        Ok(Some(b)) => b,
+        Ok(None) => {
+            return review_refused(&ctx, id, "type its routing and account number").await;
+        }
+        Err(msg) => return review_refused(&ctx, id, &msg).await,
+    };
+    let change = BillerChange {
+        name: None,
+        category: None,
+        address: None,
+        bank: Some(bank),
+        status: None,
+    };
+    match ctx.broker.change_biller(id, &change).await {
+        Ok(_) => Ok(Redirect::to(&format!("{}?changed={id}", directory_url())).into_response()),
+        Err(BrokerError::Rejected(msg)) => review_refused(&ctx, id, &msg).await,
+        Err(e) => Err(e.into()),
+    }
+}
+
+#[derive(Deserialize)]
+struct MergeForm {
+    #[serde(default)]
+    into: String,
+}
+
+async fn merge_directory_biller(
+    State(ctx): State<AppContext>,
+    Path(id): Path<i64>,
+    Form(form): Form<MergeForm>,
+) -> Result<Response, PageError> {
+    let Ok(into) = form.into.trim().parse::<i64>() else {
+        return review_refused(
+            &ctx,
+            id,
+            "give the number of the shared biller to merge it into",
+        )
+        .await;
+    };
+    match ctx.broker.merge_biller(id, into).await {
+        Ok(b) => Ok(Redirect::to(&format!("{}?merged={}", directory_url(), b.id)).into_response()),
+        Err(BrokerError::Rejected(msg)) => review_refused(&ctx, id, &msg).await,
         Err(e) => Err(e.into()),
     }
 }
