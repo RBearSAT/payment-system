@@ -34,6 +34,7 @@ use common::{
     },
     bank_identity::BankIdentity,
     broker::BrokerError,
+    owner_groups::{self, OwnerHead},
     sensitive::Sensitive,
     webapp::{AppContext, AppInfo, Notice, PageError, Tab, capitalize, render},
 };
@@ -151,6 +152,8 @@ struct FundingPage {
 
 /// One account, formatted for display, with the actions its status allows.
 struct Row {
+    /// Admins: the owner's heading, on their first row.
+    head: Option<OwnerHead>,
     id: i64,
     account_ref: String,
     name: String,
@@ -174,6 +177,7 @@ impl From<Account> for Row {
     fn from(a: Account) -> Self {
         let s = a.status;
         Self {
+            head: None,
             id: a.id,
             kind: a.kind_label(),
             bank_code: a.bank_code().unwrap_or_default(),
@@ -254,9 +258,19 @@ enum Done {
 /// The rows a person may act on: only admins freeze or close, so a user's page offers
 /// neither.
 fn rows(accounts: Vec<Account>, admin: bool) -> Vec<Row> {
-    accounts
+    // An admin's: each owner's together, under a heading.
+    let grouped = if admin {
+        owner_groups::group(accounts, "account")
+    } else {
+        accounts.into_iter().map(|a| (None, a)).collect()
+    };
+    grouped
         .into_iter()
-        .map(Row::from)
+        .map(|(head, a)| {
+            let mut r = Row::from(a);
+            r.head = head;
+            r
+        })
         .map(|mut r| {
             if !admin {
                 r.can_freeze = false;

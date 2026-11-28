@@ -89,6 +89,9 @@
         </thead>
         <tbody>
           {% for a in rows %}
+            {% if let Some(h) = a.head %}
+              <tr class="owner-group"><th colspan="{% if admin %}8{% else %}7{% endif %}" scope="rowgroup">{{ h.owner }} <span class="muted">· {{ h.count }}{% if !h.totals.is_empty() %} · {{ h.totals }}{% endif %}</span></th></tr>
+            {% endif %}
             <tr>
               <td><code>{{ a.account_ref }}</code></td>
               <td>{{ a.name }}</td>

@@ -3644,6 +3644,30 @@ def options(page, field):
     return re.findall(r'<option value="([A-Z]{3}-\d{8})"', m.group(1)) if m else []
 
 
+def grouped_by_owner(label, port, path, noun, totals=False):
+    """An admin's list puts each owner's rows together under a heading; a user's isn't grouped."""
+    s, _, page, _ = req(port, "GET", path)
+    heads = re.findall(r'<tr class="owner-group"><th colspan="\d+" scope="rowgroup">([^ <]+) '
+                       r'<span class="muted">· (\d+) (\w+)( · [^<]*)?</span>', page)
+    owners = [h[0] for h in heads]
+    check(f"{label} (an admin): grouped by owner, by name, each with how many",
+          s == 200 and len(owners) >= 2 and owners == sorted(owners, key=lambda o: (o.lower(), o))
+          and len(set(owners)) == len(owners) and {"bob", "regress-bot"} <= set(owners)
+          and all(h[2] in (noun, noun + "s") for h in heads), str(heads)[:300])
+    if totals:
+        check(f"... with what each owner's deposits hold", any(h[3].startswith(" · Balance ") for h in heads),
+              str(heads)[:300])
+    # Each owner's rows follow their heading, none of anyone else's in between.
+    if heads:
+        body = page[page.find('<tr class="owner-group">'):]
+        sections = re.split(r'<tr class="owner-group">', body)[1:]
+        mixed = [o for o, sec in zip(owners, sections)
+                 if any(f"<td>{other}</td>" in sec for other in owners if other != o)]
+        check("... each owner's rows together", not mixed, str(mixed))
+    s, _, page, _ = req(port, "GET", path, headers={"authorization": BOB_AUTH})
+    check(f"... bob's own list isn't grouped", s == 200 and "owner-group" not in page, str(s))
+
+
 def web_tests(R):
     start("Web apps: Account Management (the Bank's own accounts)")
     s, _, page, _ = req(P["accounts"], "GET", "/")
@@ -3651,6 +3675,7 @@ def web_tests(R):
     check("lists the Bank's accounts with masked numbers only",
           s == 200 and R["Jane Doe"] in page and R["Acme Supplies"] not in page and R["City Power"] not in page
           and not any(p in page for p in PLAIN), str([p for p in PLAIN if p in page]))
+    grouped_by_owner("Accounts", P["accounts"], "/", "account", totals=True)
     for kind in ("deposit", "credit_card"):
         s, _, page, _ = req(P["accounts"], "GET", f"/?new={kind}")
         check(f"form for {kind}", s == 200 and f'value="{kind}"' in page)
@@ -3730,7 +3755,9 @@ def web_tests(R):
     check("freeze via the page",
           s == 303 and broker("GET", f"/v1/external-accounts/{newid}", user="alice")[1]["status"] == "frozen")
     req(P["external"], "POST", f"/accounts/{newid}/status", form={"status": "active"})
+    grouped_by_owner("External accounts", P["external"], "/", "account")
     start("Web apps: Bill Payment's My bills and Billers tabs")
+    grouped_by_owner("My bills", P["billpay"], "/bills", "bill")
     s, _, page, _ = req(P["billpay"], "GET", "/bills")
     page = re.sub(r'placeholder="[^"]*"', "", page)
     check("My bills lists bills with their billers, masked", s == 200 and R["City Power"] in page
