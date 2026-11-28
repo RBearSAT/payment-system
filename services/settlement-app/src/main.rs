@@ -156,8 +156,11 @@ async fn main() -> anyhow::Result<()> {
     outbox
         .prepare()
         .map_err(|e| anyhow::anyhow!("can't set up the outbox {}: {e}", outbox.root().display()))?;
+    let outbox_id = outbox
+        .id()
+        .map_err(|e| anyhow::anyhow!("can't read the outbox's id: {e}"))?;
     tidy(&outbox).await;
-    tracing::info!(dir = %outbox.root().display(), keep_days, "outbox ready");
+    tracing::info!(dir = %outbox.root().display(), outbox = %outbox_id, keep_days, "outbox ready");
     let sweeper = outbox.clone();
     tokio::spawn(async move {
         let mut hourly = tokio::time::interval(Duration::from_secs(60 * 60));
@@ -169,7 +172,11 @@ async fn main() -> anyhow::Result<()> {
     });
 
     let settlement = Arc::new(Settlement {
-        client: SettlementClient::new(&broker_url, Zeroizing::new(token.trim().to_string()))?,
+        client: SettlementClient::new(
+            &broker_url,
+            Zeroizing::new(token.trim().to_string()),
+            outbox_id,
+        )?,
         opening_key,
         outbox,
         originator,

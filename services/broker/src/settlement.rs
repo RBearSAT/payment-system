@@ -31,9 +31,9 @@ use common::{
     billers::MailingAddress,
     instructions::{Instruction, Rail},
     settlement::{
-        Batch, BatchDetail, BatchEntry, BatchReleased, BatchWritten, CheckPayee, Claim,
-        ClaimRequest, CurrencyTotal, MAX_BATCH, Overview, RailCount, ResealItem, ResealList,
-        Resealed, SettlementItem, SettlementParty, Skipped,
+        Batch, BatchDetail, BatchEntry, BatchReleased, BatchStatus, BatchWritten, CheckPayee,
+        Claim, ClaimRequest, CurrencyTotal, MAX_BATCH, Overview, RailCount, ResealItem, ResealList,
+        Resealed, SettlementItem, SettlementParty, Skipped, is_outbox_id,
     },
 };
 use sqlx::{AssertSqlSafe, PgConnection};
@@ -85,6 +85,7 @@ struct BatchRow {
     file_sha256: Option<String>,
     error: Option<String>,
     correspondent_file_id: Option<String>,
+    outbox: Option<String>,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
 }
@@ -98,7 +99,7 @@ async fn load_batches(
 ) -> Result<Vec<Batch>, AppError> {
     let rows = sqlx::query_as::<_, BatchRow>(
         "SELECT id, rail, status, instruction_count, file_name, file_sha256, error,
-                correspondent_file_id, created_at, updated_at
+                correspondent_file_id, outbox, created_at, updated_at
          FROM settlement_batches
          WHERE ($1::bigint IS NULL OR id = $1) AND (NOT $3 OR status = 'claimed')
          ORDER BY id DESC
@@ -138,6 +139,7 @@ async fn load_batches(
                 file_sha256: r.file_sha256,
                 error: r.error,
                 correspondent_file_id: r.correspondent_file_id,
+                outbox: r.outbox,
                 created_at: r.created_at,
                 updated_at: r.updated_at,
             })
@@ -267,6 +269,11 @@ async fn claim(
             _ => "book transfers complete at once: there's no file to write".into(),
         }));
     }
+    if req.outbox.as_deref().is_some_and(|o| !is_outbox_id(o)) {
+        return Err(AppError::BadRequest(
+            "outbox must be \"O-\" and 16 lowercase hex digits".into(),
+        ));
+    }
     let limit = req.limit.unwrap_or(MAX_BATCH);
     if !(1..=MAX_BATCH).contains(&limit) {
         return Err(AppError::BadRequest(format!(
@@ -338,10 +345,12 @@ async fn claim(
     }
 
     let batch_id: i64 = sqlx::query_scalar(
-        "INSERT INTO settlement_batches (rail, instruction_count) VALUES ($1, $2) RETURNING id",
+        "INSERT INTO settlement_batches (rail, instruction_count, outbox) VALUES ($1, $2, $3)
+         RETURNING id",
     )
     .bind(req.rail.as_str())
     .bind(i32::try_from(ok.len()).map_err(|_| AppError::Internal("batch too large".into()))?)
+    .bind(&req.outbox)
     .fetch_one(&mut *tx)
     .await?;
 
@@ -556,21 +565,19 @@ async fn written(
         "UPDATE settlement_batches
          SET status = 'written', file_name = $2, file_sha256 = $3,
              correspondent_file_id = $4, updated_at = now()
-         WHERE id = $1 AND status = 'claimed'
+         WHERE id = $1 AND status = 'claimed' AND (outbox IS NULL OR outbox = $5)
          RETURNING id",
     )
     .bind(id)
     .bind(&w.file_name)
     .bind(&w.file_sha256)
     .bind(&w.correspondent_file_id)
+    .bind(&w.outbox)
     .fetch_optional(&mut *tx)
     .await?;
     let batch = load_batch(&mut tx, id).await?;
     if updated.is_none() {
-        return Err(AppError::Conflict(format!(
-            "batch {id} is {} and can't be marked written",
-            batch.status
-        )));
+        return Err(not_finished(&batch, "marked written"));
     }
     audit::record(
         &mut tx,
@@ -586,6 +593,21 @@ async fn written(
     tx.commit().await?;
     tracing::info!(batch_id = id, file = %w.file_name, "settlement file written");
     Ok(Json(batch))
+}
+
+/// Why batch `b` wasn't marked written or released: it isn't claimed, or another
+/// outbox claimed it (and only the app with that outbox knows whether its file exists).
+fn not_finished(b: &Batch, what: &str) -> AppError {
+    match (&b.outbox, b.status) {
+        (Some(o), BatchStatus::Claimed) => AppError::Conflict(format!(
+            "batch {} was claimed by outbox {o}: only the Settlement app with that outbox can say whether its file was written, so only it finishes the batch",
+            b.id
+        )),
+        _ => AppError::Conflict(format!(
+            "batch {} is {} and can't be {what}",
+            b.id, b.status
+        )),
+    }
 }
 
 /// The person the Settlement app acts for, or, when it names no one, the app itself:
@@ -618,19 +640,17 @@ async fn release(
     let mut tx = s.db.begin().await?;
     let updated = sqlx::query_scalar::<_, i64>(
         "UPDATE settlement_batches SET status = 'released', error = $2, updated_at = now()
-         WHERE id = $1 AND status = 'claimed'
+         WHERE id = $1 AND status = 'claimed' AND (outbox IS NULL OR outbox = $3)
          RETURNING id",
     )
     .bind(id)
     .bind(error.chars().take(500).collect::<String>())
+    .bind(&r.outbox)
     .fetch_optional(&mut *tx)
     .await?;
     if updated.is_none() {
         let batch = load_batch(&mut tx, id).await?;
-        return Err(AppError::Conflict(format!(
-            "batch {id} is {} and can't be released",
-            batch.status
-        )));
+        return Err(not_finished(&batch, "released"));
     }
     let back = sqlx::query(
         "UPDATE payment_instructions SET status = 'pending', batch_id = NULL, updated_at = now()
@@ -674,6 +694,7 @@ mod tests {
             file_name: "ach-000001-20261126T101500.ach".into(),
             file_sha256: "a".repeat(64),
             correspondent_file_id: None,
+            outbox: None,
         };
         assert!(check_file(&ok).is_ok());
         for (name, hash) in [
@@ -686,6 +707,7 @@ mod tests {
                 file_name: name.into(),
                 file_sha256: hash,
                 correspondent_file_id: None,
+                outbox: None,
             };
             assert!(check_file(&w).is_err(), "{name}");
         }

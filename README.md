@@ -520,8 +520,16 @@ Broker) are finished in the background: every `RECOVER_SECONDS` (60), each batch
 for more than `RECOVER_STALE_MINUTES` (10) is **written** if its file is in the outbox
 (and, abroad, the correspondent has it), **released** if there's no file or the
 correspondent says it never got it, and left for the next round if the correspondent
-can't be asked. This trusts the app's own outbox, so only one Settlement app per outbox
-may do it: any other sharing the Broker sets `RECOVER_STALE_MINUTES=0`.
+can't be asked. This judges from the app's own outbox, so each batch is finished only by
+an app with the outbox that claimed it. Each outbox has an id (`outbox-id` in its folder,
+made the first time, `O-` and 16 hex digits); the app names it on every claim, the Broker
+keeps it on the batch (`outbox`), and refuses a written or a release that names another
+(409). A second Settlement app with its own outbox (another replica, say) leaves the
+first one's batches alone, so recovery can stay on everywhere; apps sharing one outbox
+folder share its id, and see the same files. `RECOVER_STALE_MINUTES=0` turns recovery
+off. A batch claimed by an outbox that's gone for good stays claimed: nothing can tell
+whether its file was sent. (A batch claimed through the API without an `outbox` is
+finished by whoever claimed it, and never recovered.)
 
 The correspondent answers for each payment later. Every `CORRESPONDENT_POLL_SECONDS`
 (15) the app asks about each batch still waiting and records the results itself,

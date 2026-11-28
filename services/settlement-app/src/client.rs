@@ -20,6 +20,8 @@ pub struct SettlementClient {
     http: reqwest::Client,
     base_url: String,
     token: std::sync::Arc<Zeroizing<String>>,
+    /// This app's outbox id: named on every claim, and on finishing one.
+    outbox: String,
 }
 
 #[derive(Deserialize)]
@@ -28,13 +30,19 @@ struct ErrorBody {
 }
 
 impl SettlementClient {
-    pub fn new(base_url: &str, token: Zeroizing<String>) -> anyhow::Result<Self> {
+    pub fn new(base_url: &str, token: Zeroizing<String>, outbox: String) -> anyhow::Result<Self> {
         Ok(Self {
             // Claims can carry up to 500 instructions: allow more time than page calls.
             http: common::broker::broker_http_client(base_url, Duration::from_secs(15))?,
             base_url: base_url.trim_end_matches('/').to_string(),
             token: std::sync::Arc::new(token),
+            outbox,
         })
+    }
+
+    /// This app's outbox id.
+    pub fn outbox(&self) -> &str {
+        &self.outbox
     }
 
     pub async fn overview(&self) -> Result<Overview, BrokerError> {
@@ -42,7 +50,11 @@ impl SettlementClient {
     }
 
     pub async fn claim(&self, rail: Rail) -> Result<Claim, BrokerError> {
-        let body = ClaimRequest { rail, limit: None };
+        let body = ClaimRequest {
+            rail,
+            limit: None,
+            outbox: Some(self.outbox.clone()),
+        };
         self.send(self.http.post(self.url("/settlement/batches")).json(&body))
             .await
     }
@@ -58,6 +70,7 @@ impl SettlementClient {
             file_name: file_name.into(),
             file_sha256: sha256.into(),
             correspondent_file_id: correspondent_file_id.map(str::to_string),
+            outbox: Some(self.outbox.clone()),
         };
         self.send(
             self.http
@@ -70,6 +83,7 @@ impl SettlementClient {
     pub async fn release(&self, id: i64, error: &str) -> Result<Batch, BrokerError> {
         let body = BatchReleased {
             error: error.into(),
+            outbox: Some(self.outbox.clone()),
         };
         self.send(
             self.http

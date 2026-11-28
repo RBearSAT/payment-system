@@ -32,7 +32,8 @@ metadata:
   name: settlement-app
 spec:
   replicas: 1
-  # One pod at a time: the outbox volume is ReadWriteOnce.
+  # One pod at a time: the outbox volume is ReadWriteOnce. (Two pods with outboxes of
+  # their own would be safe: each finishes only the batches its outbox claimed.)
   strategy:
     type: Recreate
   selector:

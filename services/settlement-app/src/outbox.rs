@@ -44,6 +44,13 @@ pub struct Tidied {
 /// How long a written file is kept, unless `OUTBOX_KEEP_DAYS` says otherwise.
 pub const DEFAULT_KEEP_DAYS: u64 = 14;
 
+/// The file in the outbox folder holding its id ([`Outbox::id`]).
+const ID_FILE: &str = "outbox-id";
+
+fn random_u64() -> io::Result<u64> {
+    getrandom::u64().map_err(|e| io::Error::other(format!("no random numbers: {e}")))
+}
+
 #[derive(Clone)]
 pub struct Outbox {
     root: PathBuf,
@@ -69,6 +76,42 @@ impl Outbox {
     pub fn prepare(&self) -> io::Result<()> {
         fs::create_dir_all(&self.root)?;
         owner_only(&self.root, true)
+    }
+
+    /// This outbox's id (`outbox-id` in its folder), made the first time: the Broker
+    /// notes it on each batch claimed, so only an app with this outbox finishes those.
+    /// Apps sharing the folder share it. Made with `create_new`, so two apps starting at
+    /// once on a new folder agree on one.
+    pub fn id(&self) -> io::Result<String> {
+        let path = self.root.join(ID_FILE);
+        let made = format!("O-{:016x}", random_u64()?);
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut f) => {
+                use std::io::Write;
+                f.write_all(made.as_bytes())?;
+                f.sync_all()?;
+                owner_only(&path, false)?;
+                return Ok(made);
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+        // Another app may be writing it right now: give it a moment.
+        for _ in 0..50 {
+            let id = fs::read_to_string(&path)?.trim().to_string();
+            if common::settlement::is_outbox_id(&id) {
+                return Ok(id);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Err(io::Error::other(format!(
+            "{} isn't an outbox id: \"O-\" and 16 hex digits",
+            path.display()
+        )))
     }
 
     /// Delete the files last changed more than the keep period before `now` (stale
@@ -292,6 +335,28 @@ mod tests {
 
     fn key() -> OpeningKey {
         OpeningKey::from_base64(&sealing::generate_keys().seal_private_key).unwrap()
+    }
+
+    #[test]
+    fn an_outbox_keeps_one_id() {
+        let dir = std::env::temp_dir().join(format!("outbox-id-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let outbox = Outbox::new(&dir, 14, key());
+        outbox.prepare().unwrap();
+        let id = outbox.id().unwrap();
+        assert!(common::settlement::is_outbox_id(&id), "{id}");
+        assert_eq!(outbox.id().unwrap(), id, "the same id every start");
+        assert_eq!(
+            Outbox::new(&dir, 14, key()).id().unwrap(),
+            id,
+            "and for another app on the same folder"
+        );
+        let tidied = outbox.tidy(SystemTime::now()).unwrap();
+        assert!(tidied.removed.is_empty() && tidied.sealed.is_empty());
+        assert!(dir.join(ID_FILE).exists(), "tidying leaves it alone");
+        fs::write(dir.join(ID_FILE), "not an id").unwrap();
+        assert!(outbox.id().is_err(), "a damaged id stops the app");
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
