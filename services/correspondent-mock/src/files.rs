@@ -1,7 +1,8 @@
 //! Reading the files the Bank sends: Bacs Standard 18 (GBP) and ISO 20022
 //! `pain.001.001.09` (SEPA in EUR, and cross-border wires). A file is refused whole if
 //! it's malformed or its totals don't add up; otherwise each payment in it becomes a
-//! [`Payment`]. The file itself isn't kept: only what's needed to report on it.
+//! [`Payment`]. The file itself isn't kept: only what's needed to report on it (no
+//! account numbers).
 
 use common::{instructions::Rail, money};
 use rust_decimal::Decimal;
@@ -20,7 +21,7 @@ pub struct Identity {
     pub bacs_sun: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Payment {
     pub instruction_id: i64,
     pub amount_minor: i64,

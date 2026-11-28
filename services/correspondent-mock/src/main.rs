@@ -13,13 +13,18 @@
 //! if the reply were lost on the way back (every time it's sent): the Settlement app must
 //! ask `GET /files?name=` before deciding it was never sent.
 //!
-//! Everything is kept in memory: a restart opens the nostro accounts afresh and forgets
-//! every file. It's internal only (no Ingress), and only the Broker and the Settlement app
-//! hold its token.
+//! With `MOCK_STATE_DIR` set, what it has taken is kept there (`state.json`, rewritten
+//! whole after every change): the files, their results and the nostro accounts. A restart
+//! picks up where it left off, so a file it took before is still found by name and still
+//! answered. It holds no account numbers: only each payment's instruction, amount,
+//! currency and beneficiary name. Without it, everything is in memory and a restart
+//! forgets. The rates aren't kept: they start afresh. It's internal only (no Ingress), and
+//! only the Broker and the Settlement app hold its token.
 //!
-//! Settings: `CORRESPONDENT_TOKEN` (required, 32+ characters), `MOCK_FX_FIXED` (`true`
-//! holds the rates still), `MOCK_RESULT_SECONDS` (default 30), `MOCK_BIC` (default
-//! MOCKUS33XXX), `MOCK_BACS_SUN` (default 123456), `PORT`, and `TLS_CERT` / `TLS_KEY`.
+//! Settings: `CORRESPONDENT_TOKEN` (required, 32+ characters), `MOCK_STATE_DIR`,
+//! `MOCK_FX_FIXED` (`true` holds the rates still), `MOCK_RESULT_SECONDS` (default 30),
+//! `MOCK_BIC` (default MOCKUS33XXX), `MOCK_BACS_SUN` (default 123456), `PORT`, and
+//! `TLS_CERT` / `TLS_KEY`.
 
 mod files;
 mod rates;
@@ -27,8 +32,9 @@ mod rates;
 use std::{
     collections::{BTreeMap, HashMap},
     env,
+    path::{Path as FsPath, PathBuf},
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use axum::{
@@ -39,7 +45,7 @@ use axum::{
     response::{Html, IntoResponse, Response},
     routing::{get, post},
 };
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use common::{
     correspondent::{
         Conversion, FileAccepted, FileResults, FileStatus, FileUpload, NostroAccount, NostroEntry,
@@ -49,7 +55,7 @@ use common::{
     instructions::Rail,
     money, server,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
@@ -68,7 +74,9 @@ struct AppState {
     result_after: Duration,
     /// `MOCK_RECEIVED_DIR`: where to save a copy of each file taken, as
     /// `<rail>/<name>` (for tests: the Settlement app deletes its own copy once sent).
-    received: Option<Arc<std::path::PathBuf>>,
+    received: Option<Arc<PathBuf>>,
+    /// `MOCK_STATE_DIR`: where what it has taken is kept, if anywhere.
+    state_dir: Option<Arc<PathBuf>>,
 }
 
 struct Inner {
@@ -84,9 +92,12 @@ struct Inner {
     nostro: BTreeMap<String, Ledger>,
 }
 
+#[derive(Serialize, Deserialize)]
 struct FileRecord {
     rail: Rail,
-    uploaded: Instant,
+    uploaded: DateTime<Utc>,
+    /// SHA-256 of its contents (the contents themselves aren't kept).
+    sha256: [u8; 32],
     payments: Vec<Payment>,
     /// Filled in once the results are due.
     results: Option<Vec<PaymentResult>>,
@@ -94,20 +105,74 @@ struct FileRecord {
     lose_answer: bool,
 }
 
+#[derive(Serialize, Deserialize)]
 struct Ledger {
-    opened_at: chrono::DateTime<Utc>,
+    opened_at: DateTime<Utc>,
     opening_minor: i64,
     balance_minor: i64,
     entries: Vec<NostroEntry>,
 }
 
+/// What `MOCK_STATE_DIR/state.json` holds. The lookups by hash and by instruction are
+/// rebuilt from the files.
+#[derive(Serialize, Deserialize)]
+struct Saved {
+    files: HashMap<String, FileRecord>,
+    by_name: HashMap<String, String>,
+    nostro: BTreeMap<String, Ledger>,
+}
+
+const STATE_FILE: &str = "state.json";
+
 impl Inner {
+    fn new(rates: Rates, saved: Saved) -> Self {
+        let by_hash = saved
+            .files
+            .iter()
+            .map(|(id, f)| (f.sha256, id.clone()))
+            .collect();
+        let paid = saved
+            .files
+            .iter()
+            .flat_map(|(id, f)| f.payments.iter().map(|p| (p.instruction_id, id.clone())))
+            .collect();
+        Self {
+            rates,
+            files: saved.files,
+            by_hash,
+            by_name: saved.by_name,
+            paid,
+            nostro: saved.nostro,
+        }
+    }
+
+    /// Write everything it has taken to `dir`, whole: to a temporary file, then renamed
+    /// over the old one, so a crash leaves one or the other.
+    fn save(&self, dir: &FsPath) -> std::io::Result<()> {
+        #[derive(Serialize)]
+        struct SavedRef<'a> {
+            files: &'a HashMap<String, FileRecord>,
+            by_name: &'a HashMap<String, String>,
+            nostro: &'a BTreeMap<String, Ledger>,
+        }
+        let json = serde_json::to_vec(&SavedRef {
+            files: &self.files,
+            by_name: &self.by_name,
+            nostro: &self.nostro,
+        })?;
+        let tmp = dir.join(format!("{STATE_FILE}.tmp"));
+        std::fs::write(&tmp, json)?;
+        std::fs::rename(&tmp, dir.join(STATE_FILE))
+    }
+
     /// Give every file that's been waiting long enough its results, debiting the nostro
-    /// account for each payment that completes.
-    fn settle_due(&mut self, after: Duration) {
+    /// account for each payment that completes. True if any file got its results.
+    fn settle_due(&mut self, after: Duration) -> bool {
         let now = Utc::now();
+        let after = chrono::Duration::from_std(after).unwrap_or(chrono::Duration::MAX);
+        let mut changed = false;
         for (id, file) in self.files.iter_mut() {
-            if file.results.is_some() || file.uploaded.elapsed() < after {
+            if file.results.is_some() || now - file.uploaded < after {
                 continue;
             }
             let mut results = Vec::with_capacity(file.payments.len());
@@ -139,7 +204,58 @@ impl Inner {
             }
             tracing::info!(file = %id, rail = %file.rail, payments = results.len(), "results ready");
             file.results = Some(results);
+            changed = true;
         }
+        changed
+    }
+}
+
+impl AppState {
+    /// Keep what changed (`MOCK_STATE_DIR`). A failure is logged: the answer already given
+    /// stands, and the next change writes it all again.
+    fn persist(&self, inner: &Inner) {
+        if let Some(dir) = &self.state_dir
+            && let Err(e) = inner.save(dir)
+        {
+            tracing::error!("couldn't save the state to {}: {e}", dir.display());
+        }
+    }
+}
+
+/// What was kept in `dir` last time, or a fresh start.
+fn load(dir: Option<&FsPath>) -> anyhow::Result<Saved> {
+    let fresh = || Saved {
+        files: HashMap::new(),
+        by_name: HashMap::new(),
+        nostro: ["USD", "GBP", "EUR", "CAD", "MXN", "CHF", "JPY", "AUD"]
+            .into_iter()
+            .map(|c| (c.to_string(), Ledger::open(c)))
+            .collect(),
+    };
+    let Some(dir) = dir else {
+        return Ok(fresh());
+    };
+    let path = dir.join(STATE_FILE);
+    match std::fs::read(&path) {
+        Ok(bytes) => {
+            let saved: Saved = serde_json::from_slice(&bytes).map_err(|e| {
+                anyhow::anyhow!(
+                    "{} can't be read ({e}): move it aside to start afresh",
+                    path.display()
+                )
+            })?;
+            tracing::info!(
+                files = saved.files.len(),
+                "picked up the state kept in {}",
+                dir.display()
+            );
+            Ok(saved)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            tracing::info!("no state kept in {} yet: starting afresh", dir.display());
+            Ok(fresh())
+        }
+        Err(e) => Err(anyhow::anyhow!("{}: {e}", path.display())),
     }
 }
 
@@ -198,20 +314,21 @@ async fn main() -> anyhow::Result<()> {
         if fixed { "fixed" } else { "drifting" }
     );
 
-    let rates = Rates::new(fixed);
-    let nostro = ["USD", "GBP", "EUR", "CAD", "MXN", "CHF", "JPY", "AUD"]
-        .into_iter()
-        .map(|c| (c.to_string(), Ledger::open(c)))
-        .collect();
+    let state_dir: Option<PathBuf> = env::var("MOCK_STATE_DIR")
+        .ok()
+        .filter(|d| !d.is_empty())
+        .map(Into::into);
+    let inner = Inner::new(Rates::new(fixed), load(state_dir.as_deref())?);
+    // Written once now, so a folder it can't write to stops it here, not on the first file.
+    if let Some(dir) = &state_dir {
+        inner
+            .save(dir)
+            .map_err(|e| anyhow::anyhow!("MOCK_STATE_DIR {}: {e}", dir.display()))?;
+    } else {
+        tracing::warn!("MOCK_STATE_DIR isn't set: a restart forgets every file");
+    }
     let state = AppState {
-        inner: Arc::new(Mutex::new(Inner {
-            rates,
-            files: HashMap::new(),
-            by_hash: HashMap::new(),
-            by_name: HashMap::new(),
-            paid: HashMap::new(),
-            nostro,
-        })),
+        inner: Arc::new(Mutex::new(inner)),
         token: Arc::new(Zeroizing::new(token)),
         identity: Arc::new(identity),
         result_after: Duration::from_secs(seconds),
@@ -219,6 +336,7 @@ async fn main() -> anyhow::Result<()> {
             .ok()
             .filter(|d| !d.is_empty())
             .map(|d| Arc::new(d.into())),
+        state_dir: state_dir.map(Arc::new),
     };
     let api = Router::new()
         .route("/rates", get(rates_handler))
@@ -282,7 +400,7 @@ async fn rates_handler(
 }
 
 /// Keep a copy of a file taken (`MOCK_RECEIVED_DIR`), under its plain name only.
-fn save_received(dir: &std::path::Path, rail: Rail, name: &str, contents: &str) {
+fn save_received(dir: &FsPath, rail: Rail, name: &str, contents: &str) {
     let plain = !name.is_empty()
         && !name.starts_with('.')
         && name
@@ -316,10 +434,10 @@ async fn upload(
         if inner.files[&id].lose_answer {
             return error(StatusCode::SERVICE_UNAVAILABLE, "the answer was lost");
         }
-        inner
-            .by_name
-            .entry(file.file_name.clone())
-            .or_insert(id.clone());
+        if !inner.by_name.contains_key(&file.file_name) {
+            inner.by_name.insert(file.file_name.clone(), id.clone());
+            s.persist(&inner);
+        }
         return (
             StatusCode::OK,
             Json(FileAccepted {
@@ -366,12 +484,14 @@ async fn upload(
         id.clone(),
         FileRecord {
             rail: file.rail,
-            uploaded: Instant::now(),
+            uploaded: Utc::now(),
+            sha256: hash,
             payments,
             results: None,
             lose_answer,
         },
     );
+    s.persist(&inner);
     tracing::info!(file = %id, rail = %file.rail, payments = count, "file accepted");
     if let Some(dir) = &s.received {
         save_received(dir, file.rail, &file.file_name, &file.contents);
@@ -410,7 +530,9 @@ async fn find(State(s): State<AppState>, Query(q): Query<FindQuery>) -> Response
 
 async fn results(State(s): State<AppState>, Path(id): Path<String>) -> Response {
     let mut inner = s.inner.lock().expect("state lock");
-    inner.settle_due(s.result_after);
+    if inner.settle_due(s.result_after) {
+        s.persist(&inner);
+    }
     let Some(file) = inner.files.get(&id) else {
         return error(StatusCode::NOT_FOUND, format!("no file {id}"));
     };
@@ -428,7 +550,9 @@ async fn results(State(s): State<AppState>, Path(id): Path<String>) -> Response 
 
 fn statement(s: &AppState) -> NostroStatement {
     let mut inner = s.inner.lock().expect("state lock");
-    inner.settle_due(s.result_after);
+    if inner.settle_due(s.result_after) {
+        s.persist(&inner);
+    }
     NostroStatement {
         accounts: inner
             .nostro
@@ -481,4 +605,59 @@ table{{border-collapse:collapse;width:100%;margin-top:1rem}}td,th{{padding:.4rem
 fn new_id() -> String {
     let n = getrandom::u64().expect("the OS random number generator");
     format!("F-{n:016x}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_it_keeps_comes_back() {
+        let dir = env::temp_dir().join(format!("mock-state-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut saved = load(None).unwrap();
+        saved.files.insert(
+            "F-1".into(),
+            FileRecord {
+                rail: Rail::Sepa,
+                uploaded: Utc::now(),
+                sha256: [7; 32],
+                payments: vec![Payment {
+                    instruction_id: 42,
+                    amount_minor: 1_500,
+                    currency: "EUR".into(),
+                    beneficiary: "Jane Doe".into(),
+                }],
+                results: None,
+                lose_answer: false,
+            },
+        );
+        saved.by_name.insert("sepa-1.xml".into(), "F-1".into());
+        let mut inner = Inner::new(Rates::new(true), saved);
+        assert!(inner.settle_due(Duration::ZERO), "its results come due");
+        inner.save(&dir).unwrap();
+        assert!(!dir.join("state.json.tmp").exists());
+
+        let back = Inner::new(Rates::new(true), load(Some(&dir)).unwrap());
+        assert_eq!(back.by_name["sepa-1.xml"], "F-1");
+        assert_eq!(back.by_hash[&[7; 32]], "F-1");
+        assert_eq!(
+            back.paid[&42], "F-1",
+            "a payment it took is still refused again"
+        );
+        let results = back.files["F-1"].results.as_ref().unwrap();
+        assert!(results[0].completed);
+        assert_eq!(
+            back.nostro["EUR"].balance_minor,
+            inner.nostro["EUR"].balance_minor
+        );
+        assert_eq!(back.nostro["EUR"].entries.len(), 1);
+
+        std::fs::write(dir.join(STATE_FILE), "not json").unwrap();
+        assert!(
+            load(Some(&dir)).is_err(),
+            "a broken file stops it, not a fresh start"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

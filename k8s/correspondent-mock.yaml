@@ -1,7 +1,8 @@
 # The MOCK correspondent bank (services/correspondent-mock), for testing only: it moves
 # no money. It quotes exchange rates, takes the Bacs, SEPA and wire files and reports
-# their results, and keeps the Bank's nostro balances, all in memory (a restart starts
-# afresh).
+# their results, and keeps the Bank's nostro balances. What it has taken (files, results,
+# nostro accounts; no account numbers) is kept on its own small volume, so a restart picks
+# up where it left off. The rates start afresh.
 #
 # Internal only: no Ingress, and the network policy lets only the Broker (rates) and the
 # Settlement app (files and results) connect. Both present CORRESPONDENT_TOKEN
@@ -17,12 +18,23 @@ spec:
     - name: https
       port: 3000
 ---
+# What it has taken: state.json, rewritten whole after each change.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: correspondent-mock-state
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 64Mi
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: correspondent-mock
 spec:
-  # One: its state is in memory, so two would each hold half the files.
+  # One: two would each hold half the files (and the volume is ReadWriteOnce).
   replicas: 1
   strategy:
     type: Recreate
@@ -40,6 +52,9 @@ spec:
         runAsNonRoot: true
         runAsUser: 10001
         runAsGroup: 10001
+        # Makes the state volume writable for user 10001 (on first mount only).
+        fsGroup: 10001
+        fsGroupChangePolicy: OnRootMismatch
         seccompProfile: { type: RuntimeDefault }
       containers:
         - name: correspondent-mock
@@ -52,6 +67,8 @@ spec:
             # minute (MOCK_FX_FIXED=true holds them still).
             - name: MOCK_RESULT_SECONDS
               value: "30"
+            - name: MOCK_STATE_DIR
+              value: /state
             - name: TLS_CERT
               value: /certs/correspondent-mock.crt
             - name: TLS_KEY
@@ -69,6 +86,8 @@ spec:
             - name: certs
               mountPath: /certs
               readOnly: true
+            - name: state
+              mountPath: /state
           readinessProbe:
             httpGet: { path: /health, port: https, scheme: HTTPS }
             periodSeconds: 10
@@ -79,6 +98,9 @@ spec:
             requests: { cpu: 20m, memory: 16Mi }
             limits: { memory: 96Mi }
       volumes:
+        - name: state
+          persistentVolumeClaim:
+            claimName: correspondent-mock-state
         - name: certs
           projected:
             sources:

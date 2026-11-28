@@ -23,11 +23,11 @@ RUN --mount=type=cache,id=paysys-cargo-registry,target=/usr/local/cargo/registry
 
 # ---- Runtime stage: small image with just the binary ----
 FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
-# The services never run as root. /outbox is the Settlement app's outbox; a fresh volume
-# mounted there takes this ownership.
+# The services never run as root. /outbox is the Settlement app's outbox and /state the
+# mock correspondent's; a fresh volume mounted on either takes this ownership.
 RUN groupadd --system --gid 10001 app \
     && useradd --system --uid 10001 --gid 10001 --no-create-home --shell /usr/sbin/nologin app \
-    && mkdir /outbox && chown 10001:10001 /outbox && chmod 700 /outbox
+    && mkdir /outbox /state && chown 10001:10001 /outbox /state && chmod 700 /outbox /state
 COPY --from=build /usr/local/bin/service /usr/local/bin/service
 # Numeric, so Kubernetes' runAsNonRoot can check it without looking the name up.
 USER 10001:10001

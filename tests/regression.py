@@ -181,6 +181,8 @@ APP_TOKEN = None  # the web apps' token
 CORRESPONDENT_TOKEN = ""  # the Broker's and Settlement's, for the mock: from keygen in boot()
 SEAL_PRIVATE_KEY = ""  # the Settlement app's, to open sealed outbox files: from keygen in boot()
 RECEIVED = ""  # where the mock correspondent keeps a copy of each file it takes
+MOCK_STATE = ""  # where it keeps what it has taken (MOCK_STATE_DIR), across a restart
+LAUNCHED = {}  # name -> (exe, env), to start a service again
 
 
 def identity_token(name):
@@ -417,13 +419,25 @@ def keygen():
     return kv
 
 
-def launch(name, exe, env):
+def launch(name, exe, env, mode="w"):
     e = dict(os.environ)
     e.update(env)
     e["RUST_LOG"] = "info"
-    log = open(os.path.join(WORK, f"{name}.log"), "w", encoding="utf-8")
+    LAUNCHED[name] = (exe, env)
+    log = open(os.path.join(WORK, f"{name}.log"), mode, encoding="utf-8")
     p = subprocess.Popen([os.path.join(BIN, exe + EXE)], env=e, stdout=log, stderr=subprocess.STDOUT)
     procs.append((name, p, log))
+
+
+def restart(name):
+    """Stop a service and start it again as it was (its log carries on)."""
+    i = next(i for i, (n, _, _) in enumerate(procs) if n == name)
+    _, p, log = procs.pop(i)
+    p.kill()
+    p.wait()
+    log.close()
+    exe, env = LAUNCHED[name]
+    launch(name, exe, env, mode="a")
 
 
 def wait_up(port):
@@ -528,7 +542,7 @@ HUB_COMPONENTS = {"INSTRUCTIONS": "instructions", "DISBURSEMENTS": "disbursement
 
 def boot():
     global TOKEN, APP_TOKEN, WEB_AUTH, BOB_AUTH, BOB_PW, DB_URL, BROKER_DB_PASSWORD
-    global IKEYS, SESSION, CORRESPONDENT_TOKEN, SEAL_PRIVATE_KEY, RECEIVED
+    global IKEYS, SESSION, CORRESPONDENT_TOKEN, SEAL_PRIVATE_KEY, RECEIVED, MOCK_STATE
     keys, other = keygen(), keygen()
     CORRESPONDENT_TOKEN = keys.get("CORRESPONDENT_TOKEN", "")
     check("keygen issues a correspondent token (32+ characters, fresh each time)",
@@ -543,6 +557,8 @@ def boot():
     TOKEN = keys["SETTLEMENT_TOKEN"]
     SEAL_PRIVATE_KEY = keys["SEAL_PRIVATE_KEY"]
     RECEIVED = os.path.join(WORK, "received")
+    MOCK_STATE = os.path.join(WORK, "mock-state")
+    os.makedirs(MOCK_STATE, exist_ok=True)
     APP_TOKEN = keys["APP_TOKEN"]
     check("keygen no longer issues the old Users app's token", "ADMIN_TOKEN" not in keys, str(sorted(keys)))
     # People are Identity's: the Broker's old users table is kept, renamed, for Identity to
@@ -579,6 +595,7 @@ def boot():
     # The MOCK correspondent bank, with rates held still so the sums can be checked.
     launch("correspondent", "correspondent-mock", dict(PORT=str(P["correspondent"]), MOCK_FX_FIXED="true",
                                                        MOCK_RESULT_SECONDS="2", MOCK_RECEIVED_DIR=RECEIVED,
+                                                       MOCK_STATE_DIR=MOCK_STATE,
                                                        CORRESPONDENT_TOKEN=CORRESPONDENT_TOKEN,
                                                        TLS_CERT=os.path.join(CERTS, "correspondent-mock.crt"),
                                                        TLS_KEY=os.path.join(CERTS, "correspondent-mock.key")))
@@ -1828,6 +1845,33 @@ def correspondent_tests(R, I, outbox):
     check("the nostro needs the token (401)", req(P["correspondent"], "GET", "/nostro")[0] == 401)
     s, _, page, _ = req(P["correspondent"], "GET", "/")
     check("the mock's page says it's a MOCK, with the balances", s == 200 and "MOCK" in page and "JPY" in page)
+
+    start("Correspondent: a restart forgets nothing")
+    files_before = re.search(r"(\d+) file\(s\) received", page)
+    nos = req(P["correspondent"], "GET", "/nostro", headers=corr)[1]
+    restart("correspondent")
+    check("the mock starts again", wait_up(P["correspondent"]))
+    s, nos2, _, _ = req(P["correspondent"], "GET", "/nostro", headers=corr)
+    check("... with the same nostro accounts, entries and all", s == 200 and nos2 == nos,
+          f"{s} {str(nos2)[:200]}")
+    s, _, page2, _ = req(P["correspondent"], "GET", "/")
+    files_after = re.search(r"(\d+) file\(s\) received", page2)
+    check("... and the same files", files_before and files_after and files_before[1] == files_after[1]
+          and int(files_after[1]) > 0, f"{files_before and files_before[0]} / {files_after and files_after[0]}")
+    if batch:
+        fid = batch[0]["correspondent_file_id"]
+        s, found, _, _ = req(P["correspondent"], "GET",
+                             "/files?name=" + urllib.parse.quote(batch[0]["file_name"]), headers=corr)
+        check("... a file it took before is still found by name, with its id",
+              s == 200 and found["file_id"] == fid, f"{s} {found}")
+        s, res, _, _ = req(P["correspondent"], "GET", f"/files/{fid}/results", headers=corr)
+        check("... and still answered: done, its payment completed",
+              s == 200 and res["status"] == "done" and [p["completed"] for p in res["payments"]] == [True],
+              f"{s} {str(res)[:200]}")
+    state = open(os.path.join(MOCK_STATE, "state.json"), encoding="utf-8").read()
+    check("what it keeps holds no account numbers", not [p for p in PLAIN if p in state],
+          str([p for p in PLAIN if p in state]))
+    check("... and no temporary file is left", not os.path.exists(os.path.join(MOCK_STATE, "state.json.tmp")))
 
     start("Correspondent: booked at its rate, and reconciled")
     ok = got_ok = None
