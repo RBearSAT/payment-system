@@ -73,13 +73,27 @@ pub struct InstructionPages {
     pub from_label: &'static str,
     pub to_label: &'static str,
     pub reference_placeholder: &'static str,
-    /// Which account families the From and To pickers offer.
-    pub from_families: &'static [AccountFamily],
-    pub to_families: &'static [AccountFamily],
+    /// Which (active) accounts the From and To pickers offer.
+    pub from: fn(&Account) -> bool,
+    pub to: fn(&Account) -> bool,
 }
 
-/// The pickers of most kinds: the Bank's own accounts and external ones on either side.
-pub const BANK_AND_EXTERNAL: &[AccountFamily] = &[AccountFamily::Bank, AccountFamily::External];
+/// Both pickers of most kinds: the Bank's own accounts and external ones, except cards.
+/// A card never pays, and is only paid as a bill: the Bank's own from Bill payments, any
+/// other added under Bills.
+pub fn bank_or_external(a: &Account) -> bool {
+    matches!(a.family(), AccountFamily::Bank | AccountFamily::External) && !a.kind.is_card()
+}
+
+/// What Bill payments pays from: the Bank's own deposit accounts.
+pub fn pays_bills(a: &Account) -> bool {
+    a.kind == AccountKind::Deposit
+}
+
+/// What Bill payments pays: bills (BIL-), and the Bank's own credit cards.
+pub fn is_a_bill(a: &Account) -> bool {
+    matches!(a.kind, AccountKind::Biller | AccountKind::CreditCard)
+}
 
 impl InstructionPages {
     /// More than one kind: the list says which each one is.
@@ -291,10 +305,10 @@ async fn list_page(
         .iter()
         .map(|a| (a.account_ref.as_str(), a))
         .collect();
-    let choices = |families: &[AccountFamily]| {
+    let choices = |offered: fn(&Account) -> bool| {
         accounts
             .iter()
-            .filter(|a| a.status == AccountStatus::Active && families.contains(&a.family()))
+            .filter(|a| a.status == AccountStatus::Active && offered(a))
             .map(|a| Choice {
                 account_ref: a.account_ref.clone(),
                 label: a.short_label(),
@@ -320,8 +334,8 @@ async fn list_page(
         notice,
         form,
         form_error,
-        from_choices: choices(pages.from_families),
-        to_choices: choices(pages.to_families),
+        from_choices: choices(pages.from),
+        to_choices: choices(pages.to),
     })?;
     Ok((status, page).into_response())
 }

@@ -57,7 +57,6 @@ CERTS = ""   # certgen output, set in main()
 # Card expiry dates are relative to today (the Broker checks against the UTC date).
 TODAY = datetime.datetime.now(datetime.timezone.utc).date()
 FAR = TODAY.year + 4
-LAST_MONTH = (TODAY.year, TODAY.month - 1) if TODAY.month > 1 else (TODAY.year - 1, 12)
 P = dict(broker=18181, money=13100, instructions=13101, accounts=13103,
          settlement=13104, wrongkey=13105, othercak=13106, tlsapp=13107, tlshub=13108, bank=13109,
          identity=13110, identity2=13111, noident=13112, external=13113, disbursements=13114,
@@ -619,14 +618,6 @@ def mask(n):
     return "X" * len(n) if len(n) <= 4 else "X" * (len(n) - 4) + n[-4:]
 
 
-def luhn_ok(n):
-    total = 0
-    for i, c in enumerate(reversed(n)):
-        d = int(c) * (2 if i % 2 else 1)
-        total += d - 9 if d > 9 else d
-    return total % 10 == 0
-
-
 def accounts_tests():
     A = {}
     start("Accounts: the Bank's own (ACC-)")
@@ -717,19 +708,11 @@ def accounts_tests():
     m = A["Maple Ltd"]
     check("wire: scheme wire, country and BIC kept", m and m["details"]["scheme"] == "wire"
           and m["details"]["country"] == "CA" and m["details"]["bic"] == "ROYCCAT2", str(m))
-    cards = [("Maria Visa", "4242 4242 4242 4242", 12, FAR, "USD", "visa"),
-             ("Wei Mastercard", "5555555555554444", 6, FAR, "EUR", "mastercard"),
-             ("Amy Amex", "378282246310005", 1, FAR, "USD", "amex"),
-             ("Dan Discover", "6011111111111117", TODAY.month, TODAY.year, "USD", "discover"),
-             ("Mia Mc2", "2223003122003222", 3, FAR, "GBP", "mastercard")]
-    for name, num, mo, y, cur, brand in cards:
-        A[name] = ok_open(f"card {brand} {len(num.replace(' ', ''))}-digit exp {mo:02d}/{y}", name,
-                          {"kind": "card", "card_number": num, "exp_month": mo, "exp_year": y}, cur,
-                          expect_mask=mask(num))
-        PLAIN.add(num.replace(" ", ""))
-        if A[name]:
-            check(f"card {name}: brand {brand}", A[name]["details"]["card_brand"] == brand)
-    check("card expiring this month is accepted", A["Dan Discover"] is not None)
+    # Cards are bills: a card issued elsewhere is added under Bills, never as an EXT- account.
+    for num in ("4242 4242 4242 4242", "378282246310005", BANK_BIN + "00000014", "4242424242424241"):
+        refused(f"an external card ({num[:4]}…): it's a bill now", "X",
+                {"kind": "card", "card_number": num, "exp_month": 12, "exp_year": FAR}, "USD",
+                contains="add it under Bills", secret=num.replace(" ", ""))
 
     start("Accounts: external refusals")
     refused("bad routing checksum", "X", {"kind": "us_bank", "routing_number": "021000022",
@@ -764,38 +747,20 @@ def accounts_tests():
                                            "account_number": "0001234568"}, "GBP", contains="wire")
     refused("a wire account in a SEPA country", "X", {"kind": "other_bank", "country": "DE", "bic": "COBADEFF",
                                                       "account_number": "0001234568"}, "CAD")
-    refused("valid card not on the test list", "X", {"kind": "card", "card_number": "4000000000000077",
-                                                     "exp_month": 12, "exp_year": FAR}, "USD",
-            contains="test card", secret="4000000000000077")
-    refused("a card the Bank issued (that's an ACC- account)", "X",
-            {"kind": "card", "card_number": BANK_BIN + "00000014", "exp_month": 12, "exp_year": FAR}, "USD",
-            contains="this Bank issued", secret=BANK_BIN + "00000014")
-    refused("card failing Luhn", "X", {"kind": "card", "card_number": "4242424242424241", "exp_month": 12,
-                                       "exp_year": FAR}, "USD", secret="4242424242424241")
-    refused("card expired last month", "X", {"kind": "card", "card_number": "4111111111111111",
-                                             "exp_month": LAST_MONTH[1], "exp_year": LAST_MONTH[0]}, "USD",
-            contains="expired")
-    refused("card expiry month 13", "X", {"kind": "card", "card_number": "4111111111111111", "exp_month": 13,
-                                          "exp_year": FAR}, "USD")
-    refused("card expiry year of 2 digits", "X", {"kind": "card", "card_number": "4111111111111111",
-                                                  "exp_month": 1, "exp_year": 30}, "USD")
-    refused("card without a currency", "X", {"kind": "card", "card_number": "4111111111111111",
-                                             "exp_month": 1, "exp_year": FAR})
-    s, js, _, _ = open_ext("Lower Case", {"kind": "card", "card_number": "4012888888881881", "exp_month": 1,
-                                          "exp_year": FAR}, " usd ")
-    check("lowercase currency is normalised to USD", s == 201 and js["currency"] == "USD")
-    PLAIN.add("4012888888881881")
-    refused("currency of 4 letters", "X", {"kind": "card", "card_number": "6011000990139424", "exp_month": 1,
-                                           "exp_year": FAR}, "USDX")
+    s, js, _, _ = open_ext("Lower Case", {"kind": "other_bank", "country": "CA", "bic": "ROYCCAT2",
+                                          "account_number": "0004012888"}, " cad ")
+    check("lowercase currency is normalised to CAD", s == 201 and js["currency"] == "CAD", f"{s} {js}")
+    PLAIN.add("0004012888")
+    refused("currency of 4 letters", "X", {"kind": "other_bank", "country": "CA", "bic": "ROYCCAT2",
+                                           "account_number": "0006011000"}, "CADX")
     refused("unknown kind", "X", {"kind": "crypto", "wallet": "abc"})
     refused("a Bank kind as an external account", "X", {"kind": "deposit", "account_type": "checking"})
     refused("empty holder name", "", {"kind": "uk_bank", "sort_code": "123456", "account_number": "12345678"})
     refused("blank holder name", "   ", {"kind": "uk_bank", "sort_code": "123456", "account_number": "12345678"})
     s, _, text, _ = broker("POST", "/v1/external-accounts",
-                           raw=('{"name":"X","currency":"USD","details":{"kind":"card",'
-                                '"card_number":4111111111111111,"exp_month":1,'
-                                f'"exp_year":{FAR}}}}}').encode())
-    check("refuse card number sent as a JSON number, without echoing it (400)",
+                           raw=('{"name":"X","details":{"kind":"us_bank","routing_number":"021000021",'
+                                '"account_number":4111111111111111,"account_type":"checking"}}').encode())
+    check("refuse an account number sent as a JSON number, without echoing it (400)",
           s == 400 and "4111111111111111" not in text, text[:160])
     s, _, text, _ = broker("POST", "/v1/external-accounts", raw=b'{not json')
     check("refuse malformed JSON (400)", s == 400, text[:120])
@@ -894,7 +859,7 @@ def accounts_tests():
         check(f"refuse {label} ({status})", s == status and (not contains or contains.lower() in text.lower())
               and number not in text, f"{s} {text[:160]}")
     bill_refused("a bill with a biller that isn't in the directory", 999999, "G4", contains="isn't in the directory")
-    bill_refused("a customer number of 16 characters", cp["id"], "A" * 16)
+    bill_refused("a customer number of 23 characters", cp["id"], "A" * 23)
     bill_refused("a customer number with no letters or digits", cp["id"], "-#-")
     bill_refused("the same bill twice (dashes, lowercase)", cp["id"], "Cp-12345678",
                  status=409, contains=A["City Power"]["account_ref"])
@@ -922,9 +887,6 @@ def accounts_tests():
     check("same US number at a different bank is allowed", s == 201)
     s, _, text, _ = open_ext("Dup IBAN", {"kind": "eu_bank", "iban": "de89370400440532013000"})
     check("same IBAN in lowercase without spaces refused (409)", s == 409, text[:120])
-    s, _, text, _ = open_ext("Dup card", {"kind": "card", "card_number": "4242-4242-4242-4242",
-                                          "exp_month": 1, "exp_year": FAR + 1}, "EUR")
-    check("same card with dashes and another expiry refused (409)", s == 409, text[:120])
     s, _, text, _ = open_ext("Dup UK", {"kind": "uk_bank", "sort_code": "123456", "account_number": "31415926"})
     check("same UK sort code + number refused (409)", s == 409, text[:120])
     s, _, text, _ = open_ext("Dup wire", {"kind": "other_bank", "country": "CA", "bic": "ROYCCAT2",
@@ -994,23 +956,18 @@ def instruction_tests(A):
     I = {}
     cases = [
         ("book", "payment", 5000, "USD", "Jane Doe", "Sam Saver"),
-        ("book", "transfer", 25000, "USD", "Carla Card", "Jane Doe"),
+        ("book", "bill_payment", 25000, "USD", "Jane Doe", "Carla Card"),
         ("ach", "payment", 12550, "USD", "Jane Doe", "Acme Supplies"),
         ("ach", "transfer", 9_999_999_999, "USD", "Acme Supplies", "Sam Saver"),
         ("ach", "disbursement", 31415, "USD", "Jane Doe", "Sid Savings"),
         ("ach", "transfer", 27182, "USD", "Sid Savings", "Jane Doe"),
         ("ach", "bill_payment", 4200, "USD", "Jane Doe", "City Power"),
-        ("ach", "bill_payment", 1999, "USD", "Carla Card", "City Power"),
         ("check", "bill_payment", 6050, "USD", "Jane Doe", "Water Co"),
         ("bacs", "payment", 250000, "GBP", "Jane Doe", "Thames Lettings"),
         ("bacs", "disbursement", 2_000_000_000, "GBP", "Sam Saver", "Oliver Smith"),
         ("sepa", "transfer", 123456, "EUR", "Jane Doe", "Jürgen Müller"),
         ("sepa", "payment", 99_999_999_999, "EUR", "Sam Saver", "España SL"),
         ("sepa", "payment", 777, "EUR", "Jane Doe", "Café Lumière"),
-        ("card", "payment", 4999, "USD", "Maria Visa", "Jane Doe"),
-        ("card", "disbursement", 1000, "USD", "Jane Doe", "Wei Mastercard"),
-        ("card", "payment", 2500, "GBP", "Mia Mc2", "Carla Card"),
-        ("card", "payment", 900, "USD", "Amy Amex", "Sam Saver"),
     ]
     for rail, kind, amt, cur, d, c in cases:
         # Payments abroad are quoted first; the quote fixes the rate.
@@ -1041,7 +998,15 @@ def instruction_tests(A):
 
     bad("two outside accounts (EXT -> EXT)", "payment", 100, "USD", R["Pat Payee"], R["Acme Supplies"],
         "one side must be one of its own")
-    bad("two outside cards (EXT -> EXT)", "payment", 100, "USD", R["Maria Visa"], R["Amy Amex"], "ACC-")
+    # Cards are bills: only ever paid, and the Bank's own only from Bill payments, by book.
+    bad("a card paying anything (the Bank's card -> a deposit)", "transfer", 100, "USD", R["Carla Card"],
+        R["Jane Doe"], "only ever paid")
+    bad("the Bank's card paying a bill", "bill_payment", 100, "USD", R["Carla Card"], R["City Power"],
+        "only ever paid")
+    bad("a transfer to the Bank's card (it's a bill payment)", "transfer", 100, "USD", R["Jane Doe"],
+        R["Carla Card"], "pay it with a bill payment")
+    bad("the Bank's card paid from another bank, by ACH", "bill_payment", 100, "USD", R["Pat Payee"],
+        R["Carla Card"], "one of your deposit accounts")
     bad("from a foreign account (UK -> ACC)", "payment", 100, "GBP", R["Oliver Smith"], R["Jane Doe"],
         "only receive")
     bad("from a foreign account (EU -> ACC)", "transfer", 100, "EUR", R["Café Lumière"], R["Jane Doe"],
@@ -1052,19 +1017,16 @@ def instruction_tests(A):
     bad("a payment to a biller (it's a bill payment)", "payment", 100, "USD", R["Jane Doe"], R["City Power"],
         "bill payment")
     bad("a bill payment to someone who isn't a biller", "bill_payment", 100, "USD", R["Jane Doe"],
-        R["Acme Supplies"], "must go to a biller")
+        R["Acme Supplies"], "must go to a bill")
     bad("a bill paid from an outside account", "bill_payment", 100, "USD", R["Pat Payee"], R["City Power"],
         "Bank's own")
     bad("a book transfer in EUR", "transfer", 100, "EUR", R["Jane Doe"], R["Sam Saver"], "USD")
     bad("ACH in EUR", "payment", 100, "EUR", R["Jane Doe"], R["Acme Supplies"], "USD")
     bad("Bacs in USD (the UK account holds GBP)", "payment", 100, "USD", R["Jane Doe"], R["Oliver Smith"], "GBP")
     bad("SEPA in GBP", "payment", 100, "GBP", R["Jane Doe"], R["Café Lumière"], "EUR")
-    bad("a card payment the Bank account doesn't hold the currency of", "payment", 100, "EUR", R["Maria Visa"],
-        R["Jane Doe"], "USD")
     bad("ACH over its limit", "payment", 10_000_000_000, "USD", R["Jane Doe"], R["Acme Supplies"], "ACH")
     bad("Bacs over its limit", "payment", 2_000_000_001, "GBP", R["Jane Doe"], R["Thames Lettings"], "Bacs")
     bad("SEPA over its limit", "payment", 100_000_000_000, "EUR", R["Jane Doe"], R["Belgique SA"], "SEPA")
-    bad("card over the system limit", "payment", 1_000_000_000_000, "USD", R["Maria Visa"], R["Jane Doe"])
     bad("zero amount", "payment", 0, "USD", R["Jane Doe"], R["Acme Supplies"], "greater than zero")
     bad("negative amount", "payment", -5, "USD", R["Jane Doe"], R["Acme Supplies"])
     bad("same account both sides", "payment", 100, "USD", R["Jane Doe"], R["Jane Doe"], "different")
@@ -1335,6 +1297,19 @@ def biller_switch_tests(R):
     check("no new bills with a retired biller (400)", s == 400 and "isn't in the directory" in text, f"{s} {text[:120]}")
     s, _, text, _ = instr("bill_payment", 100, "USD", R["Jane Doe"], bill["account_ref"], "after retiring")
     check("... nor payments of the old ones (400)", s == 400 and "retired" in text, f"{s} {text[:120]}")
+
+    start("Bills: a card issued elsewhere")
+    issuer = B["Erstwhile Cards"]
+    s, card_bill, text, _ = open_bill(issuer["id"], "4242 4242 4242 4242", nickname="My Visa")
+    PLAIN.add("4242424242424242")
+    check("a card from another bank is a bill: its issuer the biller, the card number masked",
+          s == 201 and card_bill["details"]["number_masked"].endswith("4242")
+          and "4242424242424242" not in text, f"{s} {text[:160]}")
+    s, js, text, _ = instr("bill_payment", 3500, "USD", R["Jane Doe"], card_bill["account_ref"], "visa bill")
+    check("... paid from Bill payments like any bill (by check, until the issuer has bank details)",
+          s == 201 and js["rail"] == "check", f"{s} {text[:160]}")
+    if s == 201:
+        set_status(js["id"], "cancelled")
 
 
 def book_payee_tests(R):
@@ -1733,19 +1708,24 @@ def settlement_api_tests(R):
     check("claim without token (401)", s == 401)
     s, _, _, _ = broker("POST", "/settlement/batches", {"rail": "ach"})
     check("claim with the web apps' token (403)", s == 403)
-    instr("payment", 55, "USD", R["Amy Amex"], R["Jane Doe"], "pending-count")
+    # A check-only biller of its own: nothing else is waiting on the check rail by now.
+    s, sb, _, _ = add_biller("Settlement Api Co", "other", addr("1 Api Way", "Boise", "ID", "83702"))
+    s, api_bill, _, _ = open_bill(sb["id"], "SETTLEAPI42")
+    PLAIN.add("SETTLEAPI42")
+    api = api_bill["account_ref"]
+    instr("bill_payment", 55, "USD", R["Jane Doe"], api, "pending-count")
     s, js, text, _ = broker("GET", "/settlement", auth=True)
     check("right token (200), with key id and pending counts",
           s == 200 and re.fullmatch(r"[0-9a-f]{16}", js["seal_key_id"])
-          and {"rail": "card", "count": 1} in js["pending"], text[:200])
+          and {"rail": "check", "count": 1} in js["pending"], text[:200])
     set_status([i for i in broker("GET", "/v1/transactions?status=pending")[1] if i["reference"] == "pending-count"][0]["id"],
                "cancelled")
 
     start("Settlement API: batch rules")
-    # Isolated card instructions, claimed directly through the API.
-    s, a, _, _ = instr("payment", 101, "USD", R["Amy Amex"], R["Jane Doe"], "api-1")
-    s, b, _, _ = instr("payment", 102, "USD", R["Amy Amex"], R["Sam Saver"], "api-2")
-    s, js, text, _ = broker("POST", "/settlement/batches", {"rail": "card", "limit": 1}, auth=True)
+    # Isolated checks, claimed directly through the API.
+    s, a, _, _ = instr("bill_payment", 101, "USD", R["Jane Doe"], api, "api-1")
+    s, b, _, _ = instr("bill_payment", 102, "USD", R["Sam Saver"], api, "api-2")
+    s, js, text, _ = broker("POST", "/settlement/batches", {"rail": "check", "limit": 1}, auth=True)
     batch = js["batch"]
     check("claim with limit 1 takes one instruction (the oldest), 201", s == 201 and batch["instruction_count"] == 1
           and len(js["items"]) == 1 and js["items"][0]["instruction"]["id"] == a["id"],
@@ -1763,16 +1743,16 @@ def settlement_api_tests(R):
     check("cancel a submitted instruction refused (409)", s == 409, text[:160])
     bid = batch["id"]
     s, _, text, _ = broker("POST", f"/settlement/batches/{bid}/written",
-                           {"file_name": "card-x.csv", "file_sha256": "nothex"}, auth=True)
+                           {"file_name": "check-x.csv", "file_sha256": "nothex"}, auth=True)
     check("written with a bad hash refused (400)", s == 400, text[:120])
     s, _, text, _ = broker("POST", f"/settlement/batches/{bid}/written",
                            {"file_name": "../etc/passwd", "file_sha256": "a" * 64}, auth=True)
     check("written with a path in the file name refused (400)", s == 400, text[:120])
     s, js, text, _ = broker("POST", f"/settlement/batches/{bid}/written",
-                            {"file_name": "card-api.csv", "file_sha256": "a" * 64}, auth=True)
+                            {"file_name": "check-api.csv", "file_sha256": "a" * 64}, auth=True)
     check("written", s == 200 and js["status"] == "written", text[:120])
     s, _, _, _ = broker("POST", f"/settlement/batches/{bid}/written",
-                        {"file_name": "card-api.csv", "file_sha256": "a" * 64}, auth=True)
+                        {"file_name": "check-api.csv", "file_sha256": "a" * 64}, auth=True)
     check("written twice refused (409)", s == 409)
     s, _, _, _ = broker("POST", f"/settlement/batches/{bid}/release", {"error": "late"}, auth=True)
     check("release after written refused (409)", s == 409)
@@ -1785,7 +1765,7 @@ def settlement_api_tests(R):
     s, _, _, _ = set_status(claimed_id, "failed")
     check("completed -> failed refused (409)", s == 409)
     # The other one: claim and release.
-    s, js, _, _ = broker("POST", "/settlement/batches", {"rail": "card", "limit": 1}, auth=True)
+    s, js, _, _ = broker("POST", "/settlement/batches", {"rail": "check", "limit": 1}, auth=True)
     other = js["items"][0]["instruction"]["id"]
     bid2 = js["batch"]["id"]
     s, js, _, _ = broker("POST", f"/settlement/batches/{bid2}/release", {"error": "test release"}, auth=True)
@@ -1800,6 +1780,9 @@ def settlement_api_tests(R):
     check("unknown batch (404)", s == 404)
     s, _, _, _ = broker("POST", "/settlement/batches", {"rail": "swift"}, auth=True)
     check("unknown rail (400)", s == 400)
+    s, _, text, _ = broker("POST", "/settlement/batches", {"rail": "card"}, auth=True)
+    check("the card rail has no file any more: cards are bills (400)",
+          s == 400 and "cards are bills" in text, f"{s} {text[:120]}")
     s, _, _, _ = set_status(other, "cancelled")
     check("released instruction can be cancelled", s == 200)
 
@@ -1855,17 +1838,53 @@ def verify_nacha(text, entries):
     for l in det:
         if (sum(int(c) * w for c, w in zip(l[3:11], [3, 7, 1] * 3)) + int(l[11])) % 10:
             problems.append("bad routing check digit in an entry")
-    bh = [l for l in lines if l[0] == "5"]
-    bc = [l for l in lines if l[0] == "8"]
-    if len(bh) != 1 or len(bc) != 1:
-        problems.append("expected one batch")
+    # Batches: a PPD one (class 200), then a CIE one for bill payments (class 220, credits
+    # only), each with its own control record that adds up.
+    batches, cur = [], None
+    for l in lines:
+        if l[0] == "5":
+            cur = {"head": l, "det": []}
+        elif l[0] == "6" and cur is not None:
+            cur["det"].append(l)
+        elif l[0] == "8" and cur is not None:
+            cur["control"] = l
+            batches.append(cur)
+            cur = None
+    if int(fc[1:7]) != len(batches):
+        problems.append("batch count wrong")
+    if [b["head"][50:53] for b in batches] not in (["PPD"], ["CIE"], ["PPD", "CIE"]):
+        problems.append(f"unexpected batches {[b['head'][50:53] for b in batches]}")
+    for n, b in enumerate(batches, 1):
+        h, c, sec = b["head"], b["control"], b["head"][50:53]
+        want_class = "220" if sec == "CIE" else "200"
+        if h[1:4] != want_class or c[1:4] != want_class:
+            problems.append(f"{sec} batch isn't service class {want_class}")
+        if int(h[87:94]) != n or int(c[87:94]) != n:
+            problems.append(f"{sec} batch numbered wrong")
+        d = sum(int(l[29:39]) for l in b["det"] if l[1:3] in ("27", "37"))
+        cr = sum(int(l[29:39]) for l in b["det"] if l[1:3] in ("22", "32"))
+        if sec == "CIE" and d:
+            problems.append("a debit in the CIE batch")
+        if (int(c[4:10]) != len(b["det"]) or int(c[10:20]) != sum(int(l[3:11]) for l in b["det"]) % 10**10
+                or int(c[20:32]) != d or int(c[32:44]) != cr):
+            problems.append(f"{sec} batch control doesn't add up")
     return problems, debit
 
 
 def nacha_entries(text):
-    """The entry detail records: (code, routing, account number, amount, individual id, name)."""
-    return [(l[1:3], l[3:12], l[12:29].strip(), int(l[29:39]), l[39:54].strip(), l[54:76].strip())
-            for l in text.split("\n") if l[:1] == "6"]
+    """The entry detail records: (code, routing, account number, amount, individual id, name,
+    SEC code). A CIE entry has the name first (15) and the ID after it (22)."""
+    out, sec = [], ""
+    for l in text.split("\n"):
+        if l[:1] == "5":
+            sec = l[50:53]
+        elif l[:1] == "6":
+            if sec == "CIE":
+                ident, name = l[54:76].strip(), l[39:54].strip()
+            else:
+                ident, name = l[39:54].strip(), l[54:76].strip()
+            out.append((l[1:3], l[3:12], l[12:29].strip(), int(l[29:39]), ident, name, sec))
+    return out
 
 
 def settlement_file_tests(R, I, outbox):
@@ -1917,12 +1936,13 @@ def settlement_file_tests(R, I, outbox):
           str({e[0] for e in entries}))
     bills = [e for e in entries if e[4] == "CP12345678"]
     check("NACHA: a bill payment credits the biller's bank account, with the customer number as the ID",
-          len(bills) == 2 and all(e[0] == "22" and e[1] == "021000021" and e[2] == "7770001112" for e in bills),
+          len(bills) == 1 and all(e[0] == "22" and e[1] == "021000021" and e[2] == "7770001112" for e in bills),
           str(bills))
-    card_debit = [e for e in ours if e[2].startswith(BANK_BIN)]
-    check("NACHA: the Bank's credit card pays a bill as a checking debit (27)",
-          len(card_debit) == 1 and card_debit[0][0] == "27" and card_debit[0][3] == 1999
-          and luhn_ok(card_debit[0][2]), str(card_debit))
+    check("NACHA: bill payments credit the biller in a CIE batch of their own, with the payer's name",
+          bills and all(e[6] == "CIE" and e[5] for e in bills)
+          and all(e[6] == "PPD" for e in entries if e not in bills), str([(e[0], e[6]) for e in entries]))
+    check("NACHA: no card in it: the Bank's own cards are paid by book, never by ACH",
+          not any(e[2].startswith(BANK_BIN) for e in entries), str([e[2][:8] for e in entries]))
     path2, text2 = outbox_file(outbox, "ach", ach_batch2)
     check("NACHA: second file has the skipped one", text2 and verify_nacha(text2, 1)[0] == [] and "8642097531" in text2)
     if os.name != "nt":
@@ -1972,29 +1992,6 @@ def settlement_file_tests(R, I, outbox):
     except ET.ParseError as e:
         check("SEPA: parses as XML", False, str(e))
 
-    s, q = write_file("card")
-    path, text = outbox_file(outbox, "card", int(q["written"]))
-    rows = list(csv.DictReader(io.StringIO(text)))
-    check("Card: one CSV row per instruction", len(rows) == len(I["card"]), f"{len(rows)} rows")
-    acts = {(r["debtor_type"], r["debtor_action"], r["creditor_type"], r["creditor_action"]) for r in rows}
-    check("Card: actions for card->deposit, deposit->card and card->the Bank's card",
-          {("card", "charge", "deposit", "credit"), ("deposit", "debit", "card", "credit"),
-           ("card", "charge", "credit_card", "credit")} <= acts, str(acts))
-    check("Card: decrypted card numbers and expiries present",
-          any(r["debtor_card_number"] == "4242424242424242" and r["debtor_card_expiry"] == f"12/{FAR}" for r in rows))
-    carla = [r for r in rows if r["creditor_ref"] == R["Carla Card"]]
-    good = (len(carla) == 1 and carla[0]["creditor_card_number"].startswith(BANK_BIN)
-            and luhn_ok(carla[0]["creditor_card_number"])
-            and carla[0]["creditor_card_expiry"] == f"{TODAY.month:02d}/{TODAY.year + 4}")
-    check("Card: the Bank's own card, with its issued number and expiry", good, str(carla)[:200])
-    check("Card: its number is random, not the BIN's first", len(carla) == 1
-          and carla[0]["creditor_card_number"][8:15] != "0000001")
-    for r in rows:
-        for side in ("debtor", "creditor"):
-            if r[f"{side}_type"] in ("deposit", "credit_card"):
-                PLAIN.add(r[f"{side}_card_number"] or r[f"{side}_account_number"])
-    PLAIN.discard("")
-
     s, q = write_file("check")
     path, text = outbox_file(outbox, "check", int(q["written"])) if "written" in q else (None, "")
     rows = list(csv.DictReader(io.StringIO(text or "")))
@@ -2021,42 +2018,46 @@ def settlement_file_tests(R, I, outbox):
           f"{s} {loc} {ins.get('status')}")
 
     start("Settlement app: CSV formula injection")
-    s, evil, _, _ = open_ext("=HYPERLINK(\"http://x\")", {"kind": "card", "card_number": "4000056655665556",
-                                                           "exp_month": 1, "exp_year": FAR}, "USD")
-    PLAIN.add("4000056655665556")
-    s, js, _, _ = instr("payment", 50, "USD", evil["account_ref"], R["Jane Doe"], "+cmd|' /C calc'!A0")
-    s, q = write_file("card")
-    path, text = outbox_file(outbox, "card", int(q["written"]))
-    row = list(csv.DictReader(io.StringIO(text)))[0]
-    check("cells starting with = or + are neutralised",
-          not row["debtor_name"].startswith("=") and not row["reference"].startswith("+"),
-          f"{row['debtor_name']!r} {row['reference']!r}")
+    # The check file is the CSV one: a biller's name (anyone may add one) and the payer's
+    # reference are free text in it.
+    def check_rows(*ids):
+        s, q = write_file("check")
+        path, text = outbox_file(outbox, "check", int(q["written"])) if "written" in q else (None, "")
+        rows = {r["check_number"]: r for r in csv.DictReader(io.StringIO(text or ""))}
+        return [rows.get(str(i), {}) for i in ids]
 
-    # The less obvious ways in: a leading tab, leading spaces, a full-width "=".
+    s, evil, text, _ = add_biller("=HYPERLINK(\"http://x\")", "other", addr("1 Formula St"))
+    check("a biller may be named like a formula", s == 201, f"{s} {text[:120]}")
+    s, evil_bill, _, _ = open_bill(evil["id"], "EVILFORMULA1")
+    PLAIN.add("EVILFORMULA1")
+    s, js, _, _ = instr("bill_payment", 50, "USD", R["Jane Doe"], evil_bill["account_ref"], "+cmd|' /C calc'!A0")
+    row, = check_rows(js["id"])
+    check("cells starting with = or + are neutralised",
+          row.get("payee_name", "").startswith("'=") and row.get("reference", "").startswith("'+"),
+          f"{row.get('payee_name')!r} {row.get('reference')!r}")
+
+    # The less obvious ways in: leading spaces, a full-width "=" or "@", a leading minus.
     def neutral(cell):
         return cell.startswith("'") or not (cell[:1].isspace() or cell.lstrip()[:1] in "=+-@＝＋－＠")
-    s, sly, _, _ = open_ext("\t=1+1", {"kind": "card", "card_number": "5200828282828210",
-                                       "exp_month": 1, "exp_year": FAR}, "USD")
-    PLAIN.add("5200828282828210")
-    if check("an account named with a leading tab opens", s == 201, f"{s} {sly}"):
-        for ref in ("  @SUM(A1)", "＝SUM(A1)"):
-            instr("payment", 51, "USD", sly["account_ref"], R["Jane Doe"], ref)
-        s, q = write_file("card")
-        path, text = outbox_file(outbox, "card", int(q["written"]))
-        rows = list(csv.DictReader(io.StringIO(text)))
-        check("leading tabs, spaces and full-width signs are neutralised too",
-              len(rows) == 2 and all(neutral(r["debtor_name"]) and neutral(r["reference"]) for r in rows),
-              str([(r["debtor_name"], r["reference"]) for r in rows]))
+    s, sly, _, _ = add_biller("－1+1 Services", "other", addr("2 Formula St"))
+    s, sly_bill, _, _ = open_bill(sly["id"], "SLYFORMULA2")
+    PLAIN.add("SLYFORMULA2")
+    ids = [instr("bill_payment", 51, "USD", R["Jane Doe"], sly_bill["account_ref"], ref)[1]["id"]
+           for ref in ("  @SUM(A1)", "＝SUM(A1)")]
+    rows = check_rows(*ids)
+    check("full-width signs and leading spaces are neutralised too",
+          len(rows) == 2 and all(r and neutral(r["payee_name"]) and neutral(r["reference"]) for r in rows),
+          str([(r.get("payee_name"), r.get("reference")) for r in rows]))
 
     start("Settlement app: tampered and mismatched keys")
     # Copy one account's sealed number onto another: it must not open (bound to the ref).
-    s, t1, _, _ = open_ext("Tamper Target", {"kind": "card", "card_number": "5105105105105100",
-                                             "exp_month": 1, "exp_year": FAR}, "USD")
-    PLAIN.add("5105105105105100")
+    s, t1, _, _ = open_ext("Tamper Target", {"kind": "us_bank", "routing_number": "021000021",
+                                             "account_number": "5105105105", "account_type": "checking"})
+    PLAIN.add("5105105105")
     psql(f"UPDATE external_accounts SET number_sealed=(SELECT number_sealed FROM external_accounts "
-         f"WHERE account_ref='{R['Maria Visa']}') WHERE account_ref='{t1['account_ref']}'")
-    s, tj, _, _ = instr("payment", 60, "USD", t1["account_ref"], R["Jane Doe"], "tampered")
-    s, q = write_file("card")
+         f"WHERE account_ref='{R['Pat Payee']}') WHERE account_ref='{t1['account_ref']}'")
+    s, tj, _, _ = instr("transfer", 60, "USD", t1["account_ref"], R["Jane Doe"], "tampered")
+    s, q = write_file("ach")
     check("a sealed number moved to another account doesn't open: batch released",
           "failed" in q, str(q))
     if "failed" in q:
@@ -2065,13 +2066,13 @@ def settlement_file_tests(R, I, outbox):
         check("release reason names the account, not the number",
               b["status"] == "released" and t1["account_ref"] in (b["error"] or "")
               and not any(p in (b["error"] or "") for p in PLAIN), b["error"])
-        check("no file left in the outbox for it", outbox_file(outbox, "card", b["id"])[0] is None)
+        check("no file left in the outbox for it", outbox_file(outbox, "ach", b["id"])[0] is None)
     s, ins, _, _ = broker("GET", f"/v1/transactions/{tj['id']}")
     check("its instruction is pending again", ins["status"] == "pending")
     s, _, page, _ = req(P["wrongkey"], "GET", "/")
     check("app with the wrong private key warns on its page",
           "seals account numbers with key" in page and "disabled" in page)
-    s, q = write_file("card", port=P["wrongkey"])
+    s, q = write_file("ach", port=P["wrongkey"])
     check("wrong-key app can't write a file", "written" not in q, str(q))
     s, ins, _, _ = broker("GET", f"/v1/transactions/{tj['id']}")
     check("instruction still pending after the wrong-key attempt", ins["status"] == "pending")
@@ -2104,6 +2105,7 @@ def settlement_file_tests(R, I, outbox):
 MIGRATIONS = os.path.join(REPO, "services", "broker", "migrations")
 FAMILIES_MIGRATION = "20261128000000_account_families.sql"
 BILLERS_MIGRATION = "20261204000000_billers.sql"
+CARDS_MIGRATION = "20261205000000_cards_are_bills.sql"
 
 
 def lpsql(sql, db="legacy"):
@@ -2159,6 +2161,66 @@ def bills_migration_tests():
     row = lpsql("SELECT kind || '|' || status || '|' || coalesce(biller_name, 'none') FROM account_directory "
                 "WHERE account_ref = 'BIL-00000002'", db="prebillers")
     check("... still listed as a closed bill", row == "biller|closed|none", row)
+
+
+def cards_migration_tests():
+    """A database from before cards became bills, with an open and a frozen external card
+    and an instruction still waiting on the card rail: the migration closes the cards and
+    cancels the instruction (it could never be filed now), logging both."""
+    import hashlib
+    start("Migration: cards become bills")
+    db = "precards"
+    psql(f"CREATE DATABASE {db}")
+    files = sorted(f for f in os.listdir(MIGRATIONS) if f.endswith(".sql"))
+    older = files[:files.index(CARDS_MIGRATION)]
+    psql_in(db, stdin="""CREATE TABLE _sqlx_migrations (
+        version BIGINT PRIMARY KEY, description TEXT NOT NULL,
+        installed_on TIMESTAMPTZ NOT NULL DEFAULT now(), success BOOLEAN NOT NULL,
+        checksum BYTEA NOT NULL, execution_time BIGINT NOT NULL);""")
+    for name in older:
+        sql = open(os.path.join(MIGRATIONS, name), "rb").read()
+        psql_in(db, stdin=sql.decode("utf-8"))
+        version, desc = name[:-4].split("_", 1)
+        lpsql(f"INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) "
+              f"VALUES ({version}, '{desc.replace('_', ' ')}', true, "
+              f"'\\x{hashlib.sha384(sql).hexdigest()}', 1)", db=db)
+    seal = "00" * 60
+    fp = lambda n: f"decode(repeat('{n:02x}', 32), 'hex')"
+    lpsql("INSERT INTO account_refs (account_ref, family) VALUES ('EXT-00000001', 'external'), "
+          "('EXT-00000002', 'external'), ('EXT-00000003', 'external')", db=db)
+    for n, status in ((1, "active"), (2, "frozen")):
+        lpsql("INSERT INTO external_accounts (account_ref, name, currency, kind, card_brand, card_exp_month, "
+              "card_exp_year, number_sealed, number_masked, fingerprint, sealed_ref, owner, status) VALUES "
+              f"('EXT-0000000{n}', 'Old Card {n}', 'USD', 'card', 'visa', 12, 2030, decode('{seal}', 'hex'), "
+              f"'XXXX4242', {fp(n)}, 'EXT-0000000{n}', 'rbeartest', '{status}')", db=db)
+    lpsql("INSERT INTO external_accounts (account_ref, name, currency, kind, routing_number, account_type, "
+          "number_sealed, number_masked, fingerprint, sealed_ref, owner) VALUES ('EXT-00000003', 'Old Bank', "
+          f"'USD', 'us_bank', '021000021', 'checking', decode('{seal}', 'hex'), 'XXXX1234', {fp(3)}, "
+          "'EXT-00000003', 'rbeartest')", db=db)
+    for status in ("pending", "cancelled"):
+        lpsql("INSERT INTO payment_instructions (kind, amount_minor, currency, debtor_account, creditor_account, "
+              f"reference, rail, status, submitted_by) VALUES ('payment', 5000, 'USD', 'EXT-00000003', "
+              f"'EXT-00000001', 'old card {status}', 'card', '{status}', 'rbeartest')", db=db)
+    out = broker_migrate(BROKER_DB_PASSWORD, url=ADMIN_URL.replace("/payments?", f"/{db}?"))
+    check("broker migrate runs over a database with open external cards", out.returncode == 0, out.stderr[-300:])
+    rows = lpsql("SELECT string_agg(account_ref || ':' || status, ',' ORDER BY account_ref) FROM external_accounts",
+                 db=db)
+    check("... closes them, open or frozen, and leaves bank accounts as they were",
+          rows == "EXT-00000001:closed,EXT-00000002:closed,EXT-00000003:active", rows)
+    rows = lpsql("SELECT string_agg(reference || ':' || status, ',' ORDER BY id) FROM payment_instructions", db=db)
+    check("... cancels what was waiting on the card rail, and keeps the rest of its history",
+          rows == "old card pending:cancelled,old card cancelled:cancelled", rows)
+    rows = lpsql("SELECT string_agg(action || ' ' || target, ',' ORDER BY id) FROM audit_log "
+                 "WHERE actor = 'migration'", db=db)
+    check("... logging each change",
+          rows == "instruction.status instruction 1,account.status account EXT-00000001,"
+                  "account.status account EXT-00000002", rows)
+    try:
+        lpsql("UPDATE external_accounts SET status = 'active' WHERE account_ref = 'EXT-00000001'", db=db)
+        reopened = True
+    except RuntimeError:
+        reopened = False
+    check("... and an external card can't be open again, even in the database", not reopened)
 
 
 def migration_tests(keys, R):
@@ -2374,7 +2436,7 @@ def access_tests(R):
     check("a payment form sent without a session isn't carried out: back to the page, with a notice",
           s == 303 and loc == "/identity/sign-in?return=/money/instructions&expired=1", f"{s} {loc}")
     check("... nothing was created", psql("SELECT count(*) FROM payment_instructions") == before)
-    s, _, _, loc = req(P["settlement"], "POST", "/files", form={"rail": "card"}, anon=True)
+    s, _, _, loc = req(P["settlement"], "POST", "/files", form={"rail": "ach"}, anon=True)
     check("writing a file without a session isn't done either", to_sign_in(s, loc) and "expired=1" in loc, f"{s} {loc}")
     s, _, page, loc = req(P["noident"], "GET", "/")
     check("a component that can't reach Identity refuses (503), without sending anyone round to sign in",
@@ -2392,7 +2454,7 @@ def access_tests(R):
         h = dict(h, authorization=WEB_AUTH)
         s, _, _, _ = req(P["instructions"], "POST", "/instructions", form=pay, headers=h)
         check(f"{label}: refused (403)", s == 403, str(s))
-    s, _, _, _ = req(P["settlement"], "POST", "/files", form={"rail": "card"},
+    s, _, _, _ = req(P["settlement"], "POST", "/files", form={"rail": "ach"},
                      headers={"sec-fetch-site": "cross-site", "authorization": WEB_AUTH})
     check("a cross-site 'write file' is refused (403)", s == 403)
     after = len(broker("GET", "/v1/transactions?status=pending&limit=200")[1])
@@ -2410,9 +2472,9 @@ def access_tests(R):
     check("following a link from another site still opens the page", s == 200)
 
     start("Bank results in the Settlement app")
-    s, a, _, _ = instr("payment", 333, "USD", R["Amy Amex"], R["Jane Doe"], "bank-result")
-    s, q = write_file("card")
-    check("card file written for the bank-result check", "written" in q, str(q))
+    s, a, _, _ = instr("payment", 333, "USD", R["Jane Doe"], R["Acme Supplies"], "bank-result")
+    s, q = write_file("ach")
+    check("ACH file written for the bank-result check", "written" in q, str(q))
     s, _, page, _ = req(P["instructions"], "GET", "/?status=submitted")
     check("Instructions shows a submitted payment as awaiting the bank, without Complete / Fail",
           s == 200 and "Awaiting the bank" in page and 'value="completed"' not in page
@@ -2888,14 +2950,24 @@ def web_tests(R):
     check("lists outside accounts with masked numbers only",
           s == 200 and "XXXXX6789" in page and R["Acme Supplies"] in page and R["Jane Doe"] not in page
           and not any(p in page for p in PLAIN), str([p for p in PLAIN if p in page]))
-    for kind in ("us_bank", "uk_bank", "eu_bank", "other_bank", "card"):
+    for kind in ("us_bank", "uk_bank", "eu_bank", "other_bank"):
         s, _, page, _ = req(P["external"], "GET", f"/?new={kind}")
         check(f"form for {kind}", s == 200 and f'value="{kind}"' in page)
+    s, _, page, _ = req(P["external"], "GET", "/")
+    check("no card form any more: the page sends cards to Bills",
+          'value="card"' not in page and "?new=card" not in page and "/money/accounts/bills" in page, str(s))
+    s, _, _, loc = req(P["external"], "GET", "/?new=card")
+    check("... and an old link to it goes to the Bills tab", s in (302, 303, 307) and loc.endswith("/bills#open"),
+          f"{s} {loc}")
     s, _, page, _ = req(P["external"], "POST", "/accounts",
-                        form={"kind": "card", "name": "Web Tester", "currency": "USD",
-                              "card_number": "4000000000000077", "exp_month": "12", "exp_year": str(FAR)})
-    check("rejected form doesn't echo the card number, keeps other fields",
-          "4000000000000077" not in page and 'value="Web Tester"' in page and "form-error" in page)
+                        form={"kind": "card", "name": "Web Tester", "card_number": "4000000000000077"})
+    check("a card posted to the old form is refused (400), its number not echoed",
+          s == 400 and "4000000000000077" not in page, str(s))
+    s, _, page, _ = req(P["external"], "POST", "/accounts",
+                        form={"kind": "uk_bank", "name": "Web Tester", "sort_code": "12-34-5",
+                              "account_number": "40000000"})
+    check("rejected form doesn't echo the account number, keeps other fields",
+          "40000000" not in page and 'value="Web Tester"' in page and "form-error" in page)
     s, _, page, _ = req(P["external"], "POST", "/accounts",
                         form={"kind": "us_bank", "name": "Web Tester", "currency": "USD",
                               "routing_number": "021000022", "account_number": "987654321",
@@ -2938,11 +3010,11 @@ def web_tests(R):
     s, _, page, _ = req(P["external"], "GET", "/bills?biller=999999")
     check("... a biller that isn't there says so", s == 200 and "Biller 999999 isn" in page)
     s, _, page, _ = req(P["external"], "POST", "/bills",
-                        form={"biller_id": str(wc["id"]), "nickname": "Web water", "customer_number": "WG7770017777777A"})
+                        form={"biller_id": str(wc["id"]), "nickname": "Web water", "customer_number": "WG7770017777777A0123456"})
     s2, _, page2, _ = req(P["external"], "POST", "/bills",
                           form={"biller_id": str(wc["id"]), "nickname": "Web water", "customer_number": "WG777001"})
     check("a rejected bill doesn't echo the customer number, and keeps the biller and nickname",
-          s == 400 and "WG7770017777777A" not in page and 'value="Web water"' in page and "form-error" in page
+          s == 400 and "WG7770017777777A0123456" not in page and 'value="Web water"' in page and "form-error" in page
           and f'value="{wc["id"]}"' in page, str(s))
     s, _, _, loc = req(P["external"], "POST", "/bills",
                        form={"biller_id": str(wc["id"]), "nickname": "Web water", "customer_number": "WG777001",
@@ -3000,6 +3072,8 @@ def web_tests(R):
     check("Instructions: the pickers list active Bank and outside accounts, not billers",
           R["Jane Doe"] in frm and R["Acme Supplies"] in to and R["Frozen Fred"] not in frm
           and R["Close Me UK"] not in to and R["City Power"] not in to + frm, f"{frm} {to}")
+    check("... nor the Bank's cards: they're only paid, from Bill payments",
+          R["Carla Card"] not in to + frm, f"{frm} {to}")
     check("Instructions page has no full numbers", not any(p in page for p in PLAIN))
     check("... and its list says which kind each one is", "<th>Kind</th>" in page)
     s, _, _, loc = req(P["instructions"], "POST", "/instructions",
@@ -3057,9 +3131,10 @@ def web_tests(R):
         set_status(did, "cancelled")
     s, _, page, _ = req(P["billpay"], "GET", "/")
     frm, to = options(page, "debtor_account"), options(page, "creditor_account")
-    check("Bill payments: pay from the Bank's own accounts, to active billers only",
-          R["Jane Doe"] in frm and R["Carla Card"] in frm and R["Acme Supplies"] not in frm
-          and to and all(r.startswith("BIL-") for r in to) and R["City Power"] in to and R["City Power 2"] not in to,
+    check("Bill payments: pay from the Bank's own deposits (never a card), to active bills and the Bank's cards",
+          R["Jane Doe"] in frm and R["Carla Card"] not in frm and R["Acme Supplies"] not in frm
+          and to and all(r.startswith("BIL-") or (r.startswith("ACC-") and r not in frm) for r in to)
+          and R["City Power"] in to and R["Carla Card"] in to and R["City Power 2"] not in to,
           f"{frm} {to}")
     check("Bill payments page has no full numbers (nor customer numbers)", not any(p in page for p in PLAIN))
     s, _, _, loc = req(P["billpay"], "POST", "/bill-payments",
@@ -3489,7 +3564,7 @@ def leak_tests(outbox):
     check("no service log has one", not [p for p in PLAIN if p in logs], str([p for p in PLAIN if p in logs]))
     files = "".join(open(os.path.join(r, f), encoding="utf-8").read()
                     for r, _, fs in os.walk(outbox) for f in fs)
-    check("the outbox files do have them (the scan works)", "123456789" in files and "4242424242424242" in files)
+    check("the outbox files do have them (the scan works)", "123456789" in files and "5550001" in files)
     check("no temporary files left in the outbox", not any(f.endswith(".tmp") for _, _, fs in os.walk(outbox) for f in fs))
 
 
@@ -3545,6 +3620,7 @@ def main():
         correspondent_tests(R, I, outbox)
         migration_tests(keys, R)
         bills_migration_tests()
+        cards_migration_tests()
         settlement_api_tests(R)
         access_tests(R)
         tls_tests()

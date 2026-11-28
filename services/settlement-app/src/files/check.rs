@@ -8,12 +8,12 @@
 //! the biller knows whose bill it pays. A person prints and posts them, then records
 //! each one's result on the Settlement page.
 //!
-//! Text that could be read as a spreadsheet formula is prefixed with `'` (see `card`).
+//! Text that could be read as a spreadsheet formula is prefixed with `'` (see `csv`).
 
 use chrono::{DateTime, Utc};
 use zeroize::Zeroizing;
 
-use super::{OpenedItem, card::field, decimal_2};
+use super::{OpenedItem, csv::field, decimal_2};
 
 const COLUMNS: [&str; 14] = [
     "batch_id",

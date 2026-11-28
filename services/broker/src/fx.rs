@@ -185,12 +185,9 @@ async fn create_quote(
                 Scope::Own(_) => "an account in the request isn't one of yours".into(),
             }));
         };
-        let rail = account_checks::evaluate(
-            &parties(debtor, creditor, &target, 1, &scope),
-            &accounts,
-            Utc::now().date_naive(),
-        )
-        .map_err(AppError::BadRequest)?;
+        let rail =
+            account_checks::evaluate(&parties(debtor, creditor, &target, 1, &scope), &accounts)
+                .map_err(AppError::BadRequest)?;
         if !is_foreign(rail) {
             return Err(AppError::BadRequest(format!(
                 "{creditor} isn't an account abroad: there's nothing to quote"
@@ -239,7 +236,6 @@ async fn create_quote(
     let rail = account_checks::check(
         &mut tx,
         &parties(debtor, creditor, &target_currency, target_minor, &scope),
-        Utc::now().date_naive(),
     )
     .await?
     .map_err(AppError::BadRequest)?;

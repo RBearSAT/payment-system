@@ -28,7 +28,7 @@ use chrono::{DateTime, Utc};
 use common::{
     accounts::AccountKind,
     billers::MailingAddress,
-    instructions::Instruction,
+    instructions::{Instruction, Rail},
     settlement::{
         Batch, BatchReleased, BatchWritten, CheckPayee, Claim, ClaimRequest, CurrencyTotal,
         MAX_BATCH, Overview, RailCount, ResealItem, ResealList, Resealed, SettlementItem,
@@ -198,10 +198,11 @@ async fn claim(
 ) -> Result<(StatusCode, Json<Claim>), AppError> {
     let req = body(payload)?;
     actor.user()?;
-    if !req.rail.is_filed() {
-        return Err(AppError::BadRequest(
-            "book transfers complete at once: there's no file to write".into(),
-        ));
+    if !Rail::FILED.contains(&req.rail) {
+        return Err(AppError::BadRequest(match req.rail {
+            Rail::Card => "cards are bills now: the card rail has no file to write".into(),
+            _ => "book transfers complete at once: there's no file to write".into(),
+        }));
     }
     let limit = req.limit.unwrap_or(MAX_BATCH);
     if !(1..=MAX_BATCH).contains(&limit) {
@@ -209,7 +210,6 @@ async fn claim(
             "limit must be between 1 and {MAX_BATCH}"
         )));
     }
-    let today = Utc::now().date_naive();
 
     let mut tx = s.db.begin().await?;
     // SKIP LOCKED: two claims at once get different instructions instead of waiting.
@@ -249,7 +249,7 @@ async fn claim(
             // to someone else since doesn't stop its file.
             only_owner: None,
         };
-        match account_checks::evaluate(&parties, &accounts, today) {
+        match account_checks::evaluate(&parties, &accounts) {
             Ok(rail) if rail == req.rail => ok.push(i),
             Ok(rail) => skipped.push(Skipped {
                 instruction_id: i.id,
@@ -458,7 +458,7 @@ async fn written(
     check_file(&w)?;
     let mut tx = s.db.begin().await?;
     // Files that went to the correspondent carry its id for them; no others do.
-    let rail: common::instructions::Rail =
+    let rail: Rail =
         sqlx::query_scalar::<_, String>("SELECT rail FROM settlement_batches WHERE id = $1")
             .bind(id)
             .fetch_one(&mut *tx)

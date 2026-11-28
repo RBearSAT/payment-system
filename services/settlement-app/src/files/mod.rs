@@ -5,7 +5,6 @@
 //! | ACH  | NACHA (94-character records) | [`nacha`] |
 //! | Bacs | Bacs Standard 18 (100-character records, simplified labels) | [`bacs`] |
 //! | SEPA | ISO 20022 `pain.001.001.09` credit transfers (XML) | [`sepa`] |
-//! | Card | Card batch (CSV) | [`card`] |
 //! | Wire | ISO 20022 `pain.001.001.09`, cross-border (XML) | [`wire`] |
 //! | Check | Check file (CSV): checks to print and mail | [`check`] |
 //!
@@ -13,15 +12,18 @@
 //! straight into one [`Zeroizing`] buffer, so the plain text only exists in the
 //! [`Sensitive`] values and that buffer, and both are wiped from memory afterwards.
 //!
-//! The Bank's own accounts (ACC-) appear as themselves in ACH and card files (their
+//! The card rail has no file any more: cards are bills now, and the batches it had were
+//! all answered before that. (Its instructions keep their history.)
+//!
+//! The Bank's own accounts (ACC-) appear as themselves in ACH files (their
 //! numbers are at this Bank). Bacs, SEPA and wire files go to the correspondent bank,
 //! and are paid from the Bank's nostro account there in the payee's currency
 //! ([`own_account`]): that's who the payee's bank sees paying. The customer's own
 //! account was debited in dollars at the quoted rate; its number isn't in the file.
 
 pub mod bacs;
-pub mod card;
 pub mod check;
+mod csv;
 pub mod nacha;
 pub mod sepa;
 pub mod wire;
@@ -155,16 +157,15 @@ pub fn build(
         Rail::Ach => nacha::build(batch_id, items, originator, now)?,
         Rail::Bacs => bacs::build(batch_id, items, originator, now)?,
         Rail::Sepa => sepa::build(batch_id, items, originator, now)?,
-        Rail::Card => card::build(batch_id, items)?,
+        Rail::Card => return Err("cards are bills now: the card rail has no file".into()),
         Rail::Wire => wire::build(batch_id, items, originator, now)?,
         Rail::Check => check::build(batch_id, items, now)?,
     };
     let extension = match rail {
-        Rail::Book => "",
+        Rail::Book | Rail::Card => "",
         Rail::Ach => "ach",
         Rail::Bacs => "txt",
         Rail::Sepa => "xml",
-        Rail::Card => "csv",
         Rail::Wire => "xml",
         Rail::Check => "csv",
     };
@@ -256,7 +257,6 @@ pub(crate) mod test_data {
 
     use chrono::{TimeZone, Utc};
     use common::{
-        account_rules::CardBrand,
         accounts::{AccountDetails, AccountKind, UsAccountType},
         instructions::{Instruction, InstructionKind, InstructionStatus, Rail},
         sensitive::Sensitive,
@@ -357,21 +357,6 @@ pub(crate) mod test_data {
                 ..Default::default()
             },
             iban,
-        )
-    }
-
-    pub fn card(account_ref: &str, name: &str, pan: &str) -> OpenedParty {
-        party(
-            account_ref,
-            name,
-            AccountKind::Card,
-            AccountDetails {
-                card_brand: Some(CardBrand::Visa),
-                card_exp_month: Some(12),
-                card_exp_year: Some(2030),
-                ..Default::default()
-            },
-            pan,
         )
     }
 

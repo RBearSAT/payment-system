@@ -370,9 +370,7 @@ async fn create_external(
 ) -> Result<(StatusCode, Json<Account>), AppError> {
     let new = account_body(payload, r#"{"name", "currency", "details": {"kind", …}}"#)?;
     let owner = new_owner(&actor, new.owner.as_deref())?;
-    let valid = new
-        .validate(Utc::now().date_naive(), &s.bank)
-        .map_err(AppError::BadRequest)?;
+    let valid = new.validate(&s.bank).map_err(AppError::BadRequest)?;
     let fingerprint = s.keys.fingerprints.fingerprint(&valid.identity);
     // Someone at this Bank: the fingerprint their deposit account has, to pay it by book.
     let book_fingerprint = valid

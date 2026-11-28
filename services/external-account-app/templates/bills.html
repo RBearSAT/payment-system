@@ -50,8 +50,8 @@
       · <a href="{{ app.base }}/bills#open">choose another</a></p>
     <form method="post" action="{{ app.base }}/bills" class="form-grid accounts-form" autocomplete="off">
       <input type="hidden" name="biller_id" value="{{ b.id }}">
-      <label>Your account number <span class="hint">with {{ b.name }}</span>
-        <input name="customer_number" maxlength="20" placeholder="e.g. 55012345" required autocomplete="off" class="upper">
+      <label>Your account number <span class="hint">with {{ b.name }} (for a card, the card number)</span>
+        <input name="customer_number" maxlength="30" placeholder="e.g. 55012345" required autocomplete="off" class="upper">
       </label>
       <label>Nickname <span class="hint">optional: {{ b.name }} if blank</span>
         <input name="nickname" value="{{ form.nickname }}" maxlength="100" placeholder="e.g. Electric">

@@ -19,7 +19,7 @@ Broker**, the only thing that talks to the Postgres database:
                      ┌──────▼─────┐           ┌─────▼──────────┐     ┌──────────┐
                      │ Identity   │           │ Payment Broker │────▶│ Postgres │
                      └────────────┘           └────────────────┘     └──────────┘
-                                                Settlement ──▶ outbox: NACHA / Bacs / SEPA / card files
+                                                Settlement ──▶ outbox: NACHA / Bacs / SEPA / check files
 ```
 
 | Service | Folder | Role |
@@ -29,9 +29,9 @@ Broker**, the only thing that talks to the Postgres database:
 | `broker` | `services/broker/` | JSON API. The only service that talks to the database. Manages payment instructions (payments, transfers, disbursements, bill payments) and the three account families. |
 | `instruction-app` | `services/instruction-app/` | Web interface for payments and transfers, in one place: the Broker says which each one is. It replaced `payment-app` and `transfer-app`. |
 | `disbursement-app` | `services/disbursement-app/` | Web interface for disbursements (refunds, payroll, loan payouts). |
-| `bill-payment-app` | `services/bill-payment-app/` | Web interface for bill payments: the Bank's accounts paying billers. |
+| `bill-payment-app` | `services/bill-payment-app/` | Web interface for bill payments: the Bank's deposits paying bills, and its own credit cards. |
 | `account-app` | `services/account-app/` | **Account Management**: the Bank's own accounts (ACC-): opens deposits, issues credit cards, freezes and closes them. |
-| `external-account-app` | `services/external-account-app/` | **External accounts** (`/money/accounts`): accounts at other banks and cards issued elsewhere (EXT-), bills (BIL-), and the directory of billers. |
+| `external-account-app` | `services/external-account-app/` | **External accounts** (`/money/accounts`): accounts at other banks (EXT-), bills (BIL-), cards issued elsewhere among them, and the directory of billers. |
 | `settlement-app` | `services/settlement-app/` | Writes the transaction files sent to the banks. The only holder of the private key. |
 | `money-app` | `services/money-app/` | **Money**: the overview of its components, with live status and headline numbers, and the Activity page. |
 | `common` | `crates/common/` | Shared code: server setup, the Broker client and its API types, account rules, and the web app shell. |
@@ -51,8 +51,10 @@ numbers.
 **Current stage:** the Bank is a US bank. The Broker stores three families of accounts,
 with their numbers encrypted (see [Accounts](#accounts)): the Bank's own (`ACC-`: deposits
 and the credit cards it issues), external ones (`EXT-`: US, UK, EU and other foreign bank
-accounts, and test cards) and bills (`BIL-`, one's account with a biller from the
-shared [biller directory](#billers)). **Account Management** opens the Bank's own;
+accounts) and bills (`BIL-`, one's account with a biller from the
+shared [biller directory](#billers)). **Cards are bills:** a card is only ever paid, never
+paid from. The Bank's own cards are paid from Bill payments, by book; a card issued elsewhere
+is added as a bill, its issuer the biller. **Account Management** opens the Bank's own;
 **External accounts** (`/money/accounts`) adds outside accounts and bills. Every
 account belongs to a person, and you see only your own; admins see everyone's, and alone
 freeze, unfreeze, close or give one to someone else (see [Owners](#owners)).
@@ -62,7 +64,7 @@ instructions between accounts picked from a list; all three are the same shared 
 you don't say which kind: between two of your own accounts it's a transfer, to anyone
 else a payment (the old `/money/payments` and `/money/transfers` paths lead there). Between two of
 the Bank's own accounts money moves at once (a book transfer); everything else goes out in
-a file: **Settlement** writes each rail's transaction file (NACHA, Bacs, SEPA, card batch)
+a file: **Settlement** writes each rail's transaction file (NACHA, Bacs, SEPA, wire, checks)
 to its outbox, and then records the bank's answer for each instruction (Complete / Fail);
 it works for the whole Bank, so it's for admins only. **Identity** (`/identity/users`,
 admins only) manages who may sign in.
@@ -115,7 +117,7 @@ Every instruction moves money from a **debtor** account (money comes from) to a
   | ACC → ACC | **Book** | completed at once; no file |
   | ACC → EXT at this Bank | **Book** | into the deposit with the payee's number, at once (see below) |
   | ACC ↔ EXT US bank | **ACH** | either way: a push to the outside account, or a pull from it |
-  | ACC ↔ EXT card | **Card** | |
+  | ACC → ACC credit card | **Book** | the Bank's own card, paid from a deposit at once; bill payments only |
   | ACC → BIL, biller with bank details | **ACH** | into the biller's own US bank account, with the customer number; bill payments only |
   | ACC → BIL, biller with an address only | **Check** | a check mailed to the biller, the customer number as its memo; bill payments only |
   | ACC → EXT UK | **Bacs** | in GBP, at a quoted rate, through the correspondent bank |
@@ -123,6 +125,12 @@ Every instruction moves money from a **debtor** account (money comes from) to a
   | ACC → EXT other foreign | **Wire** | in the payee's currency, at a quoted rate, through the correspondent bank |
   | EXT foreign → anything | — | refused: foreign accounts only receive |
   | EXT ↔ EXT, or a biller paying | — | refused |
+  | a card (ACC or EXT) paying | — | refused: cards are only ever paid |
+  | anything → EXT card | — | refused: a card issued elsewhere is a bill now (see [Billers](#billers)) |
+
+  The **card** rail is closed: it carried payments to and from external cards before
+  cards became bills, and those keep their history, but nothing new goes on it and it has
+  no file any more.
 
   **Paying someone at this Bank** works like paying anyone: add them in External accounts
   as a US bank account with this Bank's routing number and their account number. Paying
@@ -140,10 +148,10 @@ Every instruction moves money from a **debtor** account (money comes from) to a
   Payments abroad need a quote first: see *Payments abroad* below.
 - **No delete.** Financial records are cancelled, never removed.
 - **Accounts are checked.** Both accounts must exist and be `active` (a bill's biller
-  must not be retired); bank accounts must hold the instruction's currency (cards take any, and abroad
-  the ACC- side pays in its own dollars, converted at the quote's rate);
-  cards mustn't have expired. A bill payment must go to a biller, and only a bill payment
-  may. This is
+  must not be retired); each account must hold the instruction's currency (abroad
+  the ACC- side pays in its own dollars, converted at the quote's rate). A card's expiry
+  doesn't matter: what's owed on an expired card can still be paid. A bill payment must go
+  to a bill or one of the Bank's credit cards, and only a bill payment may. This is
   checked when the instruction is created (400 otherwise) and again when its file is
   written: an instruction whose account was frozen or closed in between is left out and
   stays pending. The check runs in the same transaction as the change, with the accounts
@@ -245,7 +253,7 @@ number is never used twice (`ACC-00001001`, then `EXT-00001002`). References can
 | Family | Prefix | What | Opened in |
 |---|---|---|---|
 | Bank | `ACC-` | This Bank's own accounts: deposits, and the credit cards it issues. Always USD | Account Management (`/accounts`) |
-| External | `EXT-` | Accounts at other banks, and cards issued elsewhere | External accounts (`/money/accounts`) |
+| External | `EXT-` | Accounts at other banks (cards issued elsewhere were too, until they became bills) | External accounts (`/money/accounts`) |
 | Billing | `BIL-` | Bills: one person's account with a biller from the directory (City Power), paid by ACH or check as the biller is | External accounts → Bills |
 
 | Kind | Family | Encrypted, shown masked | Plain, shown in full | Checks | Currency |
@@ -254,15 +262,18 @@ number is never used twice (`ACC-00001001`, then `EXT-00001002`). References can
 | `credit_card` | ACC | card number (the Bank's BIN, 7 random digits and a check digit; issued) | limit, expiry (4 years on) | limit up to $10m | USD |
 | `us_bank` | EXT | account number (4–17 digits) | routing number, checking/savings | ABA checksum; at the Bank's own routing number, someone at this Bank (paid by book) | USD |
 | `foreign_bank` | EXT | UK account number (8 digits), IBAN, or other account number | scheme (`bacs`, `sepa` or `wire`), sort code or BIC, country | format; IBAN length per SEPA country, mod-97 | GBP (Bacs), EUR (SEPA), or CAD / MXN / CHF / JPY / AUD (wire) |
-| `card` | EXT | card number | brand, expiry | Luhn, **published test cards only**, not expired, not in the Bank's BIN | any |
-| `biller` | BIL | the customer's number with the biller (1–15 letters and digits; other characters are dropped) | the biller (from the directory), a nickname | the biller must be active | USD |
+| `card` | EXT | card number | brand, expiry | **no longer opened** (400): add the card as a bill; the old ones are closed | any |
+| `biller` | BIL | the customer's number with the biller (1–22 letters and digits, long enough for a card number; other characters are dropped) | the biller (from the directory), a nickname | the biller must be active | USD |
 
 ### Billers
 
 The **biller directory** holds the companies people pay bills to, shared by everyone:
 each one's name, kind (utility, card issuer, phone and internet, insurance, loan,
 government, other) and US mailing address. A bill is one person's account with one of
-them: the biller, their account number with it (sealed) and a nickname.
+them: the biller, their account number with it (sealed) and a nickname. **A card issued
+elsewhere is a bill too:** its issuer is the biller (kind `card_issuer`) and the card
+number is the account number with it. The Bank's own credit cards are listed in Bill
+payments next to the bills, and paid from a deposit by book, at once.
 
 - **Paid by check** while a biller has only its address: Settlement writes a check file,
   someone prints and mails the checks, and records each one's result.
@@ -330,11 +341,13 @@ Settlement read them.
 - **Masked everywhere:** all but the last 4 characters are X (`XXXXX6789`,
   `XXXX XXXX XXXX 4242`). API responses, pages and logs never carry a full number. A
   rejected form is shown again without the number.
-- **No duplicates:** the same bank account, card or bill can't be open twice (409, naming
+- **No duplicates:** the same bank account or bill can't be open twice (409, naming
   the open one), found through an HMAC fingerprint, since the encrypted values can't be
   compared.
-- **Test cards only:** any card number not on the published test list
-  (`crates/common/src/account_rules.rs`) is refused, even if it's valid. CVVs are never
+- **No external cards:** `{"kind": "card"}` is refused with a pointer to Bills, and the
+  number sent with it is dropped unread. The migration `20261205000000_cards_are_bills.sql`
+  closed the open ones (a CHECK keeps them closed) and cancelled any instruction still
+  waiting on the card rail, logging each in the audit log as `migration`. CVVs were never
   taken or stored.
 - **Status:** `active` ⇄ `frozen`, and either can become `closed`, which is final. Other
   moves are refused with 409. No delete: accounts are closed, never removed.
@@ -361,7 +374,7 @@ curl $CA -X POST $B/v1/external-accounts -H "$APP" -H 'content-type: application
 #   {"kind": "uk_bank", "sort_code": "12-34-56", "account_number": "31415926"}
 #   {"kind": "eu_bank", "iban": "DE89 3704 0044 0532 0130 00", "bic": "COBADEFFXXX"}
 #   {"kind": "other_bank", "country": "CA", "bic": "ROYCCAT2", "account_number": "0001234567"}  (+ "currency": "CAD")
-#   {"kind": "card", "card_number": "4242 4242 4242 4242", "exp_month": 12, "exp_year": 2030}  (+ "currency")
+#   (no "card": a card issued elsewhere is a bill, with its issuer as the biller)
 # A biller in the directory (anyone; paid by check), then a bill with it
 curl $CA -X POST $B/v1/billers -H "$APP" -H 'content-type: application/json' \
   -d '{"name": "City Power", "category": "utility", "address": {"line1": "1 Grid Way", "city": "Springfield", "state": "IL", "postal_code": "62701"}}'
@@ -394,7 +407,7 @@ on each rail. **Write … file** then:
 The correspondent answers for each payment later. Every `CORRESPONDENT_POLL_SECONDS`
 (15) the app asks about each batch still waiting and records the results itself,
 `completed` or `failed` with the correspondent's reason ("account closed"); the Broker
-logs them as `settlement-app`. ACH and card results are still recorded by hand on the
+logs them as `settlement-app`. ACH and check results are still recorded by hand on the
 page.
 
 The files hold the decrypted numbers, so they don't stay: the app deletes each one
@@ -406,11 +419,10 @@ of the app's own: the volume's root belongs to root and is world-writable.
 
 | Rail | File | Notes |
 |---|---|---|
-| ACH | NACHA, 94-character records in blocks of 10 | a debit entry for the debtor and a credit for the creditor (the Bank's own accounts at its routing number; its credit cards post as checking); PPD; entry hash and control totals; a bill payment's individual ID is the customer number |
+| ACH | NACHA, 94-character records in blocks of 10 | a debit entry for the debtor and a credit for the creditor (the Bank's own accounts at its routing number); a PPD batch (class 200) with every debit and the credits for payments and transfers, then a CIE batch (class 220, credits only) crediting billers, with the payer's name and the customer number as the individual ID (22 wide); entry hash and control totals per batch and for the file |
 | Bacs | Bacs Standard 18, 100-character records | to the correspondent, paid from the GBP nostro: a credit (99) per payee and one contra (17) debiting the nostro; **header/trailer labels are simplified**, so check them against a bureau's spec before real use |
 | SEPA | ISO 20022 `pain.001.001.09` XML | to the correspondent, paid from the EUR nostro (the debtor's bank is the correspondent's BIC); one credit transfer per instruction; SEPA character set |
 | Wire | ISO 20022 `pain.001.001.09` XML, cross-border | to the correspondent, paid from the nostro in the payment's currency (`NOSTRO_ID-CCY`); the beneficiary's bank by BIC, charges shared; amounts in the currency's own decimals |
-| Card | CSV batch | both sides per row: card `charge` / `credit`, bank `debit` / `credit` |
 | Check | CSV, one row per check | the check number (the instruction's id), date, amount, the biller's name and mailing address, and the customer number as the memo; written from the Bank's own account, so no account number is in it. Print and mail them, then record each result |
 
 The page shows batches, counts, totals and file hashes, never file contents. Our own
@@ -662,6 +674,11 @@ kubectl -n payment-system get pods           # all twelve should be Running
 kubectl -n payment-system exec -it deploy/identity -c identity -- service add-admin <your-name>
 ```
 
+> **Cards as bills (phase 8, step 4):** nothing to add: rebuild, re-apply and restart. The
+> Broker's `migrate` step closes every external card still open or frozen, and cancels any
+> instruction still waiting on the card rail (it could never be filed now), logging each.
+> Re-add a card as a bill under its issuer.
+>
 > **One Instructions app (phase 8, step 2):** `instruction-app` replaces `payment-app` and
 > `transfer-app`. It needs its own certificate, `certs/instruction-app.crt` and `.key`,
 > which only `certgen` makes, and `certgen` makes a new CA each time (see TLS): run it,
@@ -841,7 +858,7 @@ when it's done. It covers:
 
 - opening every account kind in all three families (ACC-, EXT-, BIL-), and every
   validation rule and duplicate case;
-- every rail (book, ACH, Bacs, SEPA, card, wire, check, bill payments), the biller
+- every rail (book, ACH, Bacs, SEPA, wire, check, bill payments), cards as bills, the biller
   directory, the rails' limits, which pairs
   of accounts are refused, and every instruction and account status change;
 - the correspondent: Bacs, SEPA and wire files sent to the mock, results collected by
@@ -874,11 +891,11 @@ outbox files for a look afterwards; `--no-build` skips the build. Postgres uses 
 | Change the database schema | add a new file in `services/broker/migrations/` (never edit an applied one) |
 | Change instruction rules | `crates/common/src/instructions.rs` |
 | Change account rules | `crates/common/src/accounts.rs` (Broker side: `services/broker/src/accounts.rs`) |
-| Change routing number / sort code / IBAN / BIC / card checks, or the test-card list | `crates/common/src/account_rules.rs` |
+| Change routing number / sort code / IBAN / BIC checks | `crates/common/src/account_rules.rs` |
 | Change masking | `crates/common/src/sensitive.rs` |
 | Change how numbers are encrypted | `crates/sealing/src/lib.rs` |
 | Change which accounts an instruction may use, or rail limits | `services/broker/src/account_checks.rs`, `Rail` in `crates/common/src/instructions.rs` |
-| Change a transaction file format | `services/settlement-app/src/files/` (`nacha.rs`, `bacs.rs`, `sepa.rs`, `wire.rs`, `card.rs`) |
+| Change a transaction file format | `services/settlement-app/src/files/` (`nacha.rs`, `bacs.rs`, `sepa.rs`, `wire.rs`, `check.rs`; CSV escaping in `csv.rs`) |
 | Change exchange rates, quotes or the markup | `crates/common/src/fx.rs` (arithmetic), `services/broker/src/fx.rs` (quotes) |
 | Change how files reach the correspondent or results come back | `services/settlement-app/src/correspondent.rs`; the API in `crates/common/src/correspondent.rs` |
 | Change the mock correspondent bank | `services/correspondent-mock/` (`files.rs` checks files, `rates.rs` the rates); deployed by `k8s/correspondent-mock.yaml` |
