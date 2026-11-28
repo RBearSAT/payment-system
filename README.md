@@ -397,6 +397,40 @@ curl $CA -H "$APP" "$B/v1/accounts?family=bank,billing"     # every family at on
 curl $CA -X PATCH $B/v1/bank-accounts/1 -H "$APP" -H 'content-type: application/json' -d '{"status": "frozen"}'
 ```
 
+### Balances (the ledger)
+
+The Broker keeps a double-entry ledger of the Bank's own accounts (ACC-): every entry's
+lines sum to zero (the database refuses one that doesn't, at commit), between customer
+accounts and the Bank's own books (`GL:cash`, `GL:opening`, `GL:card-purchases`, and a
+`GL:clearing:<rail>` per rail). Entries are only ever added: the `broker` role can't
+change or delete one. Each ACC- account comes back with `balance_minor` and `held_minor`.
+
+| What | Posted |
+|---|---|
+| a book transfer or payment (ACC → ACC, or to someone at this Bank) | at once: one side down, the other up |
+| a payment out (ACH, check, Bacs, SEPA, wire) | when it completes: the deposit down, the rail's clearing account up |
+| an ACH pull into a deposit | when it completes |
+| cancelled or failed | nothing |
+| an admin's cash deposit / card charge | at once |
+
+- **No overdrafts.** A deposit may spend what's *available*: its balance less its holds
+  (the payments out of it still pending or submitted; a payment abroad holds what it
+  costs in dollars). An instruction that needs more is refused (400 "insufficient
+  funds"). The check and the instruction share a transaction, with the account locked,
+  so two at once can't both spend the same money.
+- **Cards.** A card's balance is negative while something is owed on it. An admin posts
+  its purchases, up to its credit limit; a bill payment can't pay more than is owed.
+- **Opening balances.** When the ledger arrived, each deposit that wasn't closed opened
+  with 10,000.00 USD (logged as `ledger.opening`). A new deposit opens at 0.00: it's
+  funded by incoming payments or an admin's cash deposit.
+- The nostro accounts at the correspondent aren't in the ledger yet.
+
+```sh
+curl $CA -X POST $B/v1/bank-accounts/1/deposits -H "$APP" -H "$WHO" -H 'content-type: application/json'   -d '{"amount_minor": 50000, "memo": "branch deposit"}'          # admins
+curl $CA -X POST $B/v1/bank-accounts/2/charges -H "$APP" -H "$WHO" -H 'content-type: application/json'   -d '{"amount_minor": 4250, "merchant": "Corner Grocery"}'       # admins, a card
+curl $CA -H "$APP" -H "$WHO" "$B/v1/bank-accounts/1/ledger?limit=50"   # its statement, newest first
+```
+
 ## Settlement (transaction files)
 
 The Settlement app (https://settlement.localhost) shows how many instructions are pending
@@ -764,7 +798,7 @@ password. The Broker then connects as `broker`, which can:
 | May | May not |
 |---|---|
 | read, add and change rows in its tables, use their sequences | delete rows, or change, create or drop tables |
-| read the migration history | change the migration history |
+| read the migration history | change the migration history, the audit log or the ledger (only add to them) |
 | connect to this database | create roles or databases, read server files, run programs (`COPY … PROGRAM`), see password hashes |
 
 The Broker refuses to start if its login can administer the database, or if migrations

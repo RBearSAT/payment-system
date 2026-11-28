@@ -19,6 +19,7 @@ mod database;
 mod error;
 mod fx;
 mod instructions;
+mod ledger;
 mod settlement;
 mod summary;
 
@@ -199,6 +200,7 @@ async fn main() -> anyhow::Result<()> {
         .merge(instructions::routes(state.clone()))
         .merge(fx::routes(state.clone()))
         .merge(accounts::routes(state.clone()))
+        .merge(ledger::routes(state.clone()))
         .merge(billers::routes(state.clone()))
         .merge(summary::routes(state.clone()))
         .merge(audit::routes(state.clone()))

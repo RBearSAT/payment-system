@@ -69,7 +69,7 @@ const MAX_LIMIT: i64 = 200;
 pub const PUBLIC_COLUMNS: &str = "family, id, account_ref, name, currency, status, kind, \
     scheme, routing_number, account_type, sort_code, bic, country, card_brand, \
     card_exp_month, card_exp_year, credit_limit_minor, number_masked, \
-    created_at, updated_at, owner, biller_id, biller_name, paid_by";
+    created_at, updated_at, owner, biller_id, biller_name, paid_by, balance_minor, held_minor";
 
 /// Each family's own table (constants, so they're safe to splice into SQL).
 pub fn table(family: AccountFamily) -> &'static str {
@@ -133,6 +133,8 @@ pub struct Row {
     pub biller_id: Option<i64>,
     pub biller_name: Option<String>,
     pub paid_by: Option<String>,
+    pub balance_minor: Option<i64>,
+    pub held_minor: Option<i64>,
 }
 
 /// Parse an optional stored TEXT value into its enum.
@@ -185,6 +187,8 @@ impl Row {
             owner: self.owner,
             created_at: self.created_at,
             updated_at: self.updated_at,
+            balance_minor: self.balance_minor,
+            held_minor: self.held_minor,
         })
     }
 }
@@ -222,7 +226,7 @@ fn seal(s: &AppState, account_ref: &str, number: &Sensitive) -> Result<Vec<u8>, 
 
 /// One account, from the directory (inside the caller's transaction, if any). Someone
 /// else's, for a user, is as missing as one that doesn't exist (404).
-async fn load(
+pub async fn load(
     conn: &mut PgConnection,
     family: AccountFamily,
     id: i64,

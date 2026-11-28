@@ -228,7 +228,36 @@ def broker(method, path, body=None, raw=None, auth=False, token=None, anon=False
         t = identity_token(user)
         if t:
             h["x-identity-token"] = t
-    return req(port or P["broker"], method, path, body=body, raw=raw, headers=h)
+    out = req(port or P["broker"], method, path, body=body, raw=raw, headers=h)
+    # A new deposit starts at $0 in the ledger, and a new card owes nothing: the tests fund
+    # each deposit they open (an admin's cash deposit) and charge each card up to its limit,
+    # so payments from the one and to the other aren't refused, unless told not to.
+    if (FUND_NEW_DEPOSITS and method == "POST" and path == "/v1/bank-accounts"
+            and out[0] == 201 and out[1].get("kind") in ("deposit", "credit_card")):
+        a = out[1]
+        if a["kind"] == "deposit":
+            what, body = "deposits", {"amount_minor": FUND_MINOR, "memo": "regression funding"}
+        else:
+            what, body = "charges", {"amount_minor": min(a["details"]["credit_limit_minor"], FUND_MINOR),
+                                     "merchant": "regression funding"}
+        f = req(port or P["broker"], "POST", f"/v1/bank-accounts/{a['id']}/{what}", body=body,
+                headers={"authorization": f"Bearer {APP_TOKEN}",
+                         "x-identity-token": identity_token("alice")})
+        assert f[0] == 200, f"funding {a['account_ref']}: {f[0]} {f[2]}"
+    return out
+
+
+def fund_big(account_ref, minor):
+    """More than a cash deposit may be (for the rails' edge amounts): straight into the
+    ledger, balanced against GL:cash."""
+    psql("WITH e AS (INSERT INTO ledger_entries (kind, actor, memo) VALUES ('cash_deposit', 'regression', "
+         f"'edge amounts') RETURNING id) INSERT INTO ledger_lines (entry_id, account, currency, amount_minor) "
+         f"SELECT id, '{account_ref}', 'USD', {minor} FROM e UNION ALL SELECT id, 'GL:cash', 'USD', -{minor} FROM e")
+
+
+# Each new deposit gets this much (the most one cash deposit may be: $1,000,000.00).
+FUND_NEW_DEPOSITS = True
+FUND_MINOR = 100_000_000
 
 
 # Each family's collection at the Broker, by reference prefix.
@@ -662,6 +691,8 @@ def accounts_tests():
     check("issue a credit card: its limit kept, expiring in 4 years, 16-digit number masked", good,
           f"{s} {text[:200]}")
     A["Carla Card"] = js if s == 201 else None
+    if A["Sam Saver"]:
+        fund_big(A["Sam Saver"]["account_ref"], 2_000_000_000_00)
     fps = psql("SELECT count(DISTINCT fingerprint) || ' ' || count(*) FROM bank_accounts").split()
     check("every issued number is different (its fingerprint is unique)", fps[0] == fps[1] == str(len(A)), str(fps))
     seqs = psql("SELECT count(*) FROM pg_class WHERE relkind = 'S' AND relname IN "
@@ -1907,6 +1938,177 @@ def idempotency_tests(R):
                 set_status(i["id"], "cancelled")
 
 
+def ledger_tests(R):
+    global FUND_NEW_DEPOSITS
+    start("Ledger: balances, holds and funds")
+
+    def acct(a):
+        return broker("GET", acct_path(a), user="alice")[1]
+
+    def cash(a, amount, user="alice", memo="till"):
+        return broker("POST", f"/v1/bank-accounts/{a['id']}/deposits", {"amount_minor": amount, "memo": memo},
+                      user=user)
+
+    def charge(a, amount, merchant="Corner Grocery", user="alice"):
+        return broker("POST", f"/v1/bank-accounts/{a['id']}/charges", {"amount_minor": amount, "merchant": merchant},
+                      user=user)
+
+    FUND_NEW_DEPOSITS = False
+    try:
+        s, d1, text, _ = open_bank("Lena Ledger", {"kind": "deposit", "account_type": "checking"})
+        s2, d2, _, _ = open_bank("Lena Savings", {"kind": "deposit", "account_type": "savings"})
+    finally:
+        FUND_NEW_DEPOSITS = True
+    check("a new deposit starts at 0.00, nothing held", s == 201 and d1["balance_minor"] == 0
+          and d1["held_minor"] == 0, text[:200])
+    s, ext, _, _ = open_ext("Lena Elsewhere", {"kind": "us_bank", "routing_number": "021000021",
+                                                 "account_number": "55544433", "account_type": "checking"})
+    PLAIN.add("55544433")
+    e = ext["account_ref"]
+    s, _, text, _ = instr("payment", 1_000, "USD", d1["account_ref"], e, "ledger-short")
+    check("a payment from it is refused: insufficient funds (400), saying what's there",
+          s == 400 and "insufficient funds" in text and "0.00 USD available" in text, f"{s} {text[:200]}")
+    n = psql("SELECT count(*) FROM payment_instructions WHERE reference = 'ledger-short'")
+    check("... and nothing was made", n == "0", n)
+    s, _, text, _ = instr("transfer", 1_000, "USD", d1["account_ref"], d2["account_ref"], "ledger-short")
+    check("... nor a book transfer (400)", s == 400 and "insufficient funds" in text, f"{s} {text[:200]}")
+
+    s, _, text, _ = cash(d1, 10_000, user="regress-bot")
+    check("only an admin records a cash deposit (403)", s == 403, f"{s} {text[:160]}")
+    for amount, why in ((0, "zero"), (-5, "negative"), (100_000_001, "over $1,000,000.00")):
+        s, _, text, _ = cash(d1, amount)
+        check(f"a cash deposit of {why} is refused (400)", s == 400, f"{s} {text[:160]}")
+    s, _, text, _ = cash(d1, 10_000, memo="x" * 101)
+    check("... and a memo over 100 characters (400)", s == 400, f"{s} {text[:160]}")
+    s, js, text, _ = cash(d1, 10_000)
+    check("cash deposit of 100.00 (admin): the balance is 100.00", s == 200 and js["balance_minor"] == 10_000,
+          f"{s} {text[:200]}")
+    audit = psql(f"SELECT detail FROM audit_log WHERE action = 'ledger.cash_deposit' AND target = 'account {d1['account_ref']}'")
+    check("... in the audit log", audit == "100.00 USD paid in: till", audit)
+
+    # A payment out holds its amount until it's final.
+    s, p1, text, _ = instr("payment", 6_000, "USD", d1["account_ref"], e, "ledger-hold-1")
+    check("a payment of 60.00 out of 100.00: made (201), pending", s == 201 and p1["status"] == "pending", text[:200])
+    a = acct(d1)
+    check("... balance still 100.00, 60.00 held, 40.00 available",
+          a["balance_minor"] == 10_000 and a["held_minor"] == 6_000, json.dumps(a)[:300])
+    s, _, text, _ = instr("payment", 4_001, "USD", d1["account_ref"], e, "ledger-hold-2")
+    check("another of 40.01 is refused: only 40.00 available (400)",
+          s == 400 and "40.00 USD available" in text, f"{s} {text[:200]}")
+    s, p2, text, _ = instr("payment", 4_000, "USD", d1["account_ref"], e, "ledger-hold-2")
+    check("... 40.00 is fine (201): nothing left available", s == 201 and acct(d1)["held_minor"] == 10_000, text[:200])
+    s, _, _, _ = set_status(p2["id"], "cancelled")
+    a = acct(d1)
+    check("cancelling one lets go of its hold (40.00 available again)", s == 200 and a["held_minor"] == 6_000,
+          json.dumps(a)[:300])
+    s, _, _, _ = set_status(p1["id"], "cancelled")
+
+    # A book transfer moves the money at once.
+    s, t, text, _ = instr("transfer", 2_500, "USD", d1["account_ref"], d2["account_ref"], "ledger-book")
+    a1, a2 = acct(d1), acct(d2)
+    check("a book transfer of 25.00 moves it at once: 75.00 and 25.00",
+          s == 201 and t["status"] == "completed" and a1["balance_minor"] == 7_500 and a2["balance_minor"] == 2_500,
+          f"{s} {a1.get('balance_minor')} {a2.get('balance_minor')} {text[:160]}")
+    lines = psql(f"SELECT account || ' ' || amount_minor FROM ledger_lines l JOIN ledger_entries e ON e.id = l.entry_id "
+                 f"WHERE e.instruction_id = {t['id']} ORDER BY amount_minor")
+    check("... as one entry: one account down, the other up",
+          lines.split("\n") == [f"{d1['account_ref']} -2500", f"{d2['account_ref']} 2500"], lines)
+    s, st, text, _ = broker("GET", f"/v1/bank-accounts/{d1['id']}/ledger", user="regress-bot")
+    check("the statement, newest first, with the balance after each line",
+          s == 200 and [(x["kind"], x["amount_minor"], x["balance_after_minor"]) for x in st]
+          == [("book", -2_500, 7_500), ("cash_deposit", 10_000, 10_000)]
+          and st[0]["instruction_id"] == t["id"], f"{s} {text[:300]}")
+    s, _, _, _ = broker("GET", f"/v1/bank-accounts/{d1['id']}/ledger", user="bob")
+    check("... someone else's statement is 404", s == 404)
+
+    # A payment out only moves money once it completes.
+    s, sb, _, _ = add_biller("Ledger Check Co", "other", addr("9 Ledger Ln", "Boise", "ID", "83702"))
+    s, bill, _, _ = open_bill(sb["id"], "LEDGERCHK77")
+    PLAIN.add("LEDGERCHK77")
+    s, chk, text, _ = instr("bill_payment", 1_500, "USD", d1["account_ref"], bill["account_ref"], "ledger-check")
+    s, js, text, _ = broker("POST", "/settlement/batches", {"rail": "check", "limit": 1}, auth=True)
+    mine = s == 201 and js["items"] and js["items"][0]["instruction"]["id"] == chk["id"]
+    check("a check claimed (only ours was waiting)", mine, f"{s} {text[:200]}")
+    if mine:
+        broker("POST", f"/settlement/batches/{js['batch']['id']}/written",
+               {"file_name": "check-ledger.csv", "file_sha256": "b" * 64}, auth=True)
+        a = acct(d1)
+        check("... while submitted: still held, nothing posted", a["balance_minor"] == 7_500
+              and a["held_minor"] == 1_500, json.dumps(a)[:300])
+        s, _, _, _ = set_status(chk["id"], "completed")
+        a = acct(d1)
+        check("once completed: posted (60.00 left), no longer held",
+              s == 200 and a["balance_minor"] == 6_000 and a["held_minor"] == 0, json.dumps(a)[:300])
+        gl = psql(f"SELECT account || ' ' || amount_minor FROM ledger_lines l JOIN ledger_entries e "
+                  f"ON e.id = l.entry_id WHERE e.instruction_id = {chk['id']} ORDER BY amount_minor")
+        check("... against the check rail's clearing account",
+              gl.split("\n") == [f"{d1['account_ref']} -1500", "GL:clearing:check 1500"], gl)
+
+    # A card: an admin posts its charges, up to its limit; a payment can't pay more than is owed.
+    FUND_NEW_DEPOSITS = False
+    try:
+        s, card, _, _ = open_bank("Lena Card", {"kind": "credit_card", "credit_limit_minor": 50_000})
+    finally:
+        FUND_NEW_DEPOSITS = True
+    check("a new card owes nothing", card["balance_minor"] == 0, json.dumps(card)[:200])
+    s, _, text, _ = charge(card, 1_000, user="regress-bot")
+    check("only an admin posts a charge (403)", s == 403, f"{s} {text[:160]}")
+    s, _, text, _ = charge(card, 1_000, merchant="  ")
+    check("... naming the merchant (400)", s == 400 and "merchant" in text, f"{s} {text[:160]}")
+    s, _, text, _ = charge(card, 50_001)
+    check("a charge over the credit limit is refused (400)", s == 400 and "credit limit" in text, f"{s} {text[:160]}")
+    s, js, text, _ = charge(card, 20_000)
+    check("a charge of 200.00: owed 200.00", s == 200 and js["balance_minor"] == -20_000, f"{s} {text[:200]}")
+    s, _, text, _ = charge(card, 30_001)
+    check("... then 300.01 more is over the limit (400)", s == 400, f"{s} {text[:160]}")
+    s, _, text, _ = cash(card, 1_000)
+    check("cash can't be deposited to a card (400)", s == 400, f"{s} {text[:160]}")
+    s, _, text, _ = charge(d1, 1_000)
+    check("... nor a deposit charged (400)", s == 400, f"{s} {text[:160]}")
+    s, _, text, _ = instr("bill_payment", 20_001, "USD", R["Jane Doe"], card["account_ref"], "ledger-overpay")
+    check("paying 200.01 on a card that owes 200.00 is refused (400)",
+          s == 400 and "more than is owed" in text, f"{s} {text[:200]}")
+    s, _, text, _ = instr("bill_payment", 15_000, "USD", R["Jane Doe"], card["account_ref"], "ledger-card")
+    a = acct(card)
+    check("paying 150.00: 50.00 owed", s == 201 and a["balance_minor"] == -5_000, f"{s} {text[:200]}")
+
+    # Two payments at once can't both spend the same money.
+    FUND_NEW_DEPOSITS = False
+    try:
+        s, d3, _, _ = open_bank("Lena Race", {"kind": "deposit", "account_type": "checking"})
+    finally:
+        FUND_NEW_DEPOSITS = True
+    cash(d3, 10_000)
+    results = []
+
+    def spend():
+        results.append(instr("payment", 6_000, "USD", d3["account_ref"], e, "ledger-race")[0])
+
+    threads = [threading.Thread(target=spend) for _ in range(4)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join()
+    check("4 payments of 60% at once: exactly one gets in", sorted(results) == [201, 400, 400, 400], str(results))
+    for i in broker("GET", "/v1/transactions?status=pending&limit=200")[1]:
+        if i["reference"] == "ledger-race":
+            set_status(i["id"], "cancelled")
+
+    start("Ledger: it always balances, and is only added to")
+    out = psql("SELECT count(*) FROM (SELECT entry_id FROM ledger_lines GROUP BY entry_id, currency "
+               "HAVING sum(amount_minor) <> 0) x")
+    check("every entry sums to zero", out == "0", out)
+    try:
+        psql("BEGIN; INSERT INTO ledger_entries (kind, actor) VALUES ('cash_deposit', 'mallory'); "
+             f"INSERT INTO ledger_lines (entry_id, account, currency, amount_minor) "
+             f"VALUES (currval('ledger_entries_id_seq'), '{d1['account_ref']}', 'USD', 100); COMMIT;")
+        check("an entry that doesn't balance is refused at commit", False)
+    except RuntimeError as err:
+        check("an entry that doesn't balance is refused at commit", "does not balance" in str(err), str(err)[:160])
+    a = acct(d1)
+    check("... and the balance is untouched", a["balance_minor"] == 6_000, json.dumps(a)[:200])
+
+
 def settlement_api_tests(R):
     start("Settlement API: authentication")
     s, _, _, _ = broker("GET", "/settlement", anon=True)
@@ -2319,6 +2521,7 @@ MIGRATIONS = os.path.join(REPO, "services", "broker", "migrations")
 FAMILIES_MIGRATION = "20261128000000_account_families.sql"
 BILLERS_MIGRATION = "20261204000000_billers.sql"
 CARDS_MIGRATION = "20261205000000_cards_are_bills.sql"
+LEDGER_MIGRATION = "20261207000000_ledger.sql"
 
 
 def lpsql(sql, db="legacy"):
@@ -2434,6 +2637,50 @@ def cards_migration_tests():
     except RuntimeError:
         reopened = False
     check("... and an external card can't be open again, even in the database", not reopened)
+
+
+def ledger_migration_tests():
+    """A database from before the ledger, with deposits active, frozen and closed and a
+    payment out still pending: each deposit that isn't closed opens with $10,000.00."""
+    import hashlib
+    start("Migration: the ledger's opening balances")
+    db = "preledger"
+    psql(f"CREATE DATABASE {db}")
+    files = sorted(f for f in os.listdir(MIGRATIONS) if f.endswith(".sql"))
+    older = files[:files.index(LEDGER_MIGRATION)]
+    psql_in(db, stdin="""CREATE TABLE _sqlx_migrations (
+        version BIGINT PRIMARY KEY, description TEXT NOT NULL,
+        installed_on TIMESTAMPTZ NOT NULL DEFAULT now(), success BOOLEAN NOT NULL,
+        checksum BYTEA NOT NULL, execution_time BIGINT NOT NULL);""")
+    for name in older:
+        sql = open(os.path.join(MIGRATIONS, name), "rb").read()
+        psql_in(db, stdin=sql.decode("utf-8"))
+        version, desc = name[:-4].split("_", 1)
+        lpsql(f"INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) "
+              f"VALUES ({version}, '{desc.replace('_', ' ')}', true, "
+              f"'\\x{hashlib.sha384(sql).hexdigest()}', 1)", db=db)
+    seal = "00" * 60
+    for n, status in ((1, "active"), (2, "frozen"), (3, "closed")):
+        ref = f"ACC-0000000{n}"
+        lpsql(f"INSERT INTO account_refs (account_ref, family) VALUES ('{ref}', 'bank')", db=db)
+        lpsql("INSERT INTO bank_accounts (account_ref, name, kind, routing_number, account_type, number_sealed, "
+              f"number_masked, fingerprint, owner, status) VALUES ('{ref}', 'Old Deposit {n}', 'deposit', "
+              f"'021000021', 'checking', decode('{seal}', 'hex'), 'XXXX000{n}', "
+              f"decode(repeat('{n:02x}', 32), 'hex'), 'rbeartest', '{status}')", db=db)
+    out = broker_migrate(BROKER_DB_PASSWORD, url=ADMIN_URL.replace("/payments?", f"/{db}?"))
+    check("broker migrate adds the ledger to a database with deposits", out.returncode == 0, out.stderr[-300:])
+    rows = lpsql("SELECT string_agg(account_ref || ':' || coalesce(balance_minor::text, '-'), ',' "
+                 "ORDER BY account_ref) FROM account_directory", db=db)
+    check("... each deposit that isn't closed opens with 10,000.00 (a closed one with nothing)",
+          rows == "ACC-00000001:1000000,ACC-00000002:1000000,ACC-00000003:0", rows)
+    rows = lpsql("SELECT account || ' ' || sum(amount_minor) FROM ledger_lines GROUP BY account ORDER BY account",
+                 db=db)
+    check("... against the opening account, so the books balance",
+          rows.splitlines() == ["ACC-00000001 1000000", "ACC-00000002 1000000", "GL:opening -2000000"], rows)
+    rows = lpsql("SELECT string_agg(target || ': ' || detail, ',' ORDER BY id) FROM audit_log "
+                 "WHERE action = 'ledger.opening'", db=db)
+    check("... logging each", rows == "ACC-00000001: opening balance of 10,000.00 USD: the ledger began,"
+                                      "ACC-00000002: opening balance of 10,000.00 USD: the ledger began", rows)
 
 
 def migration_tests(keys, R):
@@ -3095,6 +3342,9 @@ def database_tests(keys):
             ("rewrite the migration history", "UPDATE _sqlx_migrations SET success = success WHERE false"),
             ("rewrite the audit log", "UPDATE audit_log SET actor = 'mallory' WHERE false"),
             ("delete from the audit log", "DELETE FROM audit_log WHERE false"),
+            ("rewrite the ledger", "UPDATE ledger_lines SET amount_minor = 1 WHERE false"),
+            ("rewrite a ledger entry", "UPDATE ledger_entries SET actor = 'mallory' WHERE false"),
+            ("delete from the ledger", "DELETE FROM ledger_lines WHERE false"),
             ("read the retired users' password hashes", "SELECT password_hash FROM retired_users"),
             ("run a program on the server (COPY ... PROGRAM)", "COPY (SELECT 1) TO PROGRAM 'true'"),
             ("read a server file", "SELECT pg_read_file('/etc/passwd')"),
@@ -3837,7 +4087,9 @@ def main():
         migration_tests(keys, R)
         bills_migration_tests()
         cards_migration_tests()
+        ledger_migration_tests()
         settlement_api_tests(R)
+        ledger_tests(R)
         access_tests(R)
         tls_tests()
         database_tests(keys)
