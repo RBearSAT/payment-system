@@ -65,18 +65,19 @@
         <thead>
           <tr>
             <th>Reference</th><th>Holder</th><th>Kind</th><th>Details</th><th>Number</th>
-            <th>Limit</th><th>Currency</th><th>Opened</th>{% if admin %}<th>Owner</th>{% endif %}<th>Status</th><th><span class="sr-only">Actions</span></th>
+            <th>Limit</th><th class="num">Balance</th><th>Currency</th><th>Opened</th>{% if admin %}<th>Owner</th>{% endif %}<th>Status</th><th><span class="sr-only">Actions</span></th>
           </tr>
         </thead>
         <tbody>
           {% for a in rows %}
             <tr>
-              <td><code>{{ a.account_ref }}</code></td>
+              <td><a href="{{ app.base }}/accounts/{{ a.id }}"><code>{{ a.account_ref }}</code></a></td>
               <td>{{ a.name }}</td>
               <td>{{ a.kind }}</td>
               <td class="nowrap">{% if !a.detail.is_empty() %}<span class="muted">{{ a.detail_label }}</span> <code>{{ a.detail }}</code>{% endif %}</td>
               <td><span class="masked">{{ a.number }}</span></td>
               <td class="nowrap">{{ a.limit }}</td>
+              <td class="num nowrap">{% if a.is_card %}<span class="muted">owed</span> {% endif %}{{ a.balance }}{% if !a.available.is_empty() %}<br><span class="muted">available {{ a.available }}</span>{% endif %}</td>
               <td>{{ a.currency }}</td>
               <td class="nowrap">{{ a.opened }}</td>
               {% if admin %}<td>{{ a.owner }}</td>{% endif %}
@@ -98,6 +99,27 @@
                       </details>
                     {% endif %}
                   </form>
+                {% endif %}
+                {% if admin && a.status == AccountStatus::Active %}
+                  <details class="confirm">
+                    {% if a.is_card %}
+                      <summary class="small secondary">Charge…</summary>
+                      <form method="post" action="{{ app.base }}/accounts/{{ a.id }}/charge" class="confirm-box">
+                        <input type="hidden" name="filter" value="{% if let Some(s) = filter %}{{ s }}{% endif %}">
+                        <label>Amount <input name="amount" inputmode="decimal" maxlength="20" required placeholder="e.g. 42.50"></label>
+                        <label>Merchant <input name="text" maxlength="100" required placeholder="e.g. Corner Grocery"></label>
+                        <button class="small">Post charge</button>
+                      </form>
+                    {% else %}
+                      <summary class="small secondary">Deposit…</summary>
+                      <form method="post" action="{{ app.base }}/accounts/{{ a.id }}/deposit" class="confirm-box">
+                        <input type="hidden" name="filter" value="{% if let Some(s) = filter %}{{ s }}{% endif %}">
+                        <label>Cash <input name="amount" inputmode="decimal" maxlength="20" required placeholder="e.g. 500.00"></label>
+                        <label>Memo <input name="text" maxlength="100" placeholder="optional"></label>
+                        <button class="small">Deposit</button>
+                      </form>
+                    {% endif %}
+                  </details>
                 {% endif %}
                 {% if admin && a.status != AccountStatus::Closed %}
                   <details class="confirm">

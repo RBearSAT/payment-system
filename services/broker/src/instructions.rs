@@ -358,7 +358,7 @@ async fn insert(
         .then(|| account_checks::book_account(&accounts, &new.creditor_account))
         .flatten();
     // Between two of the Bank's own accounts there's no file to wait for: the transfer
-    // is booked now, in this transaction. (There are no balances to move yet.)
+    // is booked now, in this transaction, and posted to the ledger with it.
     // A payment abroad takes its quote, which fixes the rate; nothing else has one.
     let fx = match (&new.fx_quote_id, crate::fx::is_foreign(rail)) {
         (Some(id), true) => {
@@ -377,6 +377,25 @@ async fn insert(
         }
         (None, false) => None,
     };
+    // The ledger: lock the Bank's accounts this touches (in order), then check the money
+    // is there, so two at once can't both spend it. A deposit pays from what's available
+    // (a payment abroad, what it costs in dollars); a card can't be paid more than it owes.
+    let credited = book_account
+        .clone()
+        .unwrap_or_else(|| new.creditor_account.clone());
+    crate::ledger::lock(&mut tx, &[&new.debtor_account, &credited]).await?;
+    if new.debtor_account.starts_with("ACC-") {
+        let cost = fx
+            .as_ref()
+            .map_or(new.amount_minor, |f| f.source_amount_minor);
+        crate::ledger::require_funds(&mut tx, &new.debtor_account, cost).await?;
+    }
+    if accounts
+        .get(&new.creditor_account)
+        .is_some_and(|c| c.kind == common::accounts::AccountKind::CreditCard)
+    {
+        crate::ledger::require_owed(&mut tx, &new.creditor_account, new.amount_minor).await?;
+    }
     let status = if rail.is_filed() {
         InstructionStatus::Pending
     } else {
@@ -414,6 +433,9 @@ async fn insert(
     .fetch_one(&mut *tx)
     .await?;
     let instruction = row.into_instruction()?;
+    if !rail.is_filed() {
+        crate::ledger::post_book(&mut tx, &instruction, &credited, actor.user()?).await?;
+    }
     audit::record(
         &mut tx,
         actor,
@@ -713,9 +735,12 @@ async fn change_status(
         },
     )
     .await?;
-    tx.commit().await?;
-
+    // A payment that completed moves money: posted to the ledger with its result.
     let instruction = row.into_instruction()?;
+    if next == InstructionStatus::Completed {
+        crate::ledger::post_settled(&mut tx, &instruction, actor.user()?).await?;
+    }
+    tx.commit().await?;
     tracing::info!(id, status = %next, "instruction status changed");
     Ok(Json(instruction))
 }

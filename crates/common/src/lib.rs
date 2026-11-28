@@ -57,6 +57,7 @@ pub mod fx;
 pub mod identity_token;
 pub mod instruction_pages;
 pub mod instructions;
+pub mod ledger;
 pub mod money;
 pub mod sensitive;
 pub mod server;

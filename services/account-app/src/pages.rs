@@ -6,6 +6,12 @@
 //! | POST   | `/accounts`              | Open an account, then back to the list              |
 //! | POST   | `/accounts/{id}/status`  | Freeze / unfreeze / close, then back to the list (admins) |
 //! | POST   | `/accounts/{id}/owner`   | Give it to someone else, then back to the list (admins) |
+//! | GET    | `/accounts/{id}`         | Its statement: what was posted to it, newest first  |
+//! | POST   | `/accounts/{id}/deposit` | Cash paid into a deposit, then back to the list (admins) |
+//! | POST   | `/accounts/{id}/charge`  | A purchase on a card, then back to the list (admins) |
+//!
+//! Each account shows its balance from the Broker's ledger: a deposit what's in it (and
+//! what it may spend, less payments out still on their way), a card what's owed on it.
 //!
 //! Everyone sees only their own accounts and opens them for themselves; an admin sees
 //! them all, with their owners, and may open one for someone else, freeze, close or give
@@ -34,6 +40,7 @@ use common::{
     },
     bank_identity::CURRENCY,
     broker::BrokerError,
+    ledger::{CardCharge, CashDeposit, StatementLine},
     money::{format_amount, parse_amount},
     webapp::{
         AppContext, AppInfo, HomeLine, HomeSummary, Notice, PageError, Tab, capitalize, render,
@@ -53,6 +60,9 @@ pub fn routes() -> Router<AppContext> {
         .route("/accounts", post(create))
         .route("/accounts/{id}/status", post(change_status))
         .route("/accounts/{id}/owner", post(change_owner))
+        .route("/accounts/{id}", get(statement))
+        .route("/accounts/{id}/deposit", post(cash_deposit))
+        .route("/accounts/{id}/charge", post(card_charge))
         .route("/summary.json", get(summary_json))
 }
 
@@ -107,6 +117,13 @@ struct Row {
     number: String,
     /// A credit card's limit, e.g. "5,000.00"; "" for deposits.
     limit: String,
+    /// "Balance" (a deposit) or "Owed" (a card).
+    balance_label: &'static str,
+    /// What's in it, or owed on it, e.g. "10,000.00".
+    balance: String,
+    /// A deposit with payments out on their way: what it may spend; else "".
+    available: String,
+    is_card: bool,
     currency: String,
     status: AccountStatus,
     opened: String,
@@ -135,6 +152,23 @@ impl From<Account> for Row {
                 .credit_limit_minor
                 .map(|l| format_amount(l, &a.currency))
                 .unwrap_or_default(),
+            balance_label: if a.kind == AccountKind::CreditCard {
+                "Owed"
+            } else {
+                "Balance"
+            },
+            balance: a
+                .owed_minor()
+                .or(a.balance_minor)
+                .map(|m| format_amount(m, &a.currency))
+                .unwrap_or_default(),
+            available: match (a.kind, a.held_minor, a.available_minor()) {
+                (AccountKind::Deposit, Some(h), Some(av)) if h != 0 => {
+                    format_amount(av, &a.currency)
+                }
+                _ => String::new(),
+            },
+            is_card: a.kind == AccountKind::CreditCard,
             opened: a.created_at.format("%Y-%m-%d").to_string(),
             owner: a.owner,
             account_ref: a.account_ref,
@@ -208,6 +242,7 @@ enum Done {
     Opened(i64),
     Changed(i64, AccountStatus),
     GivenTo(i64),
+    Posted(i64),
 }
 
 async fn list_page(
@@ -241,6 +276,26 @@ async fn list_page(
                 .find(|a| a.id == id)
                 .map(|a| format!("Account {} now belongs to {}.", a.account_ref, a.owner))
                 .unwrap_or_else(|| format!("Account #{id} has a new owner.")),
+        )),
+        Some(Done::Posted(id)) => Some(Notice::info(
+            accounts
+                .iter()
+                .find(|a| a.id == id)
+                .map(|a| match a.kind {
+                    AccountKind::CreditCard => format!(
+                        "Charge posted: {} {} now owed on {}.",
+                        format_amount(a.owed_minor().unwrap_or(0), &a.currency),
+                        a.currency,
+                        a.account_ref
+                    ),
+                    _ => format!(
+                        "Deposit posted: {} now holds {} {}.",
+                        a.account_ref,
+                        format_amount(a.balance_minor.unwrap_or(0), &a.currency),
+                        a.currency
+                    ),
+                })
+                .unwrap_or_else(|| format!("Posted to account #{id}.")),
         )),
         None => None,
     });
@@ -290,6 +345,7 @@ struct ListQuery {
     changed: Option<i64>,
     to: Option<String>,
     given: Option<i64>,
+    posted: Option<i64>,
 }
 
 async fn list(
@@ -310,7 +366,7 @@ async fn list(
         (Some(id), _, _, _) => Some(Done::Opened(id)),
         (_, Some(id), Some(Ok(status)), _) => Some(Done::Changed(id, status)),
         (_, _, _, Some(id)) => Some(Done::GivenTo(id)),
-        _ => None,
+        _ => q.posted.map(Done::Posted),
     };
     list_page(
         &ctx,
@@ -531,4 +587,149 @@ async fn change_owner(
         }
         Err(e) => Err(e.into()),
     }
+}
+
+// ---- POST /accounts/{id}/deposit and /charge ----
+
+#[derive(Deserialize)]
+struct PostingForm {
+    #[serde(default)]
+    amount: String,
+    /// A deposit's memo, or where a card purchase was made.
+    #[serde(default)]
+    text: String,
+    /// The list's current status tab, so we can return to it.
+    #[serde(default)]
+    filter: String,
+}
+
+/// Back to the list with what was posted, or the list again with why it wasn't.
+async fn posted(
+    ctx: &AppContext,
+    id: i64,
+    filter: Option<AccountStatus>,
+    result: Result<Account, BrokerError>,
+) -> Result<Response, PageError> {
+    match result {
+        Ok(_) => {
+            let back = list_url(filter);
+            let sep = if back.contains('?') { '&' } else { '?' };
+            Ok(Redirect::to(&format!("{back}{sep}posted={id}")).into_response())
+        }
+        Err(BrokerError::Rejected(msg)) => refused(ctx, filter, msg).await,
+        Err(e) => Err(e.into()),
+    }
+}
+
+async fn refused(
+    ctx: &AppContext,
+    filter: Option<AccountStatus>,
+    msg: String,
+) -> Result<Response, PageError> {
+    list_page(
+        ctx,
+        filter,
+        None,
+        Some(Notice::error(capitalize(&msg))),
+        FormValues::new(AccountKind::Deposit),
+        None,
+        false,
+    )
+    .await
+}
+
+async fn cash_deposit(
+    State(ctx): State<AppContext>,
+    Path(id): Path<i64>,
+    Form(form): Form<PostingForm>,
+) -> Result<Response, PageError> {
+    let filter = parse_filter(Some(&form.filter))?;
+    let amount_minor = match parse_amount(&form.amount, CURRENCY) {
+        Ok(a) => a,
+        Err(e) => return refused(&ctx, filter, format!("amount: {e}")).await,
+    };
+    let deposit = CashDeposit {
+        amount_minor,
+        memo: form.text.trim().to_string(),
+    };
+    let result = ctx.broker.cash_deposit(id, &deposit).await;
+    posted(&ctx, id, filter, result).await
+}
+
+async fn card_charge(
+    State(ctx): State<AppContext>,
+    Path(id): Path<i64>,
+    Form(form): Form<PostingForm>,
+) -> Result<Response, PageError> {
+    let filter = parse_filter(Some(&form.filter))?;
+    let amount_minor = match parse_amount(&form.amount, CURRENCY) {
+        Ok(a) => a,
+        Err(e) => return refused(&ctx, filter, format!("amount: {e}")).await,
+    };
+    let charge = CardCharge {
+        amount_minor,
+        merchant: form.text.trim().to_string(),
+    };
+    let result = ctx.broker.card_charge(id, &charge).await;
+    posted(&ctx, id, filter, result).await
+}
+
+// ---- GET /accounts/{id} ----
+
+/// How many lines a statement shows.
+const STATEMENT_LIMIT: i64 = 100;
+
+#[derive(Template)]
+#[template(path = "statement.html")]
+struct StatementPage {
+    app: &'static AppInfo,
+    account: Row,
+    lines: Vec<Line>,
+    limit: i64,
+}
+
+/// One statement line, formatted.
+struct Line {
+    at: String,
+    what: String,
+    /// The instruction behind it, for a link.
+    instruction_id: Option<i64>,
+    amount: String,
+    is_credit: bool,
+    balance: String,
+}
+
+impl Line {
+    fn new(l: StatementLine, card: bool) -> Self {
+        // A card's balance reads as what's owed: shown positive.
+        let balance = if card {
+            format_amount((-l.balance_after_minor).max(0), &l.currency)
+        } else {
+            format_amount(l.balance_after_minor, &l.currency)
+        };
+        Self {
+            at: l.at.format("%Y-%m-%d %H:%M").to_string(),
+            what: l.describe(),
+            instruction_id: l.instruction_id,
+            is_credit: l.amount_minor > 0,
+            amount: format_amount(l.amount_minor, &l.currency),
+            balance,
+        }
+    }
+}
+
+async fn statement(
+    State(ctx): State<AppContext>,
+    Path(id): Path<i64>,
+) -> Result<Response, PageError> {
+    let account = ctx.broker.get_account(AccountFamily::Bank, id).await?;
+    let lines = ctx.broker.ledger(id, STATEMENT_LIMIT).await?;
+    let card = account.kind == AccountKind::CreditCard;
+    let page = render(StatementPage {
+        app: ctx.app,
+        account: Row::from(account),
+        lines: lines.into_iter().map(|l| Line::new(l, card)).collect(),
+        limit: STATEMENT_LIMIT,
+    })?;
+    Ok(page.into_response())
 }

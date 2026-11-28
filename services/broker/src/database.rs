@@ -36,7 +36,7 @@ pub async fn migrate(admin: &PgPool, password: &str) -> anyhow::Result<()> {
         .await?;
     let role = RUNTIME_ROLE;
     let verb = if exists { "ALTER" } else { "CREATE" };
-    let statements: [(&str, &[&str]); 11] = [
+    let statements: [(&str, &[&str]); 12] = [
         (
             "%s ROLE %I WITH LOGIN PASSWORD %L NOSUPERUSER NOCREATEDB NOCREATEROLE \
              NOREPLICATION NOBYPASSRLS NOINHERIT CONNECTION LIMIT 20",
@@ -62,6 +62,11 @@ pub async fn migrate(admin: &PgPool, password: &str) -> anyhow::Result<()> {
         ("REVOKE INSERT, UPDATE ON _sqlx_migrations FROM %I", &[role]),
         // ...and only add to the audit log, never rewrite it.
         ("REVOKE UPDATE ON audit_log FROM %I", &[role]),
+        // ...and the ledger: money moves by adding entries, never by changing one.
+        (
+            "REVOKE UPDATE ON ledger_entries, ledger_lines FROM %I",
+            &[role],
+        ),
         (
             "GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO %I",
             &[role],

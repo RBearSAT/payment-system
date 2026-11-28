@@ -404,6 +404,47 @@ impl BrokerClient {
         .await
     }
 
+    /// Cash paid into one of the Bank's deposits (admins only; the Broker checks).
+    pub async fn cash_deposit(
+        &self,
+        id: i64,
+        deposit: &crate::ledger::CashDeposit,
+    ) -> Result<Account, BrokerError> {
+        self.send(
+            self.http
+                .post(self.url(&format!("/v1/bank-accounts/{id}/deposits")))
+                .json(deposit),
+        )
+        .await
+    }
+
+    /// A purchase on one of the Bank's cards (admins only; the Broker checks).
+    pub async fn card_charge(
+        &self,
+        id: i64,
+        charge: &crate::ledger::CardCharge,
+    ) -> Result<Account, BrokerError> {
+        self.send(
+            self.http
+                .post(self.url(&format!("/v1/bank-accounts/{id}/charges")))
+                .json(charge),
+        )
+        .await
+    }
+
+    /// One of the Bank's accounts' statement, newest first.
+    pub async fn ledger(
+        &self,
+        id: i64,
+        limit: i64,
+    ) -> Result<Vec<crate::ledger::StatementLine>, BrokerError> {
+        self.send(
+            self.http
+                .get(self.url(&format!("/v1/bank-accounts/{id}/ledger?limit={limit}"))),
+        )
+        .await
+    }
+
     /// Billers whose name contains `q` (at least two characters), up to 20, active ones
     /// first. Without `q`, every biller (admins only; the Broker checks).
     pub async fn search_billers(

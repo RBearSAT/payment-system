@@ -1,0 +1,43 @@
+{% extends "base.html" %}
+
+{% block title %}{{ account.account_ref }}{% endblock %}
+
+{% block content %}
+<p><a href="{{ app.base }}/">&larr; Accounts</a></p>
+<h1><code>{{ account.account_ref }}</code> · {{ account.name }}</h1>
+<p class="muted">{{ account.kind }} · <span class="masked">{{ account.number }}</span> · {{ account.status }}</p>
+
+<section class="card">
+  <p><strong>{{ account.balance_label }}:</strong> {{ account.balance }} {{ account.currency }}
+    {% if !account.available.is_empty() %}<span class="muted">· available {{ account.available }} (payments out on their way are held)</span>{% endif %}
+    {% if !account.limit.is_empty() %}<span class="muted">· limit {{ account.limit }}</span>{% endif %}
+  </p>
+</section>
+
+<section class="card flush">
+  {% if lines.is_empty() %}
+    <p class="empty muted">Nothing posted to it yet.</p>
+  {% else %}
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>When</th><th>What</th><th class="num">Amount</th><th class="num">{{ account.balance_label }} after</th></tr>
+        </thead>
+        <tbody>
+          {% for l in lines %}
+            <tr>
+              <td class="nowrap">{{ l.at }}</td>
+              <td>{% if let Some(id) = l.instruction_id %}<a href="/money/instructions/{{ id }}">{{ l.what }}</a>{% else %}{{ l.what }}{% endif %}</td>
+              <td class="num nowrap">{% if l.is_credit %}+{% endif %}{{ l.amount }}</td>
+              <td class="num nowrap">{{ l.balance }}</td>
+            </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% if lines.len() as i64 >= limit %}
+      <p class="muted table-note">Showing the latest {{ limit }}.</p>
+    {% endif %}
+  {% endif %}
+</section>
+{% endblock %}

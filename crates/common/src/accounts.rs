@@ -340,9 +340,26 @@ pub struct Account {
     pub owner: String,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    /// The Bank's own accounts (ACC-) only: what's posted to it in USD cents (see
+    /// `ledger`): money in a deposit, or, negative, what's owed on a card.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub balance_minor: Option<i64>,
+    /// The Bank's own accounts only: its payments out not yet final.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_minor: Option<i64>,
 }
 
 impl Account {
+    /// What a deposit may spend: its balance less its holds.
+    pub fn available_minor(&self) -> Option<i64> {
+        Some(self.balance_minor? - self.held_minor.unwrap_or(0))
+    }
+
+    /// What's owed on one of the Bank's cards (never negative).
+    pub fn owed_minor(&self) -> Option<i64> {
+        (self.kind == AccountKind::CreditCard).then(|| (-self.balance_minor.unwrap_or(0)).max(0))
+    }
+
     pub fn family(&self) -> AccountFamily {
         self.kind.family()
     }
@@ -1061,7 +1078,10 @@ mod tests {
             owner: "alice".into(),
             created_at: Utc::now(),
             updated_at: Utc::now(),
+            balance_minor: None,
+            held_minor: None,
         };
+        assert_eq!(a.available_minor(), None);
         assert_eq!(a.kind_label(), "US bank · Checking");
         assert_eq!(a.bank_code().as_deref(), Some("021000021"));
         assert_eq!(a.number_display(), "XXXXX6789");
