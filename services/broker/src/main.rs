@@ -14,6 +14,7 @@ mod account_checks;
 mod accounts;
 mod audit;
 mod auth;
+mod billers;
 mod database;
 mod error;
 mod fx;
@@ -180,6 +181,13 @@ async fn main() -> anyhow::Result<()> {
         db_target: db_target.into(),
     };
 
+    // Development only: mock billers in an empty directory (see billers.rs).
+    if env::var("SEED_BILLERS").is_ok_and(|v| v.trim() == "true") {
+        billers::seed(&state)
+            .await
+            .map_err(|e| anyhow::anyhow!("seeding the billers failed: {e}"))?;
+    }
+
     let router = Router::new()
         .route("/health", get(|| async { "ok" }))
         .route("/health/db", get(health_db))
@@ -191,6 +199,7 @@ async fn main() -> anyhow::Result<()> {
         .merge(instructions::routes(state.clone()))
         .merge(fx::routes(state.clone()))
         .merge(accounts::routes(state.clone()))
+        .merge(billers::routes(state.clone()))
         .merge(summary::routes(state.clone()))
         .merge(audit::routes(state.clone()))
         .merge(settlement::routes(state.clone()))

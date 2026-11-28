@@ -107,7 +107,7 @@ fn side(out: &mut String, p: &OpenedParty, is_debtor: bool) {
 
 /// A free-text CSV field: quoted when it has a comma or quote, line breaks turned into
 /// spaces, and kept from being read as a formula.
-fn field(out: &mut String, text: &str) {
+pub(super) fn field(out: &mut String, text: &str) {
     let text = text.replace(['\r', '\n'], " ");
     let guarded = if looks_like_formula(&text) {
         format!("'{text}")

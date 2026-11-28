@@ -45,17 +45,27 @@ pub struct SettlementParty {
     pub name: String,
     pub kind: AccountKind,
     pub details: AccountDetails,
-    /// The account number, IBAN or card number, sealed (base64). For a biller, the
-    /// biller's own bank account number.
+    /// The account number, IBAN or card number, sealed (base64). For a bill, the
+    /// biller's own bank account number; empty for a bill paid by check (there's none).
     pub number_sealed: String,
     /// The reference `number_sealed` is bound to: it opens only with it. That's
-    /// `account_ref`, except for a biller (its linked EXT- account's) and an account
+    /// `account_ref`, except for a bill (`biller:<id>`, the biller's) and an account
     /// renamed from ACC- to EXT- that Settlement hasn't re-sealed yet (its old reference).
     pub sealed_ref: String,
-    /// Biller only: the customer's account number with the biller, sealed and bound to
+    /// Bill only: the customer's account number with the biller, sealed and bound to
     /// `account_ref`.
     #[serde(default)]
     pub customer_number_sealed: Option<String>,
+    /// Bill only: the biller's name and mailing address, where a check goes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payee: Option<CheckPayee>,
+}
+
+/// Who a check is made out to, and where it's mailed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckPayee {
+    pub name: String,
+    pub address: crate::billers::MailingAddress,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

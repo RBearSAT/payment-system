@@ -153,19 +153,30 @@ pub enum Rail {
     /// To a bank account abroad, in its own currency: a cross-border pain.001 to the
     /// correspondent, who sends it on over SWIFT.
     Wire,
+    /// To a biller with no bank details yet: a check mailed to its address, from a check
+    /// file (CSV) a person prints and posts, then records the result of.
+    Check,
 }
 
 impl Rail {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Book,
         Self::Ach,
         Self::Bacs,
         Self::Sepa,
         Self::Card,
         Self::Wire,
+        Self::Check,
     ];
     /// The rails the Settlement app writes files for.
-    pub const FILED: [Self; 5] = [Self::Ach, Self::Bacs, Self::Sepa, Self::Card, Self::Wire];
+    pub const FILED: [Self; 6] = [
+        Self::Ach,
+        Self::Bacs,
+        Self::Sepa,
+        Self::Card,
+        Self::Wire,
+        Self::Check,
+    ];
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -175,6 +186,7 @@ impl Rail {
             Self::Sepa => "sepa",
             Self::Card => "card",
             Self::Wire => "wire",
+            Self::Check => "check",
         }
     }
 
@@ -186,6 +198,7 @@ impl Rail {
             Self::Sepa => "SEPA",
             Self::Card => "Card",
             Self::Wire => "Wire",
+            Self::Check => "Check",
         }
     }
 
@@ -198,6 +211,7 @@ impl Rail {
             Self::Sepa => "ISO 20022 pain.001",
             Self::Card => "Card batch (CSV)",
             Self::Wire => "ISO 20022 pain.001 (cross-border)",
+            Self::Check => "Check file (CSV)",
         }
     }
 
@@ -224,6 +238,8 @@ impl Rail {
             Self::Sepa => 99_999_999_999,
             // A wire's limit is set in US dollars (`WIRE_LIMIT_USD`) and checked by the
             // Broker against the quote; this is only the field's own limit.
+            // The largest check the Bank writes: $999,999.99.
+            Self::Check => 99_999_999,
             Self::Book | Self::Card | Self::Wire => MAX_AMOUNT_MINOR,
         }
     }

@@ -15,6 +15,7 @@ use crate::{
         NewBankAccount,
         NewBillingAccount, NewExternalAccount,
     },
+    billers::{Biller, BillerChange, BillerStatus, NewBiller},
     instructions::{
         Collection, Instruction, InstructionKind, InstructionStatus, NewTransaction,
     },
@@ -398,6 +399,46 @@ impl BrokerClient {
             self.http
                 .put(self.url(&format!("/v1/{}/{id}/owner", family.path())))
                 .json(&body),
+        )
+        .await
+    }
+
+    /// Billers whose name contains `q` (at least two characters), up to 20, active ones
+    /// first. Without `q`, every biller (admins only; the Broker checks).
+    pub async fn search_billers(
+        &self,
+        q: Option<&str>,
+        status: Option<BillerStatus>,
+    ) -> Result<Vec<Biller>, BrokerError> {
+        let mut query: Vec<(&str, String)> = Vec::new();
+        if let Some(q) = q {
+            query.push(("q", q.to_string()));
+        }
+        if let Some(s) = status {
+            query.push(("status", s.to_string()));
+        }
+        self.send(self.http.get(self.url("/v1/billers")).query(&query))
+            .await
+    }
+
+    pub async fn get_biller(&self, id: i64) -> Result<Biller, BrokerError> {
+        self.send(self.http.get(self.url(&format!("/v1/billers/{id}"))))
+            .await
+    }
+
+    /// Add a biller to the directory: anyone may (paid by check); only an admin with
+    /// bank details.
+    pub async fn create_biller(&self, new: &NewBiller) -> Result<Biller, BrokerError> {
+        self.send(self.http.post(self.url("/v1/billers")).json(new))
+            .await
+    }
+
+    /// Correct a biller, give it bank details or retire it (admins only).
+    pub async fn change_biller(&self, id: i64, change: &BillerChange) -> Result<Biller, BrokerError> {
+        self.send(
+            self.http
+                .patch(self.url(&format!("/v1/billers/{id}")))
+                .json(change),
         )
         .await
     }

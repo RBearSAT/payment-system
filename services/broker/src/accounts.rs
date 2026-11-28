@@ -24,8 +24,9 @@
 //! - **EXT-** (`external_accounts`): the only time a full outside number reaches the
 //!   Broker. It's validated, sealed to the Settlement app's public key (the Broker can't
 //!   open it again), masked, and fingerprinted to spot duplicates.
-//! - **BIL-** (`billing_accounts`): a biller, paid into an active EXT- US bank account;
-//!   the customer's number with the biller is sealed like an account number.
+//! - **BIL-** (`billing_accounts`): a bill, with a biller from the directory
+//!   (`billers.rs`), paid by ACH or check as the biller is; the customer's number with
+//!   the biller is sealed like an account number, and `name` is its nickname.
 //!
 //! Responses, logs and error messages only ever contain references and masked numbers.
 
@@ -67,8 +68,8 @@ const MAX_LIMIT: i64 = 200;
 /// always bound.
 pub const PUBLIC_COLUMNS: &str = "family, id, account_ref, name, currency, status, kind, \
     scheme, routing_number, account_type, sort_code, bic, country, card_brand, \
-    card_exp_month, card_exp_year, credit_limit_minor, linked_account, number_masked, \
-    created_at, updated_at, owner";
+    card_exp_month, card_exp_year, credit_limit_minor, number_masked, \
+    created_at, updated_at, owner, biller_id, biller_name, paid_by";
 
 /// Each family's own table (constants, so they're safe to splice into SQL).
 pub fn table(family: AccountFamily) -> &'static str {
@@ -125,11 +126,13 @@ pub struct Row {
     pub card_exp_month: Option<i16>,
     pub card_exp_year: Option<i16>,
     pub credit_limit_minor: Option<i64>,
-    pub linked_account: Option<String>,
     pub number_masked: String,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub owner: String,
+    pub biller_id: Option<i64>,
+    pub biller_name: Option<String>,
+    pub paid_by: Option<String>,
 }
 
 /// Parse an optional stored TEXT value into its enum.
@@ -174,7 +177,9 @@ impl Row {
                 card_exp_month: month,
                 card_exp_year: year,
                 credit_limit_minor: self.credit_limit_minor,
-                linked_account: self.linked_account,
+                biller_id: self.biller_id,
+                biller_name: self.biller_name,
+                paid_by: parse_opt(self.paid_by)?,
                 number_masked: self.number_masked,
             },
             owner: self.owner,
@@ -465,55 +470,38 @@ async fn create_billing(
     Extension(actor): Extension<Actor>,
     payload: Result<Json<NewBillingAccount>, JsonRejection>,
 ) -> Result<(StatusCode, Json<Account>), AppError> {
-    let new = account_body(payload, r#"{"name", "linked_account", "customer_number"}"#)?;
+    let new = account_body(payload, r#"{"biller_id", "customer_number", "nickname"}"#)?;
     let owner = new_owner(&actor, new.owner.as_deref())?;
     let new = new.validate().map_err(AppError::BadRequest)?;
     let fingerprint = s.keys.fingerprints.fingerprint(&new.identity);
 
     let mut tx = s.db.begin().await?;
-    // The biller's bank account, one of the bill owner's own: locked so it can't be
-    // frozen or closed meanwhile. Someone else's is as missing as one that doesn't exist.
-    let linked: Option<(String, String)> = sqlx::query_as(
-        "SELECT kind, status FROM external_accounts WHERE account_ref = $1 AND owner = $2
-         FOR SHARE",
+    // The biller, from the directory: locked so it can't be retired meanwhile. A retired
+    // one is as missing as one that doesn't exist.
+    let biller: Option<String> = sqlx::query_scalar(
+        "SELECT name FROM billers WHERE id = $1 AND status = 'active' FOR SHARE",
     )
-    .bind(&new.linked_account)
-    .bind(&owner)
+    .bind(new.biller_id)
     .fetch_optional(&mut *tx)
     .await?;
-    match linked {
-        None => {
-            return Err(AppError::BadRequest(if owner == actor.user()? {
-                format!("bank account {} isn't one of yours", new.linked_account)
-            } else {
-                format!("bank account {} isn't one of {owner}'s", new.linked_account)
-            }));
-        }
-        Some((kind, _)) if kind != AccountKind::UsBank.as_str() => {
-            return Err(AppError::BadRequest(format!(
-                "a biller is paid by ACH: {} must be a US bank account",
-                new.linked_account
-            )));
-        }
-        Some((_, status)) if status != AccountStatus::Active.as_str() => {
-            return Err(AppError::BadRequest(format!(
-                "bank account {} is {status}",
-                new.linked_account
-            )));
-        }
-        Some(_) => {}
-    }
+    let Some(biller) = biller else {
+        return Err(AppError::BadRequest(format!(
+            "biller {} isn't in the directory: search for it, or add it",
+            new.biller_id
+        )));
+    };
+    let name = new.nickname.clone().unwrap_or(biller);
     let account_ref = new_ref(&mut tx, AccountFamily::Billing).await?;
     let sealed = seal(&s, &account_ref, &new.number)?;
     let id = sqlx::query_scalar::<_, i64>(
-        "INSERT INTO billing_accounts (account_ref, name, linked_account, number_sealed,
+        "INSERT INTO billing_accounts (account_ref, name, biller_id, number_sealed,
              number_masked, fingerprint, owner)
          VALUES ($1, $2, $3, $4, $5, $6, $7)
          RETURNING id",
     )
     .bind(&account_ref)
-    .bind(&new.name)
-    .bind(&new.linked_account)
+    .bind(&name)
+    .bind(new.biller_id)
     .bind(&sealed)
     .bind(&new.number_masked)
     .bind(&fingerprint)

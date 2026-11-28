@@ -109,6 +109,10 @@ spec:
               valueFrom: { secretKeyRef: { name: correspondent-keys, key: CORRESPONDENT_TOKEN } }
             - name: BROKER_CA
               value: /certs/ca.crt
+            # A development cluster: made-up billers in an empty directory (some paid by
+            # check). Drop it for real data.
+            - name: SEED_BILLERS
+              value: "true"
             - name: RUST_LOG
               value: info
             # Seals account numbers (public key only), spots duplicates, and tells callers

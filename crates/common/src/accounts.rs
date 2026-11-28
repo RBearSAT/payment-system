@@ -310,9 +310,13 @@ pub struct AccountDetails {
     /// Credit card: its limit, in cents.
     #[serde(default)]
     pub credit_limit_minor: Option<i64>,
-    /// Biller: the EXT- US bank account the money goes to.
-    #[serde(default)]
-    pub linked_account: Option<String>,
+    /// Bill: its biller in the directory, the biller's name, and how it's paid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub biller_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub biller_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paid_by: Option<crate::billers::PaidBy>,
     /// The account number, IBAN, card number or customer number with all but the last 4
     /// characters replaced by X, e.g. "XXXXX6789".
     pub number_masked: String,
@@ -362,7 +366,10 @@ impl Account {
                 (ForeignScheme::Bacs, _) | (_, None) => s.label().to_string(),
                 (_, Some(c)) => format!("{} · {c}", s.label()),
             }),
-            AccountKind::Biller => d.linked_account.as_ref().map(|l| format!("paid to {l}")),
+            AccountKind::Biller => d.biller_name.as_ref().map(|b| match d.paid_by {
+                Some(p) => format!("{b} · paid {}", p.label()),
+                None => b.clone(),
+            }),
         };
         match extra {
             Some(e) => format!("{} · {e}", self.kind.label()),
@@ -712,16 +719,18 @@ impl NewExternalAccount {
 // ---- BIL-: billing accounts ----
 
 /// Body of `POST /v1/billing-accounts`: a biller the Bank's customers pay, in USD, by
-/// ACH to the biller's own US bank account (an EXT- account).
+/// One person's account with a biller from the directory (`billers`): paid by ACH or by
+/// check, whichever the biller is paid by at the time.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NewBillingAccount {
-    /// The biller, e.g. "City Power".
-    pub name: String,
-    /// The EXT- US bank account the money goes to.
-    pub linked_account: String,
-    /// The customer's account number with the biller: it goes in the ACH entry so the
-    /// biller knows whose bill is paid.
+    /// The biller, from `GET /v1/billers?q=`.
+    pub biller_id: i64,
+    /// The customer's account number with the biller: it goes in the ACH entry or on the
+    /// check's memo line, so the biller knows whose bill is paid.
     pub customer_number: Sensitive,
+    /// What to call it ("Electric", "My Visa"); the biller's name if absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nickname: Option<String>,
     /// Who it's for: an Identity user name. Only an admin may name someone else; absent
     /// means whoever is signed in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -734,21 +743,24 @@ pub const MAX_CUSTOMER_NUMBER_LEN: usize = 15;
 /// A new billing account that passed every check.
 #[derive(Debug)]
 pub struct ValidBillingAccount {
-    pub name: String,
-    pub linked_account: String,
+    pub biller_id: i64,
+    /// The nickname, if one was given.
+    pub nickname: Option<String>,
     pub number: Sensitive,
     pub number_masked: String,
-    /// The biller's bank account and the customer's number: a keyed hash of it refuses
-    /// the same bill twice.
+    /// The biller and the customer's number: a keyed hash of it refuses the same bill
+    /// twice.
     pub identity: Sensitive,
 }
 
 impl NewBillingAccount {
     pub fn validate(self) -> Result<ValidBillingAccount, String> {
-        let name = clean_name(&self.name)?;
-        let linked_account = self.linked_account.trim().to_string();
-        if AccountFamily::of_ref(&linked_account) != Some(AccountFamily::External) {
-            return Err("the biller's bank account must be an EXT- account".into());
+        let nickname = match self.nickname.as_deref().map(str::trim) {
+            None | Some("") => None,
+            Some(n) => Some(clean_name(n)?),
+        };
+        if self.biller_id <= 0 {
+            return Err("biller_id must be a biller's id".into());
         }
         let number = Sensitive::new(
             self.customer_number
@@ -765,10 +777,10 @@ impl NewBillingAccount {
                 "the customer number must be 1 to {MAX_CUSTOMER_NUMBER_LEN} letters and digits"
             ));
         }
-        let identity = Sensitive::new(format!("biller:{linked_account}:{n}"));
+        let identity = Sensitive::new(format!("bill:{}:{n}", self.biller_id));
         Ok(ValidBillingAccount {
-            name,
-            linked_account,
+            biller_id: self.biller_id,
+            nickname,
             number_masked: number.masked(),
             number,
             identity,
@@ -1041,28 +1053,24 @@ mod tests {
 
         let bill = NewBillingAccount {
             owner: None,
-            name: "City Power".into(),
-            linked_account: " EXT-00001001 ".into(),
+            nickname: Some("  Electric  bill ".into()),
+            biller_id: 7,
             customer_number: Sensitive::new("98-7654 321"),
         }
         .validate()
         .unwrap();
-        assert_eq!(bill.linked_account, "EXT-00001001");
+        assert_eq!(bill.nickname.as_deref(), Some("Electric bill"));
         assert_eq!(bill.number.expose(), "987654321");
         assert_eq!(bill.number_masked, "XXXXX4321");
-        assert_eq!(bill.identity.expose(), "biller:EXT-00001001:987654321");
-        for (linked, number) in [
-            ("ACC-00001001", "123"),
-            ("EXT-00001001", ""),
-            ("EXT-00001001", "1234567890123456"),
-        ] {
+        assert_eq!(bill.identity.expose(), "bill:7:987654321");
+        for (biller_id, number) in [(0, "123"), (7, ""), (7, "1234567890123456")] {
             let bad = NewBillingAccount {
                 owner: None,
-                name: "City Power".into(),
-                linked_account: linked.into(),
+                nickname: None,
+                biller_id,
                 customer_number: Sensitive::new(number),
             };
-            assert!(bad.validate().is_err(), "{linked} {number}");
+            assert!(bad.validate().is_err(), "{biller_id} {number}");
         }
     }
 

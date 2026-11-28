@@ -10,7 +10,8 @@
 //! | ACC → EXT at this Bank     | Book | into the deposit account with the payee's number (below) |
 //! | ACC ↔ EXT US bank          | ACH  | pending, then a NACHA file |
 //! | ACC ↔ EXT card             | Card | pending, then a card batch |
-//! | ACC → BIL                  | ACH  | to the biller's linked bank account; bill payments only |
+//! | ACC → BIL, biller with bank details | ACH | to the biller's bank account; bill payments only |
+//! | ACC → BIL, biller with an address only | Check | a check mailed to it; bill payments only |
 //! | ACC → EXT foreign, UK      | Bacs | through the correspondent, in GBP, at a quoted rate |
 //! | ACC → EXT foreign, SEPA    | SEPA | through the correspondent, in EUR, at a quoted rate |
 //! | ACC → EXT foreign, other   | Wire | through the correspondent, in the payee's currency |
@@ -27,9 +28,9 @@
 //! anyone else's is refused as if it didn't exist, so a user can't learn which other
 //! references are in use.
 //!
-//! Both accounts must also exist and be active (a biller's bank account too), cards must
-//! not have expired, and the amount must be within the rail's limit. Book transfers and
-//! ACH are in USD; Bacs, SEPA and wires in the foreign account's currency (the quote
+//! Both accounts must also exist and be active (a bill's biller too: not retired), cards must
+//! not have expired, and the amount must be within the rail's limit. Book transfers,
+//! ACH and checks are in USD; Bacs, SEPA and wires in the foreign account's currency (the quote
 //! converts from the ACC- account's dollars, see `fx.rs`). Otherwise each
 //! account that isn't a card must hold the instruction's currency.
 //!
@@ -47,6 +48,7 @@ use chrono::NaiveDate;
 use common::{
     account_rules::card_expired,
     accounts::{AccountFamily, AccountKind, AccountStatus, ForeignScheme},
+    billers::PaidBy,
     instructions::{InstructionKind, Rail},
     money,
 };
@@ -64,8 +66,10 @@ pub struct PartyAccount {
     pub card_expiry: Option<(u8, u16)>,
     /// Foreign bank accounts only.
     pub scheme: Option<ForeignScheme>,
-    /// Billers only: why their bank account can't be paid right now, if it can't.
+    /// Bills only: why their biller can't be paid right now, if it can't.
     pub payee_problem: Option<String>,
+    /// Bills only: how their biller is paid.
+    pub paid_by: Option<PaidBy>,
     /// Who it belongs to.
     pub owner: String,
     /// An EXT- US bank account at this Bank (its routing number): someone here.
@@ -94,12 +98,19 @@ struct AccountRow {
     card_exp_month: Option<i16>,
     card_exp_year: Option<i16>,
     scheme: Option<String>,
-    linked_account: Option<String>,
+    biller_id: Option<i64>,
+}
+
+#[derive(sqlx::FromRow)]
+struct BillerRow {
+    id: i64,
+    status: String,
+    electronic: bool,
 }
 
 /// Load and lock (`FOR SHARE`) the accounts with these references, whatever their
-/// family, plus the bank accounts billers are paid into and the deposit accounts payees
-/// at this Bank are paid into. Missing ones are simply absent from the map.
+/// family, plus the billers bills are paid to and the deposit accounts payees at this
+/// Bank are paid into. Missing ones are simply absent from the map.
 pub async fn load(
     conn: &mut PgConnection,
     refs: &[&str],
@@ -113,11 +124,11 @@ pub async fn load(
     .bind(refs)
     .fetch_all(&mut *conn)
     .await?;
-    // Always lock in the same order (billing, bank, external; by reference within each),
-    // so concurrent requests can't deadlock.
-    let billers = sqlx::query_as::<_, AccountRow>(
+    // Always lock in the same order (billing, billers, bank, external; by reference or
+    // id within each), so concurrent requests can't deadlock.
+    let bills = sqlx::query_as::<_, AccountRow>(
         "SELECT account_ref, owner, NULL::bytea AS fingerprint, 'biller' AS kind, currency, status, NULL::smallint AS card_exp_month,
-                NULL::smallint AS card_exp_year, NULL::text AS scheme, linked_account
+                NULL::smallint AS card_exp_year, NULL::text AS scheme, biller_id
          FROM billing_accounts
          WHERE account_ref = ANY($1)
          ORDER BY account_ref
@@ -126,9 +137,23 @@ pub async fn load(
     .bind(refs)
     .fetch_all(&mut *conn)
     .await?;
+    let biller_ids: Vec<i64> = bills.iter().filter_map(|b| b.biller_id).collect();
+    let billers: HashMap<i64, BillerRow> = sqlx::query_as::<_, BillerRow>(
+        "SELECT id, status, routing_number IS NOT NULL AS electronic
+         FROM billers
+         WHERE id = ANY($1)
+         ORDER BY id
+         FOR SHARE",
+    )
+    .bind(&biller_ids)
+    .fetch_all(&mut *conn)
+    .await?
+    .into_iter()
+    .map(|b| (b.id, b))
+    .collect();
     let bank = sqlx::query_as::<_, AccountRow>(
         "SELECT account_ref, owner, fingerprint, kind, currency, status, card_exp_month,
-                card_exp_year, NULL::text AS scheme, NULL::text AS linked_account
+                card_exp_year, NULL::text AS scheme, NULL::bigint AS biller_id
          FROM bank_accounts
          WHERE account_ref = ANY($1) OR (kind = 'deposit' AND fingerprint = ANY($2))
          ORDER BY account_ref
@@ -154,17 +179,15 @@ pub async fn load(
             ))
         })
         .collect();
-    let mut external_refs: Vec<&str> = refs.to_vec();
-    external_refs.extend(billers.iter().filter_map(|b| b.linked_account.as_deref()));
     let external = sqlx::query_as::<_, AccountRow>(
         "SELECT account_ref, owner, book_fingerprint AS fingerprint, kind, currency, status,
-                card_exp_month, card_exp_year, scheme, NULL::text AS linked_account
+                card_exp_month, card_exp_year, scheme, NULL::bigint AS biller_id
          FROM external_accounts
          WHERE account_ref = ANY($1)
          ORDER BY account_ref
          FOR SHARE",
     )
-    .bind(&external_refs)
+    .bind(refs)
     .fetch_all(&mut *conn)
     .await?;
 
@@ -184,19 +207,18 @@ pub async fn load(
         }
         out.insert(account_ref, account);
     }
-    for r in billers {
-        let linked = r.linked_account.clone().unwrap_or_default();
-        let problem = match out.get(&linked) {
-            None => Some(format!("{linked} doesn't exist")),
-            Some(a) if a.kind != AccountKind::UsBank => {
-                Some(format!("{linked} isn't a US bank account"))
+    for r in bills {
+        let biller = r.biller_id.and_then(|id| billers.get(&id));
+        let (problem, paid_by) = match biller {
+            None => (Some("its biller isn't in the directory".to_string()), None),
+            Some(b) if b.status != "active" => {
+                (Some(format!("its biller (biller {}) is retired", b.id)), None)
             }
-            Some(a) if a.status != AccountStatus::Active => {
-                Some(format!("{linked} is {}", a.status))
-            }
-            Some(_) => None,
+            Some(b) if b.electronic => (None, Some(PaidBy::Ach)),
+            Some(_) => (None, Some(PaidBy::Check)),
         };
-        let (account_ref, account) = party(r, problem)?;
+        let (account_ref, mut account) = party(r, problem)?;
+        account.paid_by = paid_by;
         out.insert(account_ref, account);
     }
     Ok(out)
@@ -230,6 +252,7 @@ fn party(r: AccountRow, payee_problem: Option<String>) -> Result<(String, PartyA
             card_expiry,
             scheme,
             payee_problem,
+            paid_by: None,
             owner: r.owner,
             at_this_bank: false,
             book: None,
@@ -346,7 +369,7 @@ pub fn evaluate(
     }
 
     match rail {
-        Rail::Book | Rail::Ach if p.currency != "USD" => {
+        Rail::Book | Rail::Ach | Rail::Check if p.currency != "USD" => {
             return Err(format!(
                 "{} payments are in USD, not {}",
                 rail.label(),
@@ -390,7 +413,11 @@ fn rail(p: &Parties<'_>, debtor: &PartyAccount, creditor: &PartyAccount) -> Resu
             "{} is a foreign account: foreign accounts only receive money",
             p.debtor
         )),
-        (d, Biller) if d.family() == Bank => Ok(Rail::Ach),
+        // Electronically once the biller has bank details; until then, by check.
+        (d, Biller) if d.family() == Bank => Ok(match creditor.paid_by {
+            Some(PaidBy::Ach) => Rail::Ach,
+            _ => Rail::Check,
+        }),
         (_, Biller) => Err("only the Bank's own accounts (ACC-) can pay a biller".into()),
         (d, c) if d.family() == Bank && c.family() == Bank => Ok(Rail::Book),
         (d, c) if d.family() == External && c.family() == External => Err(
@@ -440,9 +467,7 @@ fn problem(
         return Some(format!("{side} card {account_ref} has expired"));
     }
     if let Some(why) = &a.payee_problem {
-        return Some(format!(
-            "biller {account_ref} can't be paid: its bank account {why}"
-        ));
+        return Some(format!("bill {account_ref} can't be paid: {why}"));
     }
     None
 }
@@ -465,6 +490,7 @@ mod tests {
             card_expiry: kind.is_card().then_some((12, 2030)),
             scheme: None,
             payee_problem: None,
+            paid_by: None,
             owner: "alice".into(),
             at_this_bank: false,
             book: None,
@@ -540,15 +566,28 @@ mod tests {
             Ok(Rail::Wire),
             "the deposit's dollars are converted: its currency needn't match"
         );
+        let bill = |paid_by| PartyAccount {
+            paid_by: Some(paid_by),
+            ..account(Biller, "USD", Active)
+        };
         assert_eq!(
-            run_kind(
-                InstructionKind::BillPayment,
-                deposit(),
-                account(Biller, "USD", Active),
-                "USD",
-                100
-            ),
+            run_kind(InstructionKind::BillPayment, deposit(), bill(PaidBy::Ach), "USD", 100),
             Ok(Rail::Ach)
+        );
+        assert_eq!(
+            run_kind(InstructionKind::BillPayment, deposit(), bill(PaidBy::Check), "USD", 100),
+            Ok(Rail::Check),
+            "a biller with only an address is paid by check"
+        );
+        assert!(
+            run_kind(InstructionKind::BillPayment, deposit(), bill(PaidBy::Check), "USD", 100_000_000)
+                .unwrap_err()
+                .contains("Check payments can be at most"),
+        );
+        assert!(
+            run_kind(InstructionKind::BillPayment, deposit(), bill(PaidBy::Check), "EUR", 100)
+                .is_err(),
+            "checks are in dollars"
         );
     }
 
@@ -685,10 +724,10 @@ mod tests {
             "from card A-1 has expired"
         );
         let mut biller = account(Biller, "USD", Active);
-        biller.payee_problem = Some("EXT-00000001 is frozen".into());
+        biller.payee_problem = Some("its biller (biller 3) is retired".into());
         assert_eq!(
             run_kind(InstructionKind::BillPayment, deposit(), biller, "USD", 100).unwrap_err(),
-            "biller A-2 can't be paid: its bank account EXT-00000001 is frozen"
+            "bill A-2 can't be paid: its biller (biller 3) is retired"
         );
     }
 
@@ -737,6 +776,7 @@ mod book_payees {
             card_expiry: None,
             scheme: None,
             payee_problem: None,
+            paid_by: None,
             owner: owner.into(),
             at_this_bank: false,
             book: None,

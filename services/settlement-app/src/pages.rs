@@ -460,9 +460,32 @@ fn produce(
             customer_number,
         })
     };
+    // A check: the Bank writes it from its own account to the biller's address, so
+    // neither side's account number is needed (or opened); only the customer's number
+    // with the biller, for the memo line.
+    let for_check = |p: common::settlement::SettlementParty| -> Result<OpenedParty, String> {
+        let customer_number = p
+            .customer_number_sealed
+            .as_deref()
+            .map(|sealed| s.opening_key.open_base64(&p.account_ref, sealed))
+            .transpose()
+            .map_err(|e| format!("bill {}: {e}", p.account_ref))?;
+        Ok(OpenedParty {
+            party: p,
+            number: common::sensitive::Sensitive::new(""),
+            customer_number,
+        })
+    };
     let opened = items
         .into_iter()
         .map(|item| {
+            if rail == Rail::Check {
+                return Ok(OpenedItem {
+                    debtor: for_check(item.debtor)?,
+                    creditor: for_check(item.creditor)?,
+                    instruction: item.instruction,
+                });
+            }
             // Abroad from one of the Bank's own accounts: its nostro at the correspondent
             // pays, so the customer's account number isn't needed (or opened).
             let own = files::own_account(rail, &s.originator, &item.instruction.currency);

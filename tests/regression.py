@@ -231,10 +231,29 @@ def open_bank(name, details, port=None):
     return broker("POST", "/v1/bank-accounts", {"name": name, "details": details}, port=port)
 
 
-def open_biller(name, linked, customer_number):
-    """Add a biller (BIL-), paid into the EXT- US bank account `linked`."""
-    return broker("POST", "/v1/billing-accounts", {"name": name, "linked_account": linked,
-                                                    "customer_number": customer_number})
+def addr(line1, city="Springfield", state="IL", postal_code="62701"):
+    """A mailing address, as the biller directory takes it."""
+    return {"line1": line1, "city": city, "state": state, "postal_code": postal_code}
+
+
+def add_biller(name, category, address, bank=None, user="regress-bot"):
+    """Add a biller to the directory: paid by check, or by ACH with `bank` (admins)."""
+    b = {"name": name, "category": category, "address": address}
+    if bank:
+        b["bank"] = bank
+    return broker("POST", "/v1/billers", b, user=user)
+
+
+def open_bill(biller_id, customer_number, nickname=None, user="regress-bot"):
+    """Add a bill (BIL-): one's account with a biller from the directory."""
+    b = {"biller_id": biller_id, "customer_number": customer_number}
+    if nickname is not None:
+        b["nickname"] = nickname
+    return broker("POST", "/v1/billing-accounts", b, user=user)
+
+
+# The billers in the directory, by name (the regression adds its own).
+B = {}
 
 
 def kind_path(kind):
@@ -787,38 +806,107 @@ def accounts_tests():
     A["Zoe"] = json.loads(text) if s == 201 else None
     PLAIN.add("12121212")
 
-    start("Accounts: billers (BIL-)")
-    s, js, text, _ = open_biller("City Power", A["City Power Bank"]["account_ref"], "cp-1234-5678")
+    start("Accounts: the biller directory")
+    s, js, _, _ = broker("GET", "/v1/billers", user="alice")
+    check("the directory starts empty (the regression adds its own billers)", s == 200 and js == [], str(js)[:160])
+    cp_bank = {"routing_number": "021000021", "account_number": "7770001112", "account_type": "checking"}
+    s, cp, text, _ = add_biller("City Power", "utility", addr(" 1  Grid Way "), bank=cp_bank, user="alice")
+    check("an admin adds a biller with bank details: paid by ACH, its number masked, the address tidied",
+          s == 201 and cp["paid_by"] == "ach" and cp["bank"]["number_masked"] == "XXXXXX1112"
+          and cp["bank"]["routing_number"] == "021000021" and cp["address"]["line1"] == "1 Grid Way"
+          and cp["added_by"] == "alice" and "7770001112" not in text, f"{s} {text[:200]}")
+    B["City Power"] = cp if s == 201 else None
+    s, js, text, _ = broker("GET", f"/v1/billers/{cp['id']}")
+    check("... a user sees it, without its bank details or who added it",
+          s == 200 and js["paid_by"] == "ach" and "bank" not in js and "added_by" not in js
+          and "1112" not in text, text[:200])
+    s, _, text, _ = add_biller("Gas Co", "utility", addr("2 Pipe St"), bank=cp_bank)
+    check("a user can't give a biller bank details (403)", s == 403 and "only admins" in text
+          and "7770001112" not in text, f"{s} {text[:120]}")
+    s, wc, text, _ = add_biller("Water Co", "utility", addr("8 Reservoir Rd", "Lakeview", "or", "97630"))
+    check("a user adds a biller with only its mailing address: paid by check",
+          s == 201 and wc["paid_by"] == "check" and wc["address"]["state"] == "OR" and "bank" not in wc,
+          f"{s} {text[:200]}")
+    B["Water Co"] = wc if s == 201 else None
+    s, js, _, _ = add_biller("Erstwhile Cards", "card_issuer", addr("PO Box 2200", "Wilmington", "DE", "19801"))
+    B["Erstwhile Cards"] = js if s == 201 else None
+    check("... and a card issuer", s == 201 and js["category"] == "card_issuer", str(s))
+
+    def biller_refused(label, body, status=400, contains=None, user="regress-bot"):
+        s, _, text, _ = broker("POST", "/v1/billers", body, user=user)
+        check(f"refuse {label} ({status})", s == status and (not contains or contains.lower() in text.lower()),
+              f"{s} {text[:160]}")
+    good = {"name": "Gas Co", "category": "utility", "address": addr("2 Pipe St")}
+    biller_refused("a biller with no address", {"name": "Gas Co", "category": "utility"})
+    biller_refused("a state that isn't one", dict(good, address=addr("2 Pipe St", state="XX")), contains="state")
+    biller_refused("a ZIP code of 4 digits", dict(good, address=addr("2 Pipe St", postal_code="6270")),
+                   contains="ZIP")
+    biller_refused("a street address that's blank", dict(good, address=addr("  ")), contains="street")
+    biller_refused("a one-letter name", dict(good, name="G"), contains="at least 2")
+    biller_refused("an unknown kind of biller", dict(good, category="casino"))
+    biller_refused("bank details outside `bank`", dict(good, routing_number="021000021"))
+    biller_refused("the same biller again (another case, same ZIP)",
+                   dict(good, name="water co", address=addr("9 Other Rd", "Lakeview", "OR", "97630")),
+                   status=409, contains=f"biller {wc['id']}")
+    biller_refused("a biller at this Bank", dict(good, bank=dict(cp_bank, routing_number=BANK_ROUTING)),
+                   contains="this Bank", user="alice")
+    s, js, _, _ = add_biller("Water Co", "utility", addr("1 Main St", "Salem", "OR", "97301"))
+    check("... but a same-named biller elsewhere is another biller", s == 201 and js["id"] != wc["id"], str(s))
+    B["Water Co Salem"] = js if s == 201 else None
+
+    s, js, _, _ = broker("GET", "/v1/billers?q=POWER")
+    check("search: part of the name, any case", s == 200 and [b["name"] for b in js] == ["City Power"], str(js)[:160])
+    s, js, _, _ = broker("GET", "/v1/billers?q=water")
+    check("... each with its city, to tell same-named billers apart",
+          s == 200 and sorted(b["address"]["city"] for b in js) == ["Lakeview", "Salem"], str(js)[:200])
+    s, js, _, _ = broker("GET", "/v1/billers?q=er")
+    names = [b["name"] for b in js] if s == 200 else []
+    check("... names that start with it first, then the rest by name",
+          names == ["Erstwhile Cards", "City Power", "Water Co", "Water Co"], str(names))
+    s, _, text, _ = broker("GET", "/v1/billers?q=w")
+    check("... at least two characters (400)", s == 400 and "at least 2" in text, f"{s} {text[:120]}")
+    s, js, _, _ = broker("GET", "/v1/billers?q=%25%25")
+    check("... a % is a %, not a wildcard", s == 200 and js == [], str(js)[:120])
+    s, _, _, _ = broker("GET", "/v1/billers")
+    check("a user can't list the whole directory, only search it (403)", s == 403, str(s))
+    s, js, _, _ = broker("GET", "/v1/billers", user="alice")
+    check("an admin lists it all, by name", s == 200 and [b["name"] for b in js][:1] == ["City Power"]
+          and len(js) == 4, str([b["name"] for b in js]))
+
+    start("Accounts: bills (BIL-)")
+    s, js, text, _ = open_bill(cp["id"], "cp-1234-5678")
     good = (s == 201 and re.fullmatch(r"BIL-\d{8}", js["account_ref"]) and js["kind"] == "biller"
-            and js["currency"] == "USD" and js["details"]["linked_account"] == A["City Power Bank"]["account_ref"]
+            and js["currency"] == "USD" and js["name"] == "City Power" and js["details"]["biller_id"] == cp["id"]
+            and js["details"]["biller_name"] == "City Power" and js["details"]["paid_by"] == "ach"
             and js["details"]["number_masked"] == "XXXXXX5678")
-    check("add a biller: BIL-, USD, its bank account linked, the customer number masked", good, f"{s} {text[:200]}")
+    check("add a bill: BIL-, USD, with its biller (named after it), the customer number masked", good,
+          f"{s} {text[:200]}")
     A["City Power"] = js if s == 201 else None
     PLAIN.add("CP12345678")
-    s, js, text, _ = open_biller("Water Co", A["Water Co Bank"]["account_ref"], "W998877")
+    s, js, text, _ = open_bill(wc["id"], "W998877", nickname="  The   water ")
     A["Water Co"] = js if s == 201 else None
     PLAIN.add("W998877")
-    check("add a second biller", s == 201, f"{s} {text[:160]}")
+    check("a bill with a biller paid by check, and a nickname", s == 201 and js["name"] == "The water"
+          and js["details"]["paid_by"] == "check", f"{s} {text[:160]}")
 
-    def biller_refused(label, linked, number, status=400, contains=None, name="Gas Co"):
-        s, _, text, _ = open_biller(name, linked, number)
+    def bill_refused(label, biller_id, number, status=400, contains=None, nickname=None):
+        s, _, text, _ = open_bill(biller_id, number, nickname)
         check(f"refuse {label} ({status})", s == status and (not contains or contains.lower() in text.lower())
               and number not in text, f"{s} {text[:160]}")
-    biller_refused("a biller paid into one of the Bank's own accounts", A["Jane Doe"]["account_ref"], "G1",
-                   contains="EXT-")
-    biller_refused("a biller paid into a UK account", A["Oliver Smith"]["account_ref"], "G2", contains="US bank")
-    biller_refused("a biller paid into a card", A["Maria Visa"]["account_ref"], "G3", contains="US bank")
-    biller_refused("a biller paid into an account that doesn't exist", "EXT-99999999", "G4",
-                   contains="isn't one of yours")
-    biller_refused("a customer number of 16 characters", A["City Power Bank"]["account_ref"], "A" * 16)
-    biller_refused("a customer number with no letters or digits", A["City Power Bank"]["account_ref"], "-#-")
-    biller_refused("a biller without a name", A["City Power Bank"]["account_ref"], "G5", name=" ")
-    biller_refused("the same bill twice (dashes, lowercase)", A["City Power Bank"]["account_ref"], "Cp-12345678",
-                   status=409, contains=A["City Power"]["account_ref"], name="City Power again")
-    s, js, _, _ = open_biller("City Power, Jane's other bill", A["City Power Bank"]["account_ref"], "CP87654321")
+    bill_refused("a bill with a biller that isn't in the directory", 999999, "G4", contains="isn't in the directory")
+    bill_refused("a customer number of 16 characters", cp["id"], "A" * 16)
+    bill_refused("a customer number with no letters or digits", cp["id"], "-#-")
+    bill_refused("the same bill twice (dashes, lowercase)", cp["id"], "Cp-12345678",
+                 status=409, contains=A["City Power"]["account_ref"])
+    s, _, text, _ = broker("POST", "/v1/billing-accounts", {"name": "Old style", "linked_account": "EXT-00000001",
+                                                            "customer_number": "OS1"})
+    check("refuse a bill the old way, with a bank account instead of a biller (400)", s == 400, f"{s} {text[:120]}")
+    s, js, _, _ = open_bill(cp["id"], "CP87654321", nickname="City Power, Jane's other bill")
     check("the same biller with another customer number is allowed", s == 201, str(s))
     PLAIN.add("CP87654321")
     A["City Power 2"] = js if s == 201 else None
+    s, js, _, _ = open_bill(cp["id"], "cp-1234-5678", user="bob")
+    check("... and so is someone else's bill with the same number (one per owner)", s == 201, str(s))
     refs = [a["account_ref"] for a in A.values() if a]
     check("references are unique across the families", len(set(refs)) == len(refs))
     check("... and their numbers too: ACC-00001001, EXT-00001005, never the same number twice",
@@ -913,6 +1001,7 @@ def instruction_tests(A):
         ("ach", "transfer", 27182, "USD", "Sid Savings", "Jane Doe"),
         ("ach", "bill_payment", 4200, "USD", "Jane Doe", "City Power"),
         ("ach", "bill_payment", 1999, "USD", "Carla Card", "City Power"),
+        ("check", "bill_payment", 6050, "USD", "Jane Doe", "Water Co"),
         ("bacs", "payment", 250000, "GBP", "Jane Doe", "Thames Lettings"),
         ("bacs", "disbursement", 2_000_000_000, "GBP", "Sam Saver", "Oliver Smith"),
         ("sepa", "transfer", 123456, "EUR", "Jane Doe", "Jürgen Müller"),
@@ -987,14 +1076,19 @@ def instruction_tests(A):
     bad("frozen debtor (the Bank's own)", "payment", 100, "USD", R["Frozen Fiona"], R["Acme Supplies"], "frozen")
     bad("frozen biller", "bill_payment", 100, "USD", R["Jane Doe"], R["City Power 2"], "frozen")
     bad("closed creditor", "payment", 100, "GBP", R["Jane Doe"], R["Close Me UK"], "closed")
-    acct_status(A["Water Co Bank"], "frozen")
-    bad("a biller whose bank account is frozen", "bill_payment", 100, "USD", R["Jane Doe"], R["Water Co"],
-        f"its bank account {R['Water Co Bank']} is frozen")
-    acct_status(A["Water Co Bank"], "active")
-    s, js, text, _ = instr("bill_payment", 100, "USD", R["Jane Doe"], R["Water Co"], "water, once unfrozen")
-    check("... and can be paid again once it's unfrozen", s == 201 and js["rail"] == "ach", f"{s} {text[:160]}")
+    wc = B["Water Co"]
+    s, _, _, _ = broker("PATCH", f"/v1/billers/{wc['id']}", {"status": "retired"}, user="alice")
+    bad("a bill whose biller is retired", "bill_payment", 100, "USD", R["Jane Doe"], R["Water Co"],
+        f"biller {wc['id']}) is retired")
+    broker("PATCH", f"/v1/billers/{wc['id']}", {"status": "active"}, user="alice")
+    s, js, text, _ = instr("bill_payment", 100, "USD", R["Jane Doe"], R["Water Co"], "water, back again")
+    check("... and can be paid again once it's back, still by check", s == 201 and js["rail"] == "check",
+          f"{s} {text[:160]}")
     if s == 201:
         set_status(js["id"], "cancelled")
+    bad("a check in euros", "bill_payment", 100, "EUR", R["Jane Doe"], R["Water Co"], "USD")
+    bad("a check over $999,999.99", "bill_payment", 100_000_000, "USD", R["Jane Doe"], R["Water Co"],
+        "at most 999,999.99")
     bad("reference over 140 characters", "payment", 100, "USD", R["Jane Doe"], R["Acme Supplies"], ref="r" * 141)
     bad("currency with a digit", "payment", 100, "US1", R["Jane Doe"], R["Acme Supplies"])
     s, _, text, _ = broker("POST", "/v1/refunds", {"amount_minor": 1, "currency": "USD",
@@ -1033,7 +1127,7 @@ def instruction_tests(A):
     check("a type's list holds only that type", s == 200 and js and all(i["kind"] == "transfer" for i in js),
           str(s))
     s, js, _, _ = broker("GET", "/v1/bill-payments?limit=200")
-    check("... bill payments too", s == 200 and len(js) == 3 and all(i["kind"] == "bill_payment" for i in js),
+    check("... bill payments too", s == 200 and len(js) == 4 and all(i["kind"] == "bill_payment" for i in js),
           str(js)[:200])
     s, js, _, _ = broker("GET", "/v1/transactions?status=completed")
     check("book transfers are listed as completed", s == 200 and {i["rail"] for i in js} == {"book"}
@@ -1133,9 +1227,14 @@ def owner_tests():
           and landlord["account_ref"] not in text, f"{s} {text[:160]}")
     s, _, text, _ = broker("PUT", acct_path(bl) + "/owner", {"owner": "regress-bot"}, user="alice")
     check("... and an admin can't give it to someone who already has it open (409)", s == 409, f"{s} {text[:160]}")
-    s, _, text, _ = open_biller("Bob's Gas", bl["account_ref"], "5551234")
-    check("a biller is paid into one of your own bank accounts, not bob's", s == 400 and "isn't one of yours" in text,
+    s, bob_bill, text, _ = open_bill(B["Water Co"]["id"], "5551234", user="bob")
+    check("bob adds a bill: his own", s == 201 and bob_bill["owner"] == "bob", f"{s} {text[:160]}")
+    PLAIN.add("5551234")
+    s, _, text, _ = instr("bill_payment", 100, "USD", mine["account_ref"], bob_bill["account_ref"], "bob's bill")
+    check("regress-bot can't pay bob's bill: it isn't one of theirs", s == 400 and "isn't one of yours" in text,
           f"{s} {text[:160]}")
+    s, js, _, _ = broker("GET", "/v1/billing-accounts", user="bob")
+    check("... and bob sees only his own bills", s == 200 and js and all(b["owner"] == "bob" for b in js), str(s))
 
     start("Owners: instructions")
     s, t, text, _ = instr("transfer", 500, "USD", bobs["account_ref"], for_bob["account_ref"], "bob's own", user="bob")
@@ -1178,6 +1277,64 @@ def owner_tests():
     check("... and he can't ask for someone else's (403)", s == 403, str(s))
     s, js, _, _ = broker("GET", "/audit?actor=bob", user="alice")
     check("an admin can", s == 200 and js and {e["actor"] for e in js} == {"bob"}, str(s))
+
+
+def biller_switch_tests(R):
+    """A biller paid by check until an admin adds its bank details: then by ACH, its
+    pending checks too. Retired billers can't be chosen or paid."""
+    start("Billers: from check to ACH")
+    s, b, text, _ = add_biller("Brook Gardens HOA", "other", addr("3 Brook Ln", "Austin", "TX", "78701-1234"))
+    check("a user adds a check-only biller (ZIP+4)", s == 201 and b["paid_by"] == "check", f"{s} {text[:160]}")
+    s, bill, text, _ = open_bill(b["id"], "HOA-77")
+    PLAIN.add("HOA77")
+    s, p1, text, _ = instr("bill_payment", 15000, "USD", R["Jane Doe"], bill["account_ref"], "hoa dues")
+    check("... its bills are paid by check", s == 201 and p1["rail"] == "check", f"{s} {text[:160]}")
+    s, _, text, _ = broker("PATCH", f"/v1/billers/{b['id']}", {"name": "Brook Gardens"})
+    check("only admins change a biller (403)", s == 403, f"{s} {text[:120]}")
+    s, _, text, _ = broker("PATCH", f"/v1/billers/{b['id']}", {}, user="alice")
+    check("... and a change must change something (400)", s == 400, f"{s} {text[:120]}")
+    s, _, text, _ = broker("PATCH", f"/v1/billers/{b['id']}", {"bank": {"routing_number": "021000022",
+                           "account_number": "9090909", "account_type": "checking"}}, user="alice")
+    check("... with bank details that pass the checks (a bad routing number, 400)", s == 400
+          and "9090909" not in text, f"{s} {text[:120]}")
+    s, js, text, _ = broker("PATCH", f"/v1/billers/{b['id']}", {
+        "name": "Brook Gardens Homeowners", "address": addr("4 Brook Ln", "Austin", "TX", "78701"),
+        "bank": {"routing_number": "026009593", "account_number": "9090909", "account_type": "savings"}},
+        user="alice")
+    PLAIN.add("9090909")
+    check("an admin renames it, moves it and adds its bank details: paid by ACH now",
+          s == 200 and js["paid_by"] == "ach" and js["name"] == "Brook Gardens Homeowners"
+          and js["address"]["line1"] == "4 Brook Ln" and js["bank"]["number_masked"] == "XXX0909"
+          and "9090909" not in text, f"{s} {text[:200]}")
+    s, js, _, _ = broker("GET", f"/v1/transactions/{p1['id']}")
+    check("... and its pending check payment goes by ACH instead", js.get("rail") == "ach"
+          and js.get("status") == "pending", str(js)[:160])
+    s, p2, text, _ = instr("bill_payment", 2000, "USD", R["Jane Doe"], bill["account_ref"], "hoa fine")
+    check("... as does the next payment", s == 201 and p2["rail"] == "ach", f"{s} {text[:120]}")
+    _, acct, _, _ = broker("GET", f"/v1/billing-accounts/{bill['id']}")
+    check("... and the bill says so (its biller's new name too)", acct["details"]["paid_by"] == "ach"
+          and acct["details"]["biller_name"] == "Brook Gardens Homeowners", str(acct["details"]))
+    row = psql(f"SELECT detail FROM audit_log WHERE action = 'biller.change' AND target = 'biller {b['id']}' "
+               "ORDER BY id DESC LIMIT 1")
+    check("... logged, naming no number", "paid by ACH now (1 pending moved)" in row and "9090909" not in row, row)
+    for p in (p1, p2):
+        set_status(p["id"], "cancelled")
+
+    start("Billers: retired")
+    s, js, _, _ = broker("PATCH", f"/v1/billers/{b['id']}", {"status": "retired"}, user="alice")
+    check("an admin retires a biller", s == 200 and js["status"] == "retired", str(s))
+    s, js, _, _ = broker("GET", "/v1/billers?q=brook")
+    check("... it's gone from users' searches", s == 200 and js == [], str(js)[:120])
+    s, _, _, _ = broker("GET", f"/v1/billers/{b['id']}")
+    check("... and from their lookups (404)", s == 404, str(s))
+    s, js, _, _ = broker("GET", "/v1/billers?q=brook&status=retired", user="alice")
+    check("admins still find it", s == 200 and [x["id"] for x in js] == [b["id"]], str(js)[:120])
+    s, _, _, _ = broker("GET", "/v1/billers?status=retired")
+    check("... users can't list retired ones (403)", s == 403, str(s))
+    s, _, text, _ = open_bill(b["id"], "HOA-78")
+    check("no new bills with a retired biller (400)", s == 400 and "isn't in the directory" in text, f"{s} {text[:120]}")
+    s, _, text, _ = instr("bill_payment", 100, "USD", R["Jane Doe"], bill["account_ref"], "after retiring")
+    check("... nor payments of the old ones (400)", s == 400 and "retired" in text, f"{s} {text[:120]}")
 
 
 def book_payee_tests(R):
@@ -1838,6 +1995,31 @@ def settlement_file_tests(R, I, outbox):
                 PLAIN.add(r[f"{side}_card_number"] or r[f"{side}_account_number"])
     PLAIN.discard("")
 
+    s, q = write_file("check")
+    path, text = outbox_file(outbox, "check", int(q["written"])) if "written" in q else (None, "")
+    rows = list(csv.DictReader(io.StringIO(text or "")))
+    chk = I["check"][0]
+    row = next((r for r in rows if r["check_number"] == str(chk["id"])), {})
+    check("Check: a check file, one row per check", s == 303 and path and path.endswith(".csv")
+          and len(rows) == len(I["check"]), f"{q} {len(rows)} rows")
+    check("Check: made out to the biller and mailed to its address, the customer number as the memo",
+          row.get("payee_name") == "Water Co" and row.get("address_line1") == "8 Reservoir Rd"
+          and row.get("city") == "Lakeview" and row.get("state") == "OR" and row.get("postal_code") == "97630"
+          and row.get("amount") == "60.50" and row.get("currency") == "USD" and row.get("memo") == "W998877"
+          and row.get("debtor_ref") == R["Jane Doe"], str(row))
+    check("Check: no account number of the payer's (the Bank writes it) nor anyone else's",
+          ISSUED.get("jane doe") and not any(n in text for n in ISSUED.values()), "")
+    s, ins, _, _ = broker("GET", f"/v1/transactions/{chk['id']}")
+    check("Check: the payment is submitted, waiting for someone to record the result",
+          ins.get("status") == "submitted" and ins.get("rail") == "check", str(ins)[:160])
+    s, _, page, _ = req(P["settlement"], "GET", "/")
+    check("... and the Settlement page offers to record it",
+          f'action="/money/settlement/results/{chk["id"]}"' in page, str(s))
+    s, _, _, loc = req(P["settlement"], "POST", f"/results/{chk['id']}", form={"status": "completed"})
+    s2, ins, _, _ = broker("GET", f"/v1/transactions/{chk['id']}")
+    check("... recorded there as cashed: completed", s == 303 and ins.get("status") == "completed",
+          f"{s} {loc} {ins.get('status')}")
+
     start("Settlement app: CSV formula injection")
     s, evil, _, _ = open_ext("=HYPERLINK(\"http://x\")", {"kind": "card", "card_number": "4000056655665556",
                                                            "exp_month": 1, "exp_year": FAR}, "USD")
@@ -1921,6 +2103,7 @@ def settlement_file_tests(R, I, outbox):
 
 MIGRATIONS = os.path.join(REPO, "services", "broker", "migrations")
 FAMILIES_MIGRATION = "20261128000000_account_families.sql"
+BILLERS_MIGRATION = "20261204000000_billers.sql"
 
 
 def lpsql(sql, db="legacy"):
@@ -1935,6 +2118,47 @@ def psql_in(db, sql=None, stdin=None):
     if out.returncode != 0:
         raise RuntimeError(out.stderr)
     return out.stdout.strip()
+
+
+def bills_migration_tests():
+    """A database from before the biller directory, with a bill that names a bank account
+    instead of a biller: the migration closes it (a biller needs an address it never had),
+    keeping its history."""
+    import hashlib
+    start("Migration: bills from before the directory")
+    psql("CREATE DATABASE prebillers")
+    files = sorted(f for f in os.listdir(MIGRATIONS) if f.endswith(".sql"))
+    older = files[:files.index(BILLERS_MIGRATION)]
+    psql_in("prebillers", stdin="""CREATE TABLE _sqlx_migrations (
+        version BIGINT PRIMARY KEY, description TEXT NOT NULL,
+        installed_on TIMESTAMPTZ NOT NULL DEFAULT now(), success BOOLEAN NOT NULL,
+        checksum BYTEA NOT NULL, execution_time BIGINT NOT NULL);""")
+    for name in older:
+        sql = open(os.path.join(MIGRATIONS, name), "rb").read()
+        psql_in("prebillers", stdin=sql.decode("utf-8"))
+        version, desc = name[:-4].split("_", 1)
+        lpsql(f"INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) "
+              f"VALUES ({version}, '{desc.replace('_', ' ')}', true, "
+              f"'\\x{hashlib.sha384(sql).hexdigest()}', 1)", db="prebillers")
+    seal = "00" * 60
+    fp = lambda n: f"decode(repeat('{n:02x}', 32), 'hex')"
+    lpsql("INSERT INTO account_refs (account_ref, family) VALUES ('EXT-00000001', 'external'), "
+          "('BIL-00000002', 'billing')", db="prebillers")
+    lpsql("INSERT INTO external_accounts (account_ref, name, currency, kind, routing_number, account_type, number_sealed, "
+          f"number_masked, fingerprint, sealed_ref, owner) VALUES ('EXT-00000001', 'Old Power Bank', 'USD', 'us_bank', "
+          f"'021000021', 'checking', decode('{seal}', 'hex'), 'XXXX1234', {fp(1)}, 'EXT-00000001', 'rbeartest')",
+          db="prebillers")
+    lpsql("INSERT INTO billing_accounts (account_ref, name, linked_account, number_sealed, number_masked, "
+          f"fingerprint, owner) VALUES ('BIL-00000002', 'Old Power', 'EXT-00000001', decode('{seal}', 'hex'), "
+          f"'XX99', {fp(2)}, 'rbeartest')", db="prebillers")
+    out = broker_migrate(BROKER_DB_PASSWORD, url=ADMIN_URL.replace("/payments?", "/prebillers?"))
+    check("broker migrate runs over a database that has bills", out.returncode == 0, out.stderr[-300:])
+    row = lpsql("SELECT status || '|' || coalesce(biller_id::text, 'none') || '|' || name FROM billing_accounts",
+                db="prebillers")
+    check("... and closes them, with no biller, keeping their name", row == "closed|none|Old Power", row)
+    row = lpsql("SELECT kind || '|' || status || '|' || coalesce(biller_name, 'none') FROM account_directory "
+                "WHERE account_ref = 'BIL-00000002'", db="prebillers")
+    check("... still listed as a closed bill", row == "biller|closed|none", row)
 
 
 def migration_tests(keys, R):
@@ -2694,32 +2918,81 @@ def web_tests(R):
     check("freeze via the page",
           s == 303 and broker("GET", f"/v1/external-accounts/{newid}", user="alice")[1]["status"] == "frozen")
     req(P["external"], "POST", f"/accounts/{newid}/status", form={"status": "active"})
-    s, _, page, _ = req(P["external"], "GET", "/billers")
+    s, _, page, _ = req(P["external"], "GET", "/bills")
     page = re.sub(r'placeholder="[^"]*"', "", page)
-    check("the billers tab lists billers, masked", s == 200 and R["City Power"] in page and "XXXXXX5678" in page
+    check("the bills tab lists bills with their billers, masked", s == 200 and R["City Power"] in page
+          and "XXXXXX5678" in page and "City Power · paid electronically" in page
           and not any(p in page for p in PLAIN), str(s))
-    linked = options(page, "linked_account")
-    check("... and offers only active US bank accounts to pay them into",
-          R["City Power Bank"] in linked and R["Oliver Smith"] not in linked and R["Maria Visa"] not in linked
-          and R["Frozen Fred"] not in linked and R["Jane Doe"] not in linked, str(linked))
-    s, _, page, _ = req(P["external"], "POST", "/billers",
-                        form={"name": "Web Gas", "linked_account": R["Oliver Smith"], "customer_number": "WG777001"})
-    check("a rejected biller doesn't echo the customer number", s == 400 and "WG777001" not in page
-          and 'value="Web Gas"' in page and "form-error" in page, str(s))
-    s, _, page, _ = req(P["external"], "POST", "/billers",
-                        form={"name": "Web Gas", "linked_account": R["City Power Bank"], "customer_number": "WG777001"})
-    check("an admin's own biller can't be paid into someone else's bank account (regress-bot's)",
-          s == 400 and "t one of yours" in page, str(s))
-    s, _, _, loc = req(P["external"], "POST", "/billers",
-                       form={"name": "Web Gas", "linked_account": R["City Power Bank"], "customer_number": "WG777001",
+    cp, wc = B["City Power"], B["Water Co"]
+    s, _, page, _ = req(P["external"], "GET", "/bills?q=water")
+    check("search the directory from it: each match with its city, how it's paid and a Choose link",
+          s == 200 and "Lakeview, OR" in page and "Salem, OR" in page and "by check" in page
+          and f'/bills?biller={wc["id"]}#open' in page, str(s))
+    s, _, page, _ = req(P["external"], "GET", "/bills?q=w")
+    check("... too short a search says so", s == 200 and "at least 2" in page)
+    s, _, page, _ = req(P["external"], "GET", "/bills?q=zzzz")
+    check("... no match offers to add the biller", s == 200 and "/billers#add" in page and "Not listed?" in page)
+    s, _, page, _ = req(P["external"], "GET", f"/bills?biller={wc['id']}")
+    check("choosing one shows the bill form for it", s == 200 and f'name="biller_id" value="{wc["id"]}"' in page
+          and "8 Reservoir Rd, Lakeview, OR 97630" in page)
+    s, _, page, _ = req(P["external"], "GET", "/bills?biller=999999")
+    check("... a biller that isn't there says so", s == 200 and "Biller 999999 isn" in page)
+    s, _, page, _ = req(P["external"], "POST", "/bills",
+                        form={"biller_id": str(wc["id"]), "nickname": "Web water", "customer_number": "WG7770017777777A"})
+    s2, _, page2, _ = req(P["external"], "POST", "/bills",
+                          form={"biller_id": str(wc["id"]), "nickname": "Web water", "customer_number": "WG777001"})
+    check("a rejected bill doesn't echo the customer number, and keeps the biller and nickname",
+          s == 400 and "WG7770017777777A" not in page and 'value="Web water"' in page and "form-error" in page
+          and f'value="{wc["id"]}"' in page, str(s))
+    s, _, _, loc = req(P["external"], "POST", "/bills",
+                       form={"biller_id": str(wc["id"]), "nickname": "Web water", "customer_number": "WG777001",
                              "owner": "regress-bot"})
-    check("add a biller via the form, for regress-bot (the admin's owner field)",
-          s == 303 and "/billers?opened=" in loc, f"{s} {loc}")
+    check("add a bill via the form, for regress-bot (the admin's owner field)",
+          s2 in (303, 409) and s == 303 and "/bills?opened=" in loc, f"{s2} {s} {loc}")
     PLAIN.add("WG777001")
     bid = int(loc.split("opened=")[1]) if "opened=" in loc else 0
-    s, _, _, loc = req(P["external"], "POST", f"/billers/{bid}/status", form={"status": "frozen"})
-    check("freeze a biller via the page",
+    s, _, _, loc = req(P["external"], "POST", f"/bills/{bid}/status", form={"status": "frozen"})
+    check("freeze a bill via the page",
           s == 303 and broker("GET", f"/v1/billing-accounts/{bid}", user="alice")[1]["status"] == "frozen", f"{s} {loc}")
+    s, _, _, loc = req(P["external"], "GET", "/billers")
+    s, _, page, _ = req(P["external"], "GET", "/billers")
+    check("the billers tab (an admin): the whole directory, bank details masked",
+          s == 200 and "City Power" in page and "Erstwhile Cards" in page and "XXXXXX1112" in page
+          and "7770001112" not in page and "Added by" in page, str(s))
+    s, _, page, _ = req(P["external"], "GET", "/billers", headers={"authorization": BOB_AUTH})
+    check("... bob (a user) gets a search, not the list", s == 200 and "Erstwhile Cards" not in page
+          and 'name="q"' in page and "Bank details" not in page, str(s))
+    s, _, page, _ = req(P["external"], "GET", "/billers?q=power", headers={"authorization": BOB_AUTH})
+    check("... and finds a biller by name, without its bank details", s == 200 and "City Power" in page
+          and "XXXXXX1112" not in page and "1 Grid Way" in page, str(s))
+    form = {"name": "Web Sewer", "category": "utility", "line1": "5 Drain St", "city": "Reno", "state": "NV",
+            "postal_code": "8950"}
+    s, _, page, _ = req(P["external"], "POST", "/billers", form=form, headers={"authorization": BOB_AUTH})
+    check("a rejected biller is shown again with what was typed", s == 400 and 'value="Web Sewer"' in page
+          and 'value="5 Drain St"' in page and "ZIP" in page, str(s))
+    s, _, _, loc = req(P["external"], "POST", "/billers", form=dict(form, postal_code="89501"),
+                       headers={"authorization": BOB_AUTH})
+    check("bob adds one: it joins the directory", s == 303 and "/billers?added=" in loc, f"{s} {loc}")
+    sid = int(loc.split("added=")[1]) if "added=" in loc else 0
+    s, _, page, _ = req(P["external"], "GET", f"/billers?added={sid}", headers={"authorization": BOB_AUTH})
+    check("... paid by check, and the page says where to go next", "Web Sewer is in the directory, paid by check"
+          in page and "Bills tab" in page)
+    s, _, page, _ = req(P["external"], "POST", "/billers", headers={"authorization": BOB_AUTH},
+                        form=dict(form, name="Web Pipes", postal_code="89501", routing_number="021000021",
+                                  account_number="31313131", account_type="checking"))
+    check("... but can't give one bank details (the Broker refuses; the number isn't echoed)",
+          s == 400 and "Only admins" in page and "31313131" not in page, str(s))
+    edit = dict(form, name="Web Sewer Co", postal_code="89501", routing_number="011000015",
+                account_number="31313131", account_type="checking", status="active")
+    s, _, page, _ = req(P["external"], "POST", f"/billers/{sid}", form=edit, headers={"authorization": BOB_AUTH})
+    check("... nor change one (403, shown)", s == 400 and "Only admins" in page, str(s))
+    s, _, _, loc = req(P["external"], "POST", f"/billers/{sid}", form=edit)
+    s2, js, _, _ = broker("GET", f"/v1/billers/{sid}", user="alice")
+    check("an admin edits it on the page: renamed, paid by ACH", s == 303 and "/billers?changed=" in loc
+          and js.get("name") == "Web Sewer Co" and js.get("paid_by") == "ach", f"{s} {loc} {js}")
+    PLAIN.add("31313131")
+    s, _, page, _ = req(P["external"], "GET", f"/billers?changed={sid}")
+    check("... and says so", "Web Sewer Co saved: paid electronically (ACH)." in page)
 
     start("Web apps: Instructions (payments and transfers)")
     s, _, page, _ = req(P["instructions"], "GET", "/")
@@ -3268,8 +3541,10 @@ def main():
         fx_tests(R)
         settlement_file_tests(R, I, outbox)
         book_payee_tests(R)
+        biller_switch_tests(R)
         correspondent_tests(R, I, outbox)
         migration_tests(keys, R)
+        bills_migration_tests()
         settlement_api_tests(R)
         access_tests(R)
         tls_tests()

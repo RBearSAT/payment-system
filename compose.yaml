@@ -220,6 +220,8 @@ services:
       CORRESPONDENT_URL: https://correspondent-mock:3000
       CORRESPONDENT_TOKEN: ${CORRESPONDENT_TOKEN}
       BROKER_CA: /certs/ca.crt
+      # Development: made-up billers in an empty directory (some paid by check).
+      SEED_BILLERS: "true"
     volumes:
       - *ca
       - ./certs/broker.crt:/certs/broker.crt:ro

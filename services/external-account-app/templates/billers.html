@@ -4,98 +4,127 @@
 
 {% block content %}
 <h1>Billers</h1>
-<p class="muted">Companies the Bank's own accounts pay bills to, in <a href="/money/bill-payments">Bill payments</a>.</p>
+<p class="muted">The directory of companies people pay bills to, shared by everyone. Each has a mailing address and is paid by check there, until an admin adds its bank details: then it's paid electronically (ACH). Add your own account with one on the <a href="{{ app.base }}/bills">Bills</a> tab.</p>
 
 {% if let Some(n) = notice %}
   <p class="notice{% if n.is_error %} error{% endif %}" role="status">{{ n.text }}</p>
 {% endif %}
 
-<details class="card new-form" id="open"{% if form_open %} open{% endif %}>
-  <summary>+ Add biller</summary>
+<form method="get" action="{{ app.base }}/billers" class="card form-grid accounts-form" role="search">
+  <label class="wide">Search <span class="hint">at least 2 characters of a biller's name</span>
+    <input name="q" value="{{ q }}" maxlength="60" placeholder="e.g. Water" minlength="2"{% if !admin %} required{% endif %}>
+  </label>
+  <div class="wide"><button type="submit">Search</button>{% if searched && admin %} <a href="{{ app.base }}/billers">Show all</a>{% endif %}</div>
+</form>
+{% if let Some(why) = search_error %}<p class="notice error" role="status">{{ why }}</p>{% endif %}
+
+<details class="card new-form" id="add"{% if form_open %} open{% endif %}>
+  <summary>+ Add a biller</summary>
   {% if let Some(msg) = form_error %}<p class="form-error">{{ msg }}</p>{% endif %}
-  {% if payees.is_empty() %}
-    <p class="muted">A biller is paid into its own bank account: first add that as a US bank account on the <a href="{{ app.base }}">Funding</a> tab.</p>
-  {% else %}
   <form method="post" action="{{ app.base }}/billers" class="form-grid accounts-form" autocomplete="off">
-    <label>Biller name
-      <input name="name" value="{{ form.name }}" maxlength="100" placeholder="e.g. City Power &amp; Light" required>
+    <label>Name
+      <input name="name" value="{{ form.name }}" maxlength="60" placeholder="e.g. Clearwater Utilities" required>
     </label>
-    <label>Paid into <span class="hint">the biller's US bank account</span>
-      <select name="linked_account" required>
-        {% for (r, label) in payees %}<option value="{{ r }}"{% if form.linked_account == *r %} selected{% endif %}>{{ label }}</option>{% endfor %}
+    <label>Kind
+      <select name="category" required>
+        <option value="">Choose…</option>
+        {% for c in categories %}<option value="{{ c.as_str() }}"{% if form.category == c.as_str() %} selected{% endif %}>{{ c.label() }}</option>{% endfor %}
       </select>
     </label>
-    <label>Customer number <span class="hint">your account number with the biller</span>
-      <input name="customer_number" maxlength="20" placeholder="e.g. 55012345" required autocomplete="off" class="upper">
+    <label class="wide">Street address <span class="hint">where its payments are mailed</span>
+      <input name="line1" value="{{ form.line1 }}" maxlength="60" placeholder="e.g. PO Box 2200" required>
     </label>
-    <p class="wide muted sensitive-note">The customer number is encrypted as soon as it reaches the Broker and from then on only shown as Xs and its last 4 characters. It goes into each bill payment, so the biller knows whose bill is paid.{% if form_error.is_some() %} For your safety it isn't filled in again: please re-type it.{% endif %}</p>
+    <label class="wide">Address line 2 <span class="hint">optional</span>
+      <input name="line2" value="{{ form.line2 }}" maxlength="60">
+    </label>
+    <label>City <input name="city" value="{{ form.city }}" maxlength="40" required></label>
+    <label>State <input name="state" value="{{ form.state }}" maxlength="2" placeholder="CA" required class="upper"></label>
+    <label>ZIP code <input name="postal_code" value="{{ form.postal_code }}" maxlength="10" placeholder="94105" required inputmode="numeric"></label>
     {% if admin %}
-      <label>Owner <span class="hint">blank: yours</span>
-        <input name="owner" value="{{ form.owner }}" maxlength="64" placeholder="an Identity user name" autocapitalize="off" spellcheck="false">
-      </label>
+      <fieldset class="wide">
+        <legend>Bank details <span class="hint">optional: with them it's paid by ACH</span></legend>
+        <label>Routing number <input name="routing_number" value="{{ form.routing_number }}" maxlength="9" inputmode="numeric"></label>
+        <label>Account number <input name="account_number" maxlength="17" inputmode="numeric" autocomplete="off"></label>
+        <label>Account type
+          <select name="account_type">
+            <option value="">Choose…</option>
+            {% for t in account_types %}<option value="{{ t.as_str() }}"{% if form.account_type == t.as_str() %} selected{% endif %}>{{ t.label() }}</option>{% endfor %}
+          </select>
+        </label>
+      </fieldset>
+    {% else %}
+      <p class="wide muted">It joins the directory for everyone, paid by check. Admins can correct it and add its bank details.</p>
     {% endif %}
     <div class="wide"><button type="submit">Add biller</button></div>
   </form>
-  {% endif %}
 </details>
 
+{% if admin && !searched %}
 <nav class="tabs" aria-label="Filter by status">
-  {% for tab in tabs %}
+  {% for tab in status_tabs %}
     <a href="{{ tab.href }}"{% if tab.active %} class="active" aria-current="page"{% endif %}>{{ tab.label }}</a>
   {% endfor %}
 </nav>
+{% endif %}
 
+{% if searched || admin %}
 <section class="card flush">
   {% if rows.is_empty() %}
-    <p class="empty muted">
-      {% if let Some(s) = filter %}No {{ s }} accounts.{% else %}No billers yet. Use "+ Add biller" above to add one.{% endif %}
-    </p>
+    <p class="empty muted">{% if searched %}No biller's name contains "{{ q }}".{% else %}No billers.{% endif %}</p>
   {% else %}
     <div class="table-wrap">
       <table>
         <thead>
           <tr>
-            <th>Reference</th><th>Holder</th><th>Kind</th><th>Paid into</th><th>Number</th>
-            <th>Currency</th><th>Opened</th>{% if admin %}<th>Owner</th>{% endif %}<th>Status</th><th><span class="sr-only">Actions</span></th>
+            <th>Biller</th><th>Kind</th><th>Address</th><th>Paid</th>
+            {% if admin %}<th>Bank details</th><th>Added by</th><th>Status</th>{% endif %}<th><span class="sr-only">Actions</span></th>
           </tr>
         </thead>
         <tbody>
-          {% for a in rows %}
+          {% for b in rows %}
             <tr>
-              <td><code>{{ a.account_ref }}</code></td>
-              <td>{{ a.name }}</td>
-              <td>{{ a.kind }}</td>
-              <td class="nowrap">{% if !a.bank_code.is_empty() %}<span class="muted">{{ a.bank_code_label }}</span> <code>{{ a.bank_code }}</code>{% endif %}</td>
-              <td><span class="masked">{{ a.number }}</span></td>
-              <td>{{ a.currency }}</td>
-              <td class="nowrap">{{ a.opened }}</td>
-              {% if admin %}<td>{{ a.owner }}</td>{% endif %}
-              <td><span class="status status-{{ a.status }}">{{ a.status }}</span></td>
+              <td>{{ b.name }}</td>
+              <td>{{ b.category }}</td>
+              <td>{{ b.address }}</td>
+              <td class="nowrap">{{ b.paid_by }}</td>
+              {% if admin %}
+                <td class="nowrap">{% if b.electronic %}<span class="masked">{{ b.bank }}</span>{% else %}<span class="muted">none</span>{% endif %}</td>
+                <td>{{ b.added_by }}</td>
+                <td>{% if b.retired %}<span class="status status-closed">retired</span>{% else %}<span class="status status-active">active</span>{% endif %}</td>
+              {% endif %}
               <td class="row-actions">
-                {% if a.can_freeze || a.can_unfreeze || a.can_close %}
-                  <form method="post" action="{{ app.base }}/billers/{{ a.id }}/status">
-                    <input type="hidden" name="filter" value="{% if let Some(s) = filter %}{{ s }}{% endif %}">
-                    {% if a.can_freeze %}<button name="status" value="frozen" class="small secondary">Freeze</button>{% endif %}
-                    {% if a.can_unfreeze %}<button name="status" value="active" class="small">Unfreeze</button>{% endif %}
-                    {% if a.can_close %}
-                      {# Closing is permanent, so it takes a second click. #}
-                      <details class="confirm">
-                        <summary class="small danger">Close…</summary>
-                        <div class="confirm-box">
-                          <span>Close <code>{{ a.account_ref }}</code> for good?</span>
-                          <button name="status" value="closed" class="small danger-solid">Yes, close</button>
-                        </div>
-                      </details>
-                    {% endif %}
-                  </form>
-                {% endif %}
-                {% if admin && a.status != AccountStatus::Closed %}
+                {% if !b.retired %}<a class="button small secondary" href="{{ app.base }}/bills?biller={{ b.id }}#open">Add a bill</a>{% endif %}
+                {% if admin %}
                   <details class="confirm">
-                    <summary class="small secondary">Give to…</summary>
-                    <form method="post" action="{{ app.base }}/billers/{{ a.id }}/owner" class="confirm-box">
-                      <input type="hidden" name="filter" value="{% if let Some(s) = filter %}{{ s }}{% endif %}">
-                      <label>New owner <input name="owner" maxlength="64" required autocapitalize="off" spellcheck="false" placeholder="user name"></label>
-                      <button class="small">Give</button>
+                    <summary class="small secondary">Edit…</summary>
+                    <form method="post" action="{{ app.base }}/billers/{{ b.id }}" class="confirm-box form-grid" autocomplete="off">
+                      <label>Name <input name="name" value="{{ b.raw.name }}" maxlength="60" required></label>
+                      <label>Kind
+                        <select name="category">
+                          {% for c in categories %}<option value="{{ c.as_str() }}"{% if b.raw.category == *c %} selected{% endif %}>{{ c.label() }}</option>{% endfor %}
+                        </select>
+                      </label>
+                      <label>Street address <input name="line1" value="{{ b.raw.address.line1 }}" maxlength="60" required></label>
+                      <label>Address line 2 <input name="line2" value="{{ b.raw.address.line2 }}" maxlength="60"></label>
+                      <label>City <input name="city" value="{{ b.raw.address.city }}" maxlength="40" required></label>
+                      <label>State <input name="state" value="{{ b.raw.address.state }}" maxlength="2" required class="upper"></label>
+                      <label>ZIP code <input name="postal_code" value="{{ b.raw.address.postal_code }}" maxlength="10" required></label>
+                      <label>{% if b.electronic %}New routing number{% else %}Routing number{% endif %} <span class="hint">{% if b.electronic %}blank: keep{% else %}to pay by ACH{% endif %}</span>
+                        <input name="routing_number" maxlength="9" inputmode="numeric"></label>
+                      <label>Account number <input name="account_number" maxlength="17" inputmode="numeric" autocomplete="off"></label>
+                      <label>Account type
+                        <select name="account_type">
+                          <option value="">Choose…</option>
+                          {% for t in account_types %}<option value="{{ t.as_str() }}">{{ t.label() }}</option>{% endfor %}
+                        </select>
+                      </label>
+                      <label>Status
+                        <select name="status">
+                          <option value="active"{% if !b.retired %} selected{% endif %}>Active</option>
+                          <option value="retired"{% if b.retired %} selected{% endif %}>Retired: no new bills or payments</option>
+                        </select>
+                      </label>
+                      <button class="small">Save</button>
                     </form>
                   </details>
                 {% endif %}
@@ -105,9 +134,7 @@
         </tbody>
       </table>
     </div>
-    {% if rows.len() as i64 >= limit %}
-      <p class="muted table-note">Showing the latest {{ limit }}.</p>
-    {% endif %}
   {% endif %}
 </section>
+{% endif %}
 {% endblock %}
