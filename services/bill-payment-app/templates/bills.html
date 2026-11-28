@@ -1,10 +1,10 @@
 {% extends "base.html" %}
 
-{% block title %}Bills{% endblock %}
+{% block title %}My bills{% endblock %}
 
 {% block content %}
-<h1>Bills</h1>
-<p class="muted">{% if admin %}Everyone's{% else %}Your{% endif %} accounts with billers, paid from the Bank's own accounts in <a href="/money/bill-payments">Bill payments</a>. A biller with bank details is paid electronically (ACH); one with only a mailing address, by check.</p>
+<h1>{% if admin %}Bills{% else %}My bills{% endif %}</h1>
+<p class="muted">{% if admin %}Everyone's{% else %}Your{% endif %} accounts with billers, paid from your accounts at this Bank on <a href="{{ app.base }}">Pay a bill</a>. A biller with bank details is paid electronically (ACH); one with only a mailing address, by check.</p>
 
 {% if let Some(n) = notice %}
   <p class="notice{% if n.is_error %} error{% endif %}" role="status">{{ n.text }}</p>

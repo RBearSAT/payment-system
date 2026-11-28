@@ -10,8 +10,8 @@ Broker**, the only thing that talks to the Postgres database:
   browser ─────────▶│  /identity      → Identity                   │
                     │  /accounts      → Account Management         │
                     │  /money         → Money (the overview)       │
-                    │  /money/instructions,                        │
-                    │  /money/disbursements, /money/bill-payments, │
+                    │  /money/transfers, /money/bill-payments,     │
+                    │  /money/disbursements,                       │
                     │  /money/accounts, /money/settlement          │
                     │                 → their components           │
                     └───────┬───────────────────────┬──────────────┘
@@ -27,11 +27,11 @@ Broker**, the only thing that talks to the Postgres database:
 | `bank` | `services/bank/` | **The Bank**: the one public address. Routes each path to its function (`k8s/bank/functions.toml`) and serves the home page. |
 | `identity` | `services/identity/` | Sign-in, sessions and users. |
 | `broker` | `services/broker/` | JSON API. The only service that talks to the database. Manages payment instructions (payments, transfers, disbursements, bill payments) and the three account families. |
-| `instruction-app` | `services/instruction-app/` | Web interface for payments and transfers, in one place: the Broker says which each one is. It replaced `payment-app` and `transfer-app`. |
+| `instruction-app` | `services/instruction-app/` | **Funds Transfer** (`/money/transfers`): payments and transfers between deposit accounts, in one place: the Broker says which each one is. It replaced `payment-app` and `transfer-app`, and was called Instructions (`/money/instructions`) until phase 9. |
 | `disbursement-app` | `services/disbursement-app/` | Web interface for disbursements (refunds, payroll, loan payouts). |
-| `bill-payment-app` | `services/bill-payment-app/` | Web interface for bill payments: the Bank's deposits paying bills, and its own credit cards. |
+| `bill-payment-app` | `services/bill-payment-app/` | **Bill Payment** (`/money/bill-payments`): the Bank's deposits paying bills and its own credit cards, the bills a person pays (BIL-, cards issued elsewhere among them), and the directory of billers. |
 | `account-app` | `services/account-app/` | **Account Management**: the Bank's own accounts (ACC-): opens deposits, issues credit cards, freezes and closes them. |
-| `external-account-app` | `services/external-account-app/` | **External accounts** (`/money/accounts`): accounts at other banks (EXT-), bills (BIL-), cards issued elsewhere among them, and the directory of billers. |
+| `external-account-app` | `services/external-account-app/` | **External accounts** (`/money/accounts`): accounts at other banks (EXT-), in the US and abroad. |
 | `settlement-app` | `services/settlement-app/` | Writes the transaction files sent to the banks. The only holder of the private key. |
 | `money-app` | `services/money-app/` | **Money**: the overview of its components, with live status and headline numbers, and the Activity page. |
 | `common` | `crates/common/` | Shared code: server setup, the Broker client and its API types, account rules, and the web app shell. |
@@ -40,9 +40,10 @@ Broker**, the only thing that talks to the Postgres database:
 All of it is Rust (axum, sqlx, askama) in one Cargo workspace.
 
 **Start at the Bank** (https://bank.localhost). Its home page has a card for each function
-you may use (Account Management, Identity, Money), each with an up/down indicator and
-headline numbers. **Money** (`/money`) has a card for Instructions, Disbursements,
-Bill payments, Accounts, External accounts and Settlement, with instruction counts and
+you may use (Identity, Account Management, Funds Transfer, Bill Payment, Money), each with
+an up/down indicator, and some with headline numbers. **Money** (`/money`) has a card for
+Funds Transfer, Disbursements, Bill Payment, Accounts, External accounts and Settlement,
+with instruction counts and
 completed volume per currency, account counts by status, or files written, plus the
 Broker and database status. The "Bank" header link
 leads back to the home page. If the Broker is down the pages still load, just without
@@ -53,16 +54,19 @@ with their numbers encrypted (see [Accounts](#accounts)): the Bank's own (`ACC-`
 and the credit cards it issues), external ones (`EXT-`: US, UK, EU and other foreign bank
 accounts) and bills (`BIL-`, one's account with a biller from the
 shared [biller directory](#billers)). **Cards are bills:** a card is only ever paid, never
-paid from. The Bank's own cards are paid from Bill payments, by book; a card issued elsewhere
+paid from. The Bank's own cards are paid from Bill Payment, by book; a card issued elsewhere
 is added as a bill, its issuer the biller. **Account Management** opens the Bank's own;
-**External accounts** (`/money/accounts`) adds outside accounts and bills. Every
+**External accounts** (`/money/accounts`) adds outside accounts; **Bill Payment**
+(`/money/bill-payments`) adds bills and billers. Every
 account belongs to a person, and you see only your own; admins see everyone's, and alone
 freeze, unfreeze, close or give one to someone else (see [Owners](#owners)).
-**Instructions** (payments and transfers), **Disbursements** and **Bill payments** create
+**Funds Transfer** (payments and transfers), **Disbursements** and **Bill Payment** create
 instructions between accounts picked from a list; all three are the same shared page
-(`crates/common/src/instruction_pages.rs`) set up for their collection. On Instructions
+(`crates/common/src/instruction_pages.rs`) set up for their collection. Funds Transfer
+offers deposit accounts only (ACC- deposits, and EXT- accounts at other banks); Bill
+Payment pays from the Bank's own deposits only, never from another bank. On Funds Transfer
 you don't say which kind: between two of your own accounts it's a transfer, to anyone
-else a payment (the old `/money/payments` and `/money/transfers` paths lead there). Between two of
+else a payment (the old `/money/payments` and `/money/instructions` paths lead there). Between two of
 the Bank's own accounts money moves at once (a book transfer); everything else goes out in
 a file: **Settlement** writes each rail's transaction file (NACHA, Bacs, SEPA, wire, checks)
 to its outbox, and then records the bank's answer for each instruction (Complete / Fail);
@@ -213,7 +217,7 @@ pays in US dollars; the payee gets their own currency.
    someone else (403); get a new one. The instruction keeps both amounts, the rate, the
    mid rate, the markup and the quote: the rate is never worked out again.
 
-On the **Instructions and Disbursements pages**, choosing a payee abroad shows the
+On the **Funds Transfer and Disbursements pages**, choosing a payee abroad shows the
 quote first: both amounts, the rate (and the mid-market rate it came from), the rail and
 when it runs out. Give the amount in either currency: the paying account's (what leaves
 it) or the payee's (what arrives). Nothing is paid until **Confirm and pay**. A quote that
@@ -271,7 +275,7 @@ number is never used twice (`ACC-00001001`, then `EXT-00001002`). References can
 |---|---|---|---|
 | Bank | `ACC-` | This Bank's own accounts: deposits, and the credit cards it issues. Always USD | Account Management (`/accounts`) |
 | External | `EXT-` | Accounts at other banks (cards issued elsewhere were too, until they became bills) | External accounts (`/money/accounts`) |
-| Billing | `BIL-` | Bills: one person's account with a biller from the directory (City Power), paid by ACH or check as the biller is | External accounts → Bills |
+| Billing | `BIL-` | Bills: one person's account with a biller from the directory (City Power), paid by ACH or check as the biller is | Bill Payment → My bills |
 
 | Kind | Family | Encrypted, shown masked | Plain, shown in full | Checks | Currency |
 |---|---|---|---|---|---|
@@ -541,7 +545,7 @@ prints a fresh set:
 | `FINGERPRINT_KEY` | Broker | spot duplicate accounts |
 | `SEAL_PRIVATE_KEY` | **Settlement app only** | open numbers to write files |
 | `SETTLEMENT_TOKEN` | Broker, Settlement app | the Settlement app's calls: `/settlement`, bank results |
-| `APP_TOKEN` | Broker, Instructions, Disbursements, Bill payments, Accounts, External accounts, Money | the other web apps' calls to the Broker |
+| `APP_TOKEN` | Broker, Funds Transfer, Disbursements, Bill Payment, Accounts, External accounts, Money | the other web apps' calls to the Broker |
 | `IDENTITY_SIGNING_KEY` | **Identity only** | signs the identity tokens the components pass to the Broker |
 | `IDENTITY_PUBLIC_KEY` | Broker | checks them |
 | `SESSION_CHECK_TOKEN` | Identity, the Bank, every component | asking Identity whether a session is good |
@@ -850,7 +854,7 @@ and `k8s/network-policy.yaml` narrows that further:
 |---|---|---|
 | Bank | Traefik, on 3000 | Identity and the components (3000), DNS |
 | Identity | the Bank and the components, on 3000 | Postgres (5432), DNS |
-| Instructions, Disbursements, Bill payments, Accounts, External accounts, Settlement | the Bank, and Money's `/health` checks, on 3000 | Identity, the Broker (8080), DNS |
+| Funds Transfer, Disbursements, Bill Payment, Accounts, External accounts, Settlement | the Bank, and Money's `/health` checks, on 3000 | Identity, the Broker (8080), DNS |
 | Money | the Bank, on 3000 | Identity, the Broker, the four components (3000), DNS |
 | Broker | the five components, on 8080 | Postgres (5432), DNS |
 | Postgres | the Broker and Identity, on 5432 | nothing |
@@ -923,7 +927,7 @@ BROKER_URL=https://localhost:8080 BROKER_CA=certs/ca.crt OUTBOX_DIR=./outbox POR
   cargo run -p settlement-app
 
 # A component (needs APP_TOKEN, IDENTITY_URL and SESSION_CHECK_TOKEN; Broker defaults to
-# http://localhost:8080). Its pages are under its path: http://localhost:3001/money/instructions
+# http://localhost:8080). Its pages are under its path: http://localhost:3001/money/transfers
 BROKER_URL=https://localhost:8080 BROKER_CA=certs/ca.crt IDENTITY_URL=http://localhost:3006 PORT=3001 \
   cargo run -p instruction-app
 
@@ -993,7 +997,9 @@ outbox files for a look afterwards; `--no-build` skips the build. Postgres uses 
 | Change the mock correspondent bank | `services/correspondent-mock/` (`files.rs` checks files, `rates.rs` the rates); deployed by `k8s/correspondent-mock.yaml` |
 | Change how batches are claimed | `services/broker/src/settlement.rs` (types: `crates/common/src/settlement.rs`) |
 | Change Account Management (the Bank's own accounts) | `services/account-app/src/pages.rs`, `services/account-app/templates/accounts.html` |
-| Change the External accounts, Bills or Billers pages | `services/external-account-app/src/pages.rs`, `services/external-account-app/templates/` |
+| Change the External accounts page | `services/external-account-app/src/pages.rs`, `services/external-account-app/templates/` |
+| Change the My bills or Billers pages | `services/bill-payment-app/src/bills.rs`, `services/bill-payment-app/templates/` |
+| Change a Bank home-page card | `k8s/bank/functions.toml` and `services/bank/functions.compose.toml` (cards show in the file's order) |
 | Change the Bank's routing number or card BIN, or how it numbers accounts | `crates/common/src/bank_identity.rs` (settings `BANK_ROUTING_NUMBER`, `BANK_CARD_BIN`) |
 | Change Money's overview | `services/money-app/src/hub.rs`, `services/money-app/templates/hub.html`; its numbers come from `services/broker/src/summary.rs` |
 | Change a type the Broker returns | `crates/common/src/broker.rs` (shared by the Broker and the apps) |
@@ -1081,20 +1087,33 @@ Settings: `FUNCTIONS_FILE` (the list), `PUBLIC_URL` (where old hosts are sent),
 Each component's paths below are under its own path on the Bank: `/` is the component's
 page itself.
 
-**Instructions** (`/money/instructions`), **Disbursements** (`/money/disbursements`) and
-**Bill payments** (`/money/bill-payments`)
+**Funds Transfer** (`/money/transfers`), **Disbursements** (`/money/disbursements`) and
+**Bill Payment** (`/money/bill-payments`)
 
-Same pages; `{kind}` is `instructions`, `disbursements` or `bill-payments`. The pickers
-offer active accounts: ACC- and EXT- for the first two; ACC- to pay from and billers to
-pay for bill payments. Instructions lists payments and transfers together, with each
-one's kind. The Bank sends a GET for the old `/money/payments` or `/money/transfers`
-(and anything under them) to `/money/instructions` (308).
+Same pages; `{kind}` is `transfers`, `disbursements` or `bill-payments`. The pickers
+offer active deposit accounts: ACC- deposits and EXT- bank accounts for the first two;
+ACC- deposits to pay from, and bills and the Bank's credit cards to pay, for bill
+payments. Funds Transfer lists payments and transfers together, with each one's kind.
+The Bank sends a GET for the old `/money/payments` or `/money/instructions` (and
+anything under them) to `/money/transfers` (308).
 
 | Method | Path | What |
 |---|---|---|
 | GET | `/` | List (`?status=pending` etc.) and the new-instruction form |
 | POST | `/{kind}` | Create one, then redirect to the list |
 | POST | `/{kind}/{id}/status` | Cancel a pending one, then redirect (bank results are recorded in the Settlement app) |
+
+Bill Payment's other tabs:
+
+| Method | Path | What |
+|---|---|---|
+| GET | `/bills` | My bills (admins: everyone's; `?status=` tabs) and adding one: `?q=` searches the directory, `?biller=` picks a biller, `?add=1` opens the form |
+| POST | `/bills` | Add a bill, then redirect |
+| POST | `/bills/{id}/status` | Freeze / unfreeze / close a bill, then redirect (admins) |
+| POST | `/bills/{id}/owner` | Give a bill to someone else (admins) |
+| GET | `/billers` | The directory: search it (`?q=`); admins see all of it (`?status=`), with bank details masked |
+| POST | `/billers` | Add a biller (with bank details: admins), then redirect |
+| POST | `/billers/{id}` | Correct a biller, add bank details, retire it (admins), then redirect |
 
 **Money** (`/money`)
 
@@ -1122,16 +1141,10 @@ Kubernetes.
 
 | Method | Path | What |
 |---|---|---|
-| GET | `/` | Outside accounts (`?status=` tabs) and the open-account form (`?new=us_bank` / `uk_bank` / `eu_bank` / `other_bank` / `card`) |
+| GET | `/` | Outside accounts (`?status=` tabs) and the open-account form (`?new=us_bank` / `uk_bank` / `eu_bank` / `other_bank`; `card` goes to Bill Payment) |
 | POST | `/accounts` | Open one, then redirect to the list |
 | POST | `/accounts/{id}/status` | Freeze / unfreeze / close, then redirect |
-| GET | `/bills` | Bills (`?status=` tabs) and adding one: `?q=` searches the directory, `?biller=` picks a biller |
-| POST | `/bills` | Add a bill, then redirect |
-| POST | `/bills/{id}/status` | Freeze / unfreeze / close a bill, then redirect (admins) |
-| POST | `/bills/{id}/owner` | Give a bill to someone else (admins) |
-| GET | `/billers` | The directory: search it (`?q=`); admins see all of it (`?status=`), with bank details masked |
-| POST | `/billers` | Add a biller (with bank details: admins), then redirect |
-| POST | `/billers/{id}` | Correct a biller, add bank details, retire it (admins), then redirect |
+| any | `/bills…`, `/billers…` | Moved to Bill Payment: 308 to the same path there |
 
 **Settlement** (`/money/settlement`)
 

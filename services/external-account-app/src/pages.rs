@@ -2,49 +2,37 @@
 //!
 //! | Method | Path                     | What                                                |
 //! |--------|--------------------------|-----------------------------------------------------|
-//! | GET    | `/`                      | Funding tab: EXT- accounts (`?status=` tabs) + open-account form (`?new=uk_bank` etc. picks the kind; `?new=card` goes to Bills) |
+//! | GET    | `/`                      | EXT- accounts (`?status=` tabs) + open-account form (`?new=uk_bank` etc. picks the kind; `?new=card` goes to Bill Payment) |
 //! | POST   | `/accounts`              | Open an external account, then back to the list     |
 //! | POST   | `/accounts/{id}/status`  | Freeze / unfreeze / close, then back to the list (admins) |
 //! | POST   | `/accounts/{id}/owner`   | Give it to someone else (admins)                    |
-//! | GET    | `/bills`                 | Bills tab: BIL- bills + add-bill (`?q=` searches the directory, `?biller=` picks one) |
-//! | POST   | `/bills`                 | Add a bill, then back to the list                   |
-//! | POST   | `/bills/{id}/status`     | Freeze / unfreeze / close a bill (admins)           |
-//! | POST   | `/bills/{id}/owner`      | Give a bill to someone else (admins)                |
-//! | GET    | `/billers`               | Billers tab: search the directory (admins: all of it) + add-biller form |
-//! | POST   | `/billers`               | Add a biller to the directory (paid by check; admins may add bank details) |
-//! | POST   | `/billers/{id}`          | Correct a biller, add bank details, retire it (admins) |
+//! | any    | `/bills…`, `/billers…` | Moved: 308 to the same path in Bill Payment     |
 //!
-//! Everyone sees only their own accounts and bills, and adds them for themselves; an
-//! admin sees them all, with their owners, and may add one for someone else, freeze,
-//! close or give one away. The directory of billers is shared: anyone may search it and
-//! add a biller with its mailing address (paid by check); only admins correct one, give
-//! it bank details (paid by ACH from then on) or retire it. The Broker enforces all of
-//! that; the page only offers what's allowed.
+//! Everyone sees only their own accounts, and adds them for themselves; an admin sees
+//! them all, with their owners, and may add one for someone else, freeze, close or give
+//! one away. The Broker enforces all of that; the page only offers what's allowed. Bills
+//! and billers are in Bill Payment (they were tabs here until phase 9).
 //!
 //! Every write ends in a redirect (Post/Redirect/Get), so refreshing never resubmits a
 //! form. A rejected form is re-shown with the user's input and the reason, **except**
-//! the account number, IBAN or customer number: those are never echoed
+//! the account number or IBAN: those are never echoed
 //! back into a page. Accounts are shown by reference with masked numbers; this app
 //! never sees a full number again after sending it to the Broker.
 
 use askama::Template;
 use axum::{
     Form, Router,
-    extract::{Path, Query, State},
+    extract::{Path, Query, RawQuery, State},
     http::StatusCode,
     response::{IntoResponse, Redirect, Response},
-    routing::{get, post},
+    routing::{any, get, post},
 };
 use common::{
     accounts::{
         Account, AccountFamily, AccountKind, AccountStatus, ForeignScheme, NewAccountDetails,
-        NewBillingAccount, NewExternalAccount, UsAccountType, WIRE_CURRENCIES,
+        NewExternalAccount, UsAccountType, WIRE_CURRENCIES,
     },
     bank_identity::BankIdentity,
-    billers::{
-        Biller, BillerCategory, BillerChange, BillerStatus, MailingAddress, NewBiller,
-        NewBillerBank, PaidBy,
-    },
     broker::BrokerError,
     sensitive::Sensitive,
     webapp::{AppContext, AppInfo, Notice, PageError, Tab, capitalize, render},
@@ -60,11 +48,17 @@ pub fn routes() -> Router<AppContext> {
         .route("/accounts", post(create))
         .route("/accounts/{id}/status", post(change_status))
         .route("/accounts/{id}/owner", post(change_owner))
-        .route("/bills", get(list_bills).post(create_bill))
-        .route("/bills/{id}/status", post(change_bill_status))
-        .route("/bills/{id}/owner", post(change_biller_owner))
-        .route("/billers", get(directory).post(create_directory_biller))
-        .route("/billers/{id}", post(change_directory_biller))
+        // Moved to Bill Payment in phase 9.
+        .route("/bills", any(|q| moved("/bills".into(), q)))
+        .route(
+            "/bills/{*rest}",
+            any(|Path(rest): Path<String>, q| moved(format!("/bills/{rest}"), q)),
+        )
+        .route("/billers", any(|q| moved("/billers".into(), q)))
+        .route(
+            "/billers/{*rest}",
+            any(|Path(rest): Path<String>, q| moved(format!("/billers/{rest}"), q)),
+        )
 }
 
 /// The kinds the open-account form offers. UK, EU and other foreign accounts are all
@@ -374,9 +368,7 @@ async fn list(
         None | Some("") => (FormKind::UsBank, false),
         // Cards used to be added here (old links): a card is a bill now.
         Some("card") => {
-            return Ok(
-                Redirect::to(&format!("{}/bills#open", common::webapp::base())).into_response(),
-            );
+            return Ok(Redirect::to(&format!("{BILL_PAYMENT}/bills?add=1#open")).into_response());
         }
         Some(k) => (k.parse().map_err(PageError::BadRequest)?, true),
     };
@@ -552,7 +544,7 @@ async fn create(
     }
 }
 
-// ---- Status changes (both tabs) ----
+// ---- Status changes ----
 
 #[derive(Deserialize)]
 struct StatusForm {
@@ -618,7 +610,17 @@ async fn change_status(
     }
 }
 
-// ---- Bills ----
+// ---- Bills and billers: moved to Bill Payment ----
+
+/// Where the Bills and Billers tabs went in phase 9.
+const BILL_PAYMENT: &str = "/money/bill-payments";
+
+/// An old Bills or Billers address: the same page in Bill Payment (308, so a form posted
+/// from a page loaded before the move still lands).
+async fn moved(path: String, RawQuery(query): RawQuery) -> Redirect {
+    let query = query.map(|q| format!("?{q}")).unwrap_or_default();
+    Redirect::permanent(&format!("{BILL_PAYMENT}{path}{query}"))
+}
 
 /// An owner typed into a form: blank means the person signed in.
 fn owner_field(raw: &str) -> Option<String> {
@@ -626,643 +628,7 @@ fn owner_field(raw: &str) -> Option<String> {
     (!owner.is_empty()).then(|| owner.to_string())
 }
 
-#[derive(Deserialize)]
-struct BillsQuery {
-    status: Option<String>,
-    /// Searching the directory for a biller to add a bill with.
-    q: Option<String>,
-    /// The biller chosen for a new bill.
-    biller: Option<i64>,
-    opened: Option<i64>,
-    changed: Option<i64>,
-    to: Option<String>,
-    given: Option<i64>,
-}
-
-#[derive(Deserialize)]
-pub struct BillForm {
-    #[serde(default)]
-    biller_id: i64,
-    #[serde(default)]
-    nickname: String,
-    #[serde(default)]
-    customer_number: Sensitive,
-    /// Admins only: whose bill it is (blank: the admin's own).
-    #[serde(default)]
-    owner: String,
-}
-
-/// What the bill form shows again: never the customer number.
-#[derive(Default)]
-pub struct BillValues {
-    nickname: String,
-    owner: String,
-}
-
-/// A biller, formatted for display.
-struct BillerRow {
-    id: i64,
-    name: String,
-    category: &'static str,
-    address: String,
-    city: String,
-    paid_by: &'static str,
-    electronic: bool,
-    retired: bool,
-    /// Admins only: "Routing 021000021 · Checking · XXXXXX0001".
-    bank: String,
-    added_by: String,
-    /// Admins: the current values, for the edit form.
-    raw: Biller,
-}
-
-impl From<Biller> for BillerRow {
-    fn from(b: Biller) -> Self {
-        Self {
-            id: b.id,
-            name: b.name.clone(),
-            category: b.category.label(),
-            address: b.address.one_line(),
-            city: format!("{}, {}", b.address.city, b.address.state),
-            paid_by: b.paid_by.label(),
-            electronic: b.paid_by == PaidBy::Ach,
-            retired: b.status == BillerStatus::Retired,
-            bank: b
-                .bank
-                .as_ref()
-                .map(|k| {
-                    format!(
-                        "Routing {} · {} · {}",
-                        k.routing_number,
-                        k.account_type.label(),
-                        k.number_masked
-                    )
-                })
-                .unwrap_or_default(),
-            added_by: b.added_by.clone().unwrap_or_default(),
-            raw: b,
-        }
-    }
-}
-
-/// Where the add-bill form is: searching the directory, or a biller chosen.
-enum AddBill {
-    /// Nothing typed yet, or a search with its results (or why it couldn't run).
-    Search {
-        q: String,
-        results: Vec<BillerRow>,
-        error: Option<String>,
-    },
-    Chosen(Box<BillerRow>),
-}
-
-#[derive(Template)]
-#[template(path = "bills.html")]
-struct BillsPage {
-    app: &'static AppInfo,
-    tabs: Vec<Tab>,
-    filter: Option<AccountStatus>,
-    rows: Vec<Row>,
-    limit: i64,
-    notice: Option<Notice>,
-    add: AddBill,
-    form: BillValues,
-    form_error: Option<String>,
-    form_open: bool,
-    admin: bool,
-}
-
-fn bills_url() -> String {
-    format!("{}/bills", common::webapp::base())
-}
-
-fn directory_url() -> String {
-    format!("{}/billers", common::webapp::base())
-}
-
-/// Search the directory, as the bill and directory pages do: an error is the reason, to
-/// show (too short, say).
-async fn search(ctx: &AppContext, q: &str) -> Result<Result<Vec<BillerRow>, String>, PageError> {
-    match ctx.broker.search_billers(Some(q), None).await {
-        Ok(found) => Ok(Ok(found.into_iter().map(BillerRow::from).collect())),
-        Err(BrokerError::Rejected(msg)) => Ok(Err(capitalize(&msg))),
-        Err(e) => Err(e.into()),
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn bills_page(
-    ctx: &AppContext,
-    filter: Option<AccountStatus>,
-    done: Option<Done>,
-    error: Option<Notice>,
-    add: AddBill,
-    form: BillValues,
-    form_error: Option<String>,
-    form_open: bool,
-) -> Result<Response, PageError> {
-    let bills = ctx
-        .broker
-        .list_accounts(&[AccountFamily::Billing], filter, LIST_LIMIT)
-        .await?;
-    let notice = notice_for(&bills, done, error);
-    let status = page_status(&form_error, &notice);
-    let admin = common::users::acting_is_admin();
-    let page = render(BillsPage {
-        app: ctx.app,
-        tabs: tabs(&bills_url(), filter),
-        filter,
-        rows: rows(bills, admin),
-        limit: LIST_LIMIT,
-        notice,
-        form_open: form_open || form_error.is_some(),
-        add,
-        form,
-        form_error,
-        admin,
-    })?;
-    Ok((status, page).into_response())
-}
-
-async fn list_bills(
-    State(ctx): State<AppContext>,
-    Query(q): Query<BillsQuery>,
-) -> Result<Response, PageError> {
-    let filter = parse_filter(q.status.as_deref())?;
-    let done = done_from(&ListQuery {
-        status: None,
-        new: None,
-        opened: q.opened,
-        changed: q.changed,
-        to: q.to.clone(),
-        given: q.given,
-    });
-    let (add, open) = match (q.biller, q.q.as_deref().map(str::trim)) {
-        (Some(id), _) => match ctx.broker.get_biller(id).await {
-            Ok(b) => (AddBill::Chosen(Box::new(b.into())), true),
-            Err(BrokerError::NotFound) => (
-                AddBill::Search {
-                    q: String::new(),
-                    results: Vec::new(),
-                    error: Some(format!("Biller {id} isn't in the directory.")),
-                },
-                true,
-            ),
-            Err(e) => return Err(e.into()),
-        },
-        (None, Some(text)) if !text.is_empty() => {
-            let (results, error) = match search(&ctx, text).await? {
-                Ok(r) => (r, None),
-                Err(why) => (Vec::new(), Some(why)),
-            };
-            (
-                AddBill::Search {
-                    q: text.to_string(),
-                    results,
-                    error,
-                },
-                true,
-            )
-        }
-        _ => (
-            AddBill::Search {
-                q: String::new(),
-                results: Vec::new(),
-                error: None,
-            },
-            false,
-        ),
-    };
-    bills_page(
-        &ctx,
-        filter,
-        done,
-        None,
-        add,
-        BillValues::default(),
-        None,
-        open,
-    )
-    .await
-}
-
-async fn create_bill(
-    State(ctx): State<AppContext>,
-    Form(form): Form<BillForm>,
-) -> Result<Response, PageError> {
-    let values = BillValues {
-        nickname: form.nickname.clone(),
-        owner: form.owner.clone(),
-    };
-    let new = NewBillingAccount {
-        biller_id: form.biller_id,
-        nickname: Some(form.nickname).filter(|n| !n.trim().is_empty()),
-        customer_number: form.customer_number,
-        owner: owner_field(&form.owner),
-    };
-    if let Err(msg) = new.clone().validate() {
-        return bill_again(&ctx, new.biller_id, values, msg).await;
-    }
-    match ctx.broker.create_billing_account(&new).await {
-        Ok(account) => {
-            Ok(Redirect::to(&format!("{}?opened={}", bills_url(), account.id)).into_response())
-        }
-        Err(BrokerError::Rejected(msg)) => bill_again(&ctx, new.biller_id, values, msg).await,
-        Err(e) => Err(e.into()),
-    }
-}
-
-/// Back to the chosen biller with the reason (the customer number not filled in).
-async fn bill_again(
-    ctx: &AppContext,
-    biller_id: i64,
-    values: BillValues,
-    msg: String,
-) -> Result<Response, PageError> {
-    let add = match ctx.broker.get_biller(biller_id).await {
-        Ok(b) => AddBill::Chosen(Box::new(b.into())),
-        Err(_) => AddBill::Search {
-            q: String::new(),
-            results: Vec::new(),
-            error: None,
-        },
-    };
-    bills_page(
-        ctx,
-        None,
-        None,
-        None,
-        add,
-        values,
-        Some(capitalize(&msg)),
-        true,
-    )
-    .await
-}
-
-async fn change_bill_status(
-    State(ctx): State<AppContext>,
-    Path(id): Path<i64>,
-    Form(form): Form<StatusForm>,
-) -> Result<Response, PageError> {
-    let filter = parse_filter(Some(&form.filter))?;
-    let next: AccountStatus = form.status.parse().map_err(PageError::BadRequest)?;
-    match ctx
-        .broker
-        .change_account_status(AccountFamily::Billing, id, next)
-        .await
-    {
-        Ok(_) => {
-            let back = with_filter(bills_url(), filter);
-            let sep = if back.contains('?') { '&' } else { '?' };
-            Ok(Redirect::to(&format!("{back}{sep}changed={id}&to={next}")).into_response())
-        }
-        Err(BrokerError::Rejected(_)) => {
-            let account = ctx.broker.get_account(AccountFamily::Billing, id).await?;
-            bills_page(
-                &ctx,
-                filter,
-                None,
-                Some(refusal(&account, next)),
-                AddBill::Search {
-                    q: String::new(),
-                    results: Vec::new(),
-                    error: None,
-                },
-                BillValues::default(),
-                None,
-                false,
-            )
-            .await
-        }
-        Err(e) => Err(e.into()),
-    }
-}
-
-// ---- The biller directory ----
-
-#[derive(Deserialize)]
-struct DirectoryQuery {
-    q: Option<String>,
-    /// Admins: `retired` or `active`; all if absent.
-    status: Option<String>,
-    added: Option<i64>,
-    changed: Option<i64>,
-}
-
-/// The add-biller form, and (admins) the edit form: name, category, address and, for
-/// admins, bank details.
-#[derive(Deserialize, Default)]
-pub struct BillerForm {
-    #[serde(default)]
-    name: String,
-    #[serde(default)]
-    category: String,
-    #[serde(default)]
-    line1: String,
-    #[serde(default)]
-    line2: String,
-    #[serde(default)]
-    city: String,
-    #[serde(default)]
-    state: String,
-    #[serde(default)]
-    postal_code: String,
-    /// Admins only: the biller's bank details (all three, or none).
-    #[serde(default)]
-    routing_number: String,
-    #[serde(default)]
-    account_number: Sensitive,
-    #[serde(default)]
-    account_type: String,
-    /// The edit form only: `active` or `retired`.
-    #[serde(default)]
-    status: String,
-}
-
-/// What the add-biller form shows again: never the account number.
-#[derive(Default)]
-pub struct BillerValues {
-    name: String,
-    category: String,
-    line1: String,
-    line2: String,
-    city: String,
-    state: String,
-    postal_code: String,
-    routing_number: String,
-    account_type: String,
-}
-
-impl From<&BillerForm> for BillerValues {
-    fn from(f: &BillerForm) -> Self {
-        Self {
-            name: f.name.clone(),
-            category: f.category.clone(),
-            line1: f.line1.clone(),
-            line2: f.line2.clone(),
-            city: f.city.clone(),
-            state: f.state.clone(),
-            postal_code: f.postal_code.clone(),
-            routing_number: f.routing_number.clone(),
-            account_type: f.account_type.clone(),
-        }
-    }
-}
-
-impl BillerForm {
-    fn address(&self) -> MailingAddress {
-        MailingAddress {
-            line1: self.line1.clone(),
-            line2: self.line2.clone(),
-            city: self.city.clone(),
-            state: self.state.clone(),
-            postal_code: self.postal_code.clone(),
-        }
-    }
-
-    /// Bank details, if any were typed: all three are needed.
-    fn bank(&self) -> Result<Option<NewBillerBank>, String> {
-        let any = !self.routing_number.trim().is_empty()
-            || !self.account_number.expose().trim().is_empty();
-        if !any {
-            return Ok(None);
-        }
-        let account_type = self
-            .account_type
-            .parse()
-            .map_err(|_| "choose checking or savings for the biller's account".to_string())?;
-        Ok(Some(NewBillerBank {
-            routing_number: self.routing_number.clone(),
-            account_number: self.account_number.clone(),
-            account_type,
-        }))
-    }
-}
-
-#[derive(Template)]
-#[template(path = "billers.html")]
-struct DirectoryPage {
-    app: &'static AppInfo,
-    notice: Option<Notice>,
-    q: String,
-    search_error: Option<String>,
-    /// Search results, or (admins, no search) every biller.
-    rows: Vec<BillerRow>,
-    /// Whether `rows` is a search's results (rather than the whole directory).
-    searched: bool,
-    status_tabs: Vec<Tab>,
-    form: BillerValues,
-    form_error: Option<String>,
-    form_open: bool,
-    categories: &'static [BillerCategory],
-    account_types: &'static [UsAccountType],
-    admin: bool,
-}
-
-fn directory_tabs(active: Option<BillerStatus>) -> Vec<Tab> {
-    let base = directory_url();
-    [
-        ("All", None),
-        ("Active", Some(BillerStatus::Active)),
-        ("Retired", Some(BillerStatus::Retired)),
-    ]
-    .into_iter()
-    .map(|(label, s)| Tab {
-        label,
-        href: match s {
-            Some(s) => format!("{base}?status={s}"),
-            None => base.clone(),
-        },
-        active: active == s,
-    })
-    .collect()
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn directory_page(
-    ctx: &AppContext,
-    q: Option<&str>,
-    status: Option<BillerStatus>,
-    notice: Option<Notice>,
-    form: BillerValues,
-    form_error: Option<String>,
-    form_open: bool,
-) -> Result<Response, PageError> {
-    let admin = common::users::acting_is_admin();
-    let q = q.map(str::trim).filter(|q| !q.is_empty());
-    let (rows, search_error) = match q {
-        Some(text) => match search(ctx, text).await? {
-            Ok(r) => (r, None),
-            Err(why) => (Vec::new(), Some(why)),
-        },
-        // Admins see the whole directory; users search it.
-        None if admin => (
-            ctx.broker
-                .search_billers(None, status)
-                .await?
-                .into_iter()
-                .map(BillerRow::from)
-                .collect(),
-            None,
-        ),
-        None => (Vec::new(), None),
-    };
-    let error = form_error.is_some()
-        || search_error.is_some()
-        || notice.as_ref().is_some_and(|n| n.is_error);
-    let page = render(DirectoryPage {
-        app: ctx.app,
-        notice,
-        q: q.unwrap_or_default().to_string(),
-        search_error,
-        rows,
-        searched: q.is_some(),
-        status_tabs: directory_tabs(status),
-        form_open: form_open || form_error.is_some(),
-        form,
-        form_error,
-        categories: &BillerCategory::ALL,
-        account_types: &UsAccountType::ALL,
-        admin,
-    })?;
-    let code = if error {
-        StatusCode::BAD_REQUEST
-    } else {
-        StatusCode::OK
-    };
-    Ok((code, page).into_response())
-}
-
-async fn directory(
-    State(ctx): State<AppContext>,
-    Query(q): Query<DirectoryQuery>,
-) -> Result<Response, PageError> {
-    let status = match q.status.as_deref() {
-        None | Some("") => None,
-        Some(s) => Some(s.parse().map_err(PageError::BadRequest)?),
-    };
-    // Named by the Broker, not echoed from the URL.
-    let notice = match (q.added, q.changed) {
-        (Some(id), _) => match ctx.broker.get_biller(id).await {
-            Ok(b) => Some(Notice::info(format!(
-                "{} is in the directory, paid {}. Add your bill with it on the Bills tab.",
-                b.name,
-                b.paid_by.label()
-            ))),
-            Err(_) => None,
-        },
-        (_, Some(id)) => match ctx.broker.get_biller(id).await {
-            Ok(b) => Some(Notice::info(format!(
-                "{} saved: paid {}{}.",
-                b.name,
-                b.paid_by.label(),
-                if b.status == BillerStatus::Retired {
-                    ", retired"
-                } else {
-                    ""
-                }
-            ))),
-            Err(_) => None,
-        },
-        _ => None,
-    };
-    directory_page(
-        &ctx,
-        q.q.as_deref(),
-        status,
-        notice,
-        BillerValues::default(),
-        None,
-        false,
-    )
-    .await
-}
-
-async fn create_directory_biller(
-    State(ctx): State<AppContext>,
-    Form(form): Form<BillerForm>,
-) -> Result<Response, PageError> {
-    let values = BillerValues::from(&form);
-    let again = |msg: String| {
-        let ctx = ctx.clone();
-        async move { directory_page(&ctx, None, None, None, values, Some(capitalize(&msg)), true).await }
-    };
-    let category = match form.category.parse() {
-        Ok(c) => c,
-        Err(_) => return again("choose what kind of biller it is".into()).await,
-    };
-    let bank = match form.bank() {
-        Ok(b) => b,
-        Err(msg) => return again(msg).await,
-    };
-    let new = NewBiller {
-        name: form.name.clone(),
-        category,
-        address: form.address(),
-        bank,
-    };
-    if let Err(msg) = new.clone().normalized() {
-        return again(msg).await;
-    }
-    match ctx.broker.create_biller(&new).await {
-        Ok(b) => Ok(Redirect::to(&format!("{}?added={}", directory_url(), b.id)).into_response()),
-        Err(BrokerError::Rejected(msg)) => again(msg).await,
-        Err(e) => Err(e.into()),
-    }
-}
-
-async fn change_directory_biller(
-    State(ctx): State<AppContext>,
-    Path(id): Path<i64>,
-    Form(form): Form<BillerForm>,
-) -> Result<Response, PageError> {
-    let refused = |msg: String| {
-        let ctx = ctx.clone();
-        async move {
-            let notice = Some(Notice::error(format!("Biller {id}: {}", capitalize(&msg))));
-            directory_page(
-                &ctx,
-                None,
-                None,
-                notice,
-                BillerValues::default(),
-                None,
-                false,
-            )
-            .await
-        }
-    };
-    let category = match form.category.parse() {
-        Ok(c) => Some(c),
-        Err(_) => return refused("choose what kind of biller it is".into()).await,
-    };
-    let bank = match form.bank() {
-        Ok(b) => b,
-        Err(msg) => return refused(msg).await,
-    };
-    let status = match form.status.as_str() {
-        "" => None,
-        s => match s.parse() {
-            Ok(s) => Some(s),
-            Err(msg) => return refused(msg).await,
-        },
-    };
-    let change = BillerChange {
-        name: Some(form.name.clone()),
-        category,
-        address: Some(form.address()),
-        bank,
-        status,
-    };
-    match ctx.broker.change_biller(id, &change).await {
-        Ok(_) => Ok(Redirect::to(&format!("{}?changed={id}", directory_url())).into_response()),
-        Err(BrokerError::Rejected(msg)) => refused(msg).await,
-        Err(e) => Err(e.into()),
-    }
-}
-
-// ---- POST /accounts/{id}/owner, /billers/{id}/owner ----
+// ---- POST /accounts/{id}/owner ----
 
 #[derive(Deserialize)]
 struct OwnerForm {
@@ -1273,77 +639,34 @@ struct OwnerForm {
     filter: String,
 }
 
+/// Give account `id` to the owner in the form (admins), then back to the list.
 async fn change_owner(
     State(ctx): State<AppContext>,
     Path(id): Path<i64>,
     Form(form): Form<OwnerForm>,
 ) -> Result<Response, PageError> {
-    give(&ctx, AccountFamily::External, id, form).await
-}
-
-async fn change_biller_owner(
-    State(ctx): State<AppContext>,
-    Path(id): Path<i64>,
-    Form(form): Form<OwnerForm>,
-) -> Result<Response, PageError> {
-    give(&ctx, AccountFamily::Billing, id, form).await
-}
-
-/// Give account `id` of `family` to the owner in the form, then back to its list.
-async fn give(
-    ctx: &AppContext,
-    family: AccountFamily,
-    id: i64,
-    form: OwnerForm,
-) -> Result<Response, PageError> {
     let filter = parse_filter(Some(&form.filter))?;
-    let base = match family {
-        AccountFamily::Billing => bills_url(),
-        _ => funding_url(),
-    };
     match ctx
         .broker
-        .change_account_owner(family, id, form.owner.trim())
+        .change_account_owner(AccountFamily::External, id, form.owner.trim())
         .await
     {
         Ok(_) => {
-            let back = with_filter(base, filter);
+            let back = with_filter(funding_url(), filter);
             let sep = if back.contains('?') { '&' } else { '?' };
             Ok(Redirect::to(&format!("{back}{sep}given={id}")).into_response())
         }
         Err(BrokerError::Rejected(msg)) => {
-            let notice = Some(Notice::error(capitalize(&msg)));
-            match family {
-                AccountFamily::Billing => {
-                    bills_page(
-                        ctx,
-                        filter,
-                        None,
-                        notice,
-                        AddBill::Search {
-                            q: String::new(),
-                            results: Vec::new(),
-                            error: None,
-                        },
-                        BillValues::default(),
-                        None,
-                        false,
-                    )
-                    .await
-                }
-                _ => {
-                    funding_page(
-                        ctx,
-                        filter,
-                        None,
-                        notice,
-                        FormValues::new(FormKind::UsBank),
-                        None,
-                        false,
-                    )
-                    .await
-                }
-            }
+            funding_page(
+                &ctx,
+                filter,
+                None,
+                Some(Notice::error(capitalize(&msg))),
+                FormValues::new(FormKind::UsBank),
+                None,
+                false,
+            )
+            .await
         }
         Err(e) => Err(e.into()),
     }

@@ -29,8 +29,10 @@ static PAGES: InstructionPages = InstructionPages {
     from_label: "Paid from",
     to_label: "Paid to",
     reference_placeholder: "e.g. Refund for order 1001",
-    from: instruction_pages::bank_or_external,
-    to: instruction_pages::bank_or_external,
+    from: instruction_pages::deposit_accounts,
+    to: instruction_pages::deposit_accounts,
+    add_account: None,
+    form_note: "Every disbursement involves at least one of this Bank's own accounts (ACC-).         Between two of them it's booked at once; to or from a US bank it goes by ACH, in USD; to         a bank account abroad by Bacs, SEPA or wire through the Bank's correspondent bank, in the         payee's currency, at a rate you're shown and confirm first. Only deposit accounts are         offered, and both must be active.",
 };
 
 #[tokio::main]

@@ -1,15 +1,15 @@
 //! The hub page (`GET /`).
 //!
 //! Each component card needs two addresses: the path on the Bank the browser opens (e.g.
-//! /money/instructions) and the **internal** one the hub uses to check it's up (e.g.
+//! /money/transfers) and the **internal** one the hub uses to check it's up (e.g.
 //! http://instruction-app:3000 inside the cluster). Both come from environment variables,
 //! with defaults for Kubernetes:
 //!
 //! | Component | Link (`*_URL`)      | Health check (`*_INTERNAL_URL`) |
 //! |-----------|---------------------|---------------------------------|
-//! | Instructions | `/money/instructions` | `http://instruction-app:3000` |
+//! | Funds Transfer | `/money/transfers` | `http://instruction-app:3000` |
 //! | Disbursements | `/money/disbursements` | `http://disbursement-app:3000` |
-//! | Bill payments | `/money/bill-payments` | `http://bill-payment-app:3000` |
+//! | Bill Payment | `/money/bill-payments` | `http://bill-payment-app:3000` |
 //! | Accounts  | `/accounts`         | `http://account-app:3000`       |
 //! | External accounts | `/money/accounts` | `http://external-account-app:3000` |
 //! | Settlement | `/money/settlement` | `http://settlement-app:3000`   |
@@ -48,15 +48,15 @@ struct Component {
 }
 
 enum Shows {
-    /// Instructions of these kinds (payments and transfers share the Instructions card).
+    /// Instructions of these kinds (payments and transfers share the Funds Transfer card).
     Instructions(&'static [InstructionKind]),
-    /// Accounts of these families (EXT- and BIL- share the External accounts card).
+    /// Accounts of these families.
     Accounts(&'static [AccountFamily]),
     Settlement,
 }
 
 struct Hub {
-    /// Instructions, Disbursements, Bill payments, Accounts, External accounts,
+    /// Funds Transfer, Disbursements, Bill Payment, Accounts, External accounts,
     /// Settlement: in that order.
     components: [Component; 6],
     http: reqwest::Client,
@@ -78,11 +78,11 @@ pub fn routes() -> anyhow::Result<Router<AppContext>> {
         };
     let components = [
         component(
-            "Instructions",
-            "instructions",
-            "Pay someone or move money between your own accounts.",
+            "Funds Transfer",
+            "transfers",
+            "Move money between your own accounts, or pay someone at this Bank, at another bank or abroad.",
             "INSTRUCTIONS",
-            "/money/instructions",
+            "/money/transfers",
             "http://instruction-app:3000",
             Shows::Instructions(&[InstructionKind::Payment, InstructionKind::Transfer]),
         ),
@@ -96,9 +96,9 @@ pub fn routes() -> anyhow::Result<Router<AppContext>> {
             Shows::Instructions(&[InstructionKind::Disbursement]),
         ),
         component(
-            "Bill payments",
+            "Bill Payment",
             "bill-payments",
-            "Pay bills from the Bank's own accounts.",
+            "Pay bills and credit cards, and add the bills and billers you pay.",
             "BILL_PAYMENTS",
             "/money/bill-payments",
             "http://bill-payment-app:3000",
@@ -116,11 +116,11 @@ pub fn routes() -> anyhow::Result<Router<AppContext>> {
         component(
             "External accounts",
             "external-accounts",
-            "Accounts at other banks, bills and billers.",
+            "Accounts at other banks, in the US and abroad.",
             "EXTERNAL_ACCOUNTS",
             "/money/accounts",
             "http://external-account-app:3000",
-            Shows::Accounts(&[AccountFamily::External, AccountFamily::Billing]),
+            Shows::Accounts(&[AccountFamily::External]),
         ),
         component(
             "Settlement",

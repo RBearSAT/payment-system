@@ -62,11 +62,11 @@ P = dict(broker=18181, money=13100, instructions=13101, accounts=13103,
          settlement=13104, wrongkey=13105, othercak=13106, tlsapp=13107, tlshub=13108, bank=13109,
          identity=13110, identity2=13111, noident=13112, external=13113, disbursements=13114,
          billpay=13115, settlement2=13116, correspondent=13117, wrongbic=13118, broker2=18182)
-# Where each component lives on the Bank: tests give paths relative to it ("/instructions"),
-# and req() puts them under it ("/money/instructions/instructions").
-BASES = dict(money="/money", instructions="/money/instructions", accounts="/accounts",
-             settlement="/money/settlement", wrongkey="/money/settlement", othercak="/money/instructions",
-             tlsapp="/money/instructions", tlshub="/money", noident="/money/instructions", external="/money/accounts",
+# Where each component lives on the Bank: tests give paths relative to it ("/transfers"),
+# and req() puts them under it ("/money/transfers/transfers").
+BASES = dict(money="/money", instructions="/money/transfers", accounts="/accounts",
+             settlement="/money/settlement", wrongkey="/money/settlement", othercak="/money/transfers",
+             tlsapp="/money/transfers", tlshub="/money", noident="/money/transfers", external="/money/accounts",
              disbursements="/money/disbursements", billpay="/money/bill-payments",
              settlement2="/money/settlement", wrongbic="/money/settlement")
 BASE_OF = {P[k]: v for k, v in BASES.items()}
@@ -480,17 +480,17 @@ def bank_functions():
     for name, prefix, app, card, summary, old in (
             ("Identity", "/identity", "identity", True, None, ["users.localhost"]),
             ("Account Management", "/accounts", "accounts", True, "/accounts/summary.json", ["accounts.localhost"]),
-            ("Money", "/money", "money", True, "/money/summary.json", ["money.localhost"]),
-            ("Instructions", "/money/instructions", "instructions", False, None,
+            ("Funds Transfer", "/money/transfers", "instructions", True, None,
              ["payments.localhost", "transfers.localhost"]),
+            ("Bill Payment", "/money/bill-payments", "billpay", True, None, None),
+            ("Money", "/money", "money", True, "/money/summary.json", ["money.localhost"]),
             ("Disbursements", "/money/disbursements", "disbursements", False, None, None),
-            ("Bill payments", "/money/bill-payments", "billpay", False, None, None),
             ("External accounts", "/money/accounts", "external", False, None, None),
             ("Settlement", "/money/settlement", "settlement", False, None, ["settlement.localhost"])):
         out.append(f'[[function]]\nname = "{name}"\nprefix = "{prefix}"\nurl = "http://127.0.0.1:{P[app]}"\n'
                    f'card = {"true" if card else "false"}\n'
                    + (f'old_hosts = {json.dumps(old)}\n' if old else "")
-                   + ('old_prefixes = ["/money/payments", "/money/transfers"]\n' if app == "instructions" else "")
+                   + ('old_prefixes = ["/money/payments", "/money/instructions"]\n' if app == "instructions" else "")
                    + (f'summary = "{summary}"\n' if summary else "") + "\n")
     return "".join(out)
 
@@ -1492,7 +1492,7 @@ def book_payee_tests(R):
           s == 201 and js["kind"] == "transfer" and js["rail"] == "book", f"{s} {text[:160]}")
     s, _, text, _ = broker("POST", "/v1/instructions", body(R["Jane Doe"], own["account_ref"]))
     check("... but not from the deposit it matches (400)", s == 400 and "paid from" in text, f"{s} {text[:160]}")
-    s, _, page, loc = req(P["instructions"], "POST", "/instructions", headers={"authorization": BOB_AUTH},
+    s, _, page, loc = req(P["instructions"], "POST", "/transfers", headers={"authorization": BOB_AUTH},
                           form={"amount": "4.00", "currency": "USD", "debtor_account": bob_dep["account_ref"],
                                 "creditor_account": payee["account_ref"], "reference": "web lunch"})
     check("bob pays Sam on the page: a payment, booked at once", s == 303 and "as=payment" in loc
@@ -1825,7 +1825,7 @@ def web_fx_tests(R):
     start("Pages: paying abroad")
     form = {"amount": "100.00", "currency": "USD", "debtor_account": R["Jane Doe"],
             "creditor_account": R["Thames Lettings"], "reference": "rent abroad"}
-    s, _, page, _ = req(P["instructions"], "POST", "/instructions", form=form)
+    s, _, page, _ = req(P["instructions"], "POST", "/transfers", form=form)
     q1 = hidden(page, "quote_id")
     check("a payee abroad: the page shows a quote to confirm, not a payment",
           s == 200 and "Confirm payment abroad" in page and q1 and re.fullmatch(r"Q-[0-9a-f]{32}", q1), f"{s} {page[:300]}")
@@ -1837,39 +1837,39 @@ def web_fx_tests(R):
           "Thames Lettings" in page and "Jane Doe" in page and "UTC</strong> (two minutes" in page)
     n = broker("GET", "/v1/instructions?status=pending&limit=200")[1]
     check("... and nothing is paid yet", not any(i["reference"] == "rent abroad" for i in n))
-    s, _, page2, _ = req(P["instructions"], "POST", "/instructions", form=dict(form, amount="50", currency="GBP"))
+    s, _, page2, _ = req(P["instructions"], "POST", "/transfers", form=dict(form, amount="50", currency="GBP"))
     check("... or give what arrives: £50.00 costs $63.93 (50 / 0.7821)",
           s == 200 and "50.00</strong> GBP" in page2 and "63.93</strong> USD" in page2, page2[:300])
-    s, _, page3, _ = req(P["instructions"], "POST", "/instructions", form=dict(form, currency="EUR"))
+    s, _, page3, _ = req(P["instructions"], "POST", "/transfers", form=dict(form, currency="EUR"))
     check("... in neither currency, it says which to use (400)",
           s == 400 and "Give the amount in USD" in page3 and "GBP" in page3, f"{s}")
     confirm = {k: hidden(page, k) for k in ("quote_id", "amount_minor", "currency", "debtor_account",
                                             "creditor_account", "reference")}
-    s, _, _, loc = req(P["instructions"], "POST", "/instructions/confirm", form=confirm)
+    s, _, _, loc = req(P["instructions"], "POST", "/transfers/confirm", form=confirm)
     made = created_id(loc) if s == 303 else None
     got = broker("GET", f"/v1/transactions/{made}")[1] if made else {}
     check("Confirm and pay: the payment is made at the quote",
           made and got["rail"] == "bacs" and got["amount_minor"] == 7_821 and got["fx"]["quote_id"] == q1
           and got["fx"]["source_amount_minor"] == 10_000, f"{s} {loc} {str(got)[:200]}")
-    s, _, page4, _ = req(P["instructions"], "POST", "/instructions/confirm", form=confirm)
+    s, _, page4, _ = req(P["instructions"], "POST", "/transfers/confirm", form=confirm)
     q2 = hidden(page4, "quote_id")
     check("confirming the same quote again offers a fresh one instead",
           s == 200 and "has been used" in page4 and "new quote" in page4 and q2 and q2 != q1, f"{s} {page4[:300]}")
     psql(f"UPDATE fx_quotes SET quoted_at = now() - interval '3 minutes', expires_at = now() - interval '1 minute' "
          f"WHERE id = '{q2}'")
-    s, _, page5, _ = req(P["instructions"], "POST", "/instructions/confirm", form=dict(confirm, quote_id=q2))
+    s, _, page5, _ = req(P["instructions"], "POST", "/transfers/confirm", form=dict(confirm, quote_id=q2))
     q3 = hidden(page5, "quote_id")
     check("a quote that ran out: a fresh one, for the same amount received",
           s == 200 and "expired" in page5 and q3 and q3 not in (q1, q2) and "78.21</strong> GBP" in page5,
           f"{s} {page5[:300]}")
-    s, _, page6, _ = req(P["instructions"], "POST", "/instructions/confirm", form=dict(confirm, amount_minor="7822", quote_id=q3))
+    s, _, page6, _ = req(P["instructions"], "POST", "/transfers/confirm", form=dict(confirm, amount_minor="7822", quote_id=q3))
     check("a confirm that doesn't match its quote goes back to the form (400)",
           s == 400 and "78.21" in page6, f"{s}")
     s, _, page7, _ = req(P["instructions"], "GET", "/?status=pending")
     check("the list says what it cost and at what rate", "for 100.00 USD at 0.7821" in page7, "")
     s, _, page8, _ = req(P["instructions"], "GET", "/?status=failed")
     check("... and why a payment abroad failed", "account closed" in page8 and "beneficiary bank rejected" in page8)
-    s, _, page9, _ = req(P["instructions"], "POST", "/instructions", form=dict(form, creditor_account=R["Tokyo Trading"],
+    s, _, page9, _ = req(P["instructions"], "POST", "/transfers", form=dict(form, creditor_account=R["Tokyo Trading"],
                                                                            amount="10"))
     check("... and a wire, in yen",
           s == 200 and "Wire, through the correspondent bank" in page9 and "1,487</strong> JPY" in page9, page9[:300])
@@ -2033,8 +2033,8 @@ def idempotency_tests(R):
     check("... a different one each time it's shown", hidden(page2, "idempotency_key") not in (None, k))
     form = {"amount": "12.34", "currency": "USD", "debtor_account": R["Jane Doe"],
             "creditor_account": R["Acme Supplies"], "reference": "web idempotent", "idempotency_key": k}
-    s1, _, _, loc1 = req(P["instructions"], "POST", "/instructions", form=form)
-    s2, _, _, loc2 = req(P["instructions"], "POST", "/instructions", form=form)
+    s1, _, _, loc1 = req(P["instructions"], "POST", "/transfers", form=form)
+    s2, _, _, loc2 = req(P["instructions"], "POST", "/transfers", form=form)
     n = psql("SELECT count(*) FROM payment_instructions WHERE reference = 'web idempotent'")
     check("the same form sent twice: one instruction, and both lead to it",
           s1 == s2 == 303 and created_id(loc1) and created_id(loc1) == created_id(loc2) and n == "1",
@@ -3025,8 +3025,8 @@ def access_tests(R):
         check(f"{app}: a page without a session goes to sign in, and back",
               s == 303 and loc == f"/identity/sign-in?return={BASES[app]}", f"{s} {loc}")
     s, _, _, loc = req(P["instructions"], "GET", "/?status=pending", anon=True)
-    check("... query string included", loc == "/identity/sign-in?return=/money/instructions%3Fstatus%3Dpending", loc)
-    r = http_get_raw(P["instructions"], "/money/instructions", {"authorization": WEB_AUTH})
+    check("... query string included", loc == "/identity/sign-in?return=/money/transfers%3Fstatus%3Dpending", loc)
+    r = http_get_raw(P["instructions"], "/money/transfers", {"authorization": WEB_AUTH})
     check("a name and password (HTTP Basic) no longer sign anyone in", r[0] == 303 and "www-authenticate" not in r[1],
           str(r[0]))
     s, _, _, loc = req(P["instructions"], "GET", "/", headers={"cookie": "__Host-session=" + "A" * 43})
@@ -3045,11 +3045,11 @@ def access_tests(R):
     check("/health stays open (probes, the Bank's home page)", req(P["accounts"], "GET", "/health", anon=True)[0] == 200)
     check("the stylesheet stays open", req(P["accounts"], "GET", "/static/style.css", anon=True)[0] == 200)
     before = psql("SELECT count(*) FROM payment_instructions")
-    s, _, _, loc = req(P["instructions"], "POST", "/instructions", anon=True,
+    s, _, _, loc = req(P["instructions"], "POST", "/transfers", anon=True,
                        form={"amount": "1.00", "currency": "USD", "debtor_account": R["Jane Doe"],
                              "creditor_account": R["Acme Supplies"], "reference": "anon"})
     check("a payment form sent without a session isn't carried out: back to the page, with a notice",
-          s == 303 and loc == "/identity/sign-in?return=/money/instructions&expired=1", f"{s} {loc}")
+          s == 303 and loc == "/identity/sign-in?return=/money/transfers&expired=1", f"{s} {loc}")
     check("... nothing was created", psql("SELECT count(*) FROM payment_instructions") == before)
     s, _, _, loc = req(P["settlement"], "POST", "/files", form={"rail": "ach"}, anon=True)
     check("writing a file without a session isn't done either", to_sign_in(s, loc) and "expired=1" in loc, f"{s} {loc}")
@@ -3067,18 +3067,18 @@ def access_tests(R):
                      ("Origin of another app", {"origin": f"http://127.0.0.1:{P['accounts']}"}),
                      ("Origin: null", {"origin": "null"})]:
         h = dict(h, authorization=WEB_AUTH)
-        s, _, _, _ = req(P["instructions"], "POST", "/instructions", form=pay, headers=h)
+        s, _, _, _ = req(P["instructions"], "POST", "/transfers", form=pay, headers=h)
         check(f"{label}: refused (403)", s == 403, str(s))
     s, _, _, _ = req(P["settlement"], "POST", "/files", form={"rail": "ach"},
                      headers={"sec-fetch-site": "cross-site", "authorization": WEB_AUTH})
     check("a cross-site 'write file' is refused (403)", s == 403)
     after = len(broker("GET", "/v1/transactions?status=pending&limit=200")[1])
     check("nothing was created by the refused forms", before == after, f"{before} -> {after}")
-    s, _, _, loc = req(P["instructions"], "POST", "/instructions", form=dict(pay, reference="same-origin"),
+    s, _, _, loc = req(P["instructions"], "POST", "/transfers", form=dict(pay, reference="same-origin"),
                        headers={"sec-fetch-site": "same-origin", "authorization": WEB_AUTH})
     check("the app's own form (Sec-Fetch-Site: same-origin) works", s == 303 and "created=" in loc, f"{s} {loc}")
     set_status(created_id(loc), "cancelled")
-    s, _, _, loc = req(P["instructions"], "POST", "/instructions", form=dict(pay, reference="same-origin-2"),
+    s, _, _, loc = req(P["instructions"], "POST", "/transfers", form=dict(pay, reference="same-origin-2"),
                        headers={"origin": f"http://127.0.0.1:{P['instructions']}", "authorization": WEB_AUTH})
     check("the app's own form (matching Origin) works", s == 303 and "created=" in loc, f"{s} {loc}")
     set_status(created_id(loc), "cancelled")
@@ -3091,11 +3091,11 @@ def access_tests(R):
     s, q = write_file("ach")
     check("ACH file written for the bank-result check", "written" in q, str(q))
     s, _, page, _ = req(P["instructions"], "GET", "/?status=submitted")
-    check("Instructions shows a submitted payment as awaiting the bank, without Complete / Fail",
+    check("Funds Transfer shows a submitted payment as awaiting the bank, without Complete / Fail",
           s == 200 and "Awaiting the bank" in page and 'value="completed"' not in page
           and 'value="failed"' not in page)
-    s, _, _, _ = req(P["instructions"], "POST", f"/instructions/{a['id']}/status", form={"status": "completed"})
-    check("Instructions can't record a bank result (400), and it isn't recorded",
+    s, _, _, _ = req(P["instructions"], "POST", f"/transfers/{a['id']}/status", form={"status": "completed"})
+    check("Funds Transfer can't record a bank result (400), and it isn't recorded",
           s == 400 and broker("GET", f"/v1/transactions/{a['id']}")[1]["status"] == "submitted", str(s))
     s, _, page, _ = req(P["settlement"], "GET", "/")
     check("Settlement lists it with Complete / Fail",
@@ -3260,7 +3260,7 @@ def audit_tests(R):
     start("Sign-ins and the audit log")
     # Changes made through the web apps are recorded with who made them.
     def pay(auth, ref, d=R["Jane Doe"], c=R["Acme Supplies"]):
-        return req(P["instructions"], "POST", "/instructions", headers={"authorization": auth},
+        return req(P["instructions"], "POST", "/transfers", headers={"authorization": auth},
                    form={"amount": "2.50", "currency": "USD", "debtor_account": d,
                          "creditor_account": c, "reference": ref})[0]
     # bob pays only between his own accounts.
@@ -3336,13 +3336,14 @@ def users_tests():
            "creditor_account": c_ext["account_ref"], "reference": "carol"}
     bank = lambda method, path, who, **kw: req(P["bank"], method, path, headers={"cookie": f"__Host-session={who}"}, **kw)
     codes = {path: bank("GET", path, carol)[0] for path in
-             ("/", "/money", "/money/instructions", "/money/disbursements", "/money/bill-payments",
+             ("/", "/money", "/money/transfers", "/money/disbursements", "/money/bill-payments",
               "/money/accounts", "/accounts", "/identity/account")}
     check("carol signs in once and uses every function through the Bank", set(codes.values()) == {200}, str(codes))
     moved = {path: bank("GET", path, carol)[:4:3] for path in
-             ("/money/payments", "/money/transfers", "/money/transfers/?status=pending", "/money/payments/connectivity")}
-    check("the old Payments and Transfers paths go to Instructions (308)",
-          all(r == (308, "/money/instructions") for r in moved.values()), str(moved))
+             ("/money/payments", "/money/instructions", "/money/instructions/?status=pending",
+              "/money/payments/connectivity")}
+    check("the old Payments and Instructions paths go to Funds Transfer (308)",
+          all(r == (308, "/money/transfers") for r in moved.values()), str(moved))
     s = bank("GET", "/money/settlement", carol)[0]
     check("... except Settlement, which works for the whole Bank: admins only (403)", s == 403, str(s))
     s, _, page, _ = bank("GET", "/accounts", carol)
@@ -3353,7 +3354,7 @@ def users_tests():
     check("... while an admin's lists everyone's, with owners and the admin's actions",
           s == 200 and c_acc["account_ref"] in page and "<th>Owner</th>" in page and "Give to" in page, str(s))
     check("... and the Broker keeps no users of its own", psql("SELECT to_regclass('public.users') IS NULL") == "t")
-    s, _, _, loc = bank("POST", "/money/instructions/instructions", carol, form=pay)
+    s, _, _, loc = bank("POST", "/money/transfers/transfers", carol, form=pay)
     check("a payment carol makes is created: the Broker takes her name from Identity's token",
           s == 303 and "created=" in loc, f"{s} {loc}")
     row = psql("SELECT actor || '|' || via FROM audit_log WHERE action = 'instruction.create' ORDER BY id DESC LIMIT 1")
@@ -3394,23 +3395,23 @@ def users_tests():
     # A disabled user is refused everywhere within 10 s (each component remembers a good
     # session for at most that long).
     carol_id = ipsql("SELECT id FROM users WHERE name = 'carol'")
-    check("carol's session is good at Instructions", bank("GET", "/money/instructions", carol)[0] == 200)
+    check("carol's session is good at Funds Transfer", bank("GET", "/money/transfers", carol)[0] == 200)
     s, _, _ = ident("POST", f"/identity/users/{carol_id}", cookie=SESSION, form={"to": "disable"})
     started = time.monotonic()
     while True:
-        s, _, _, loc = bank("GET", "/money/instructions", carol)
+        s, _, _, loc = bank("GET", "/money/transfers", carol)
         if to_sign_in(s, loc) or time.monotonic() - started > 20:
             break
         time.sleep(0.5)
     took = time.monotonic() - started
     check("a disabled user's session is refused by a component within 10 s", to_sign_in(s, loc) and took <= 11,
           f"{s} after {took:.1f} s")
-    s, _, _, loc = bank("POST", "/money/instructions/instructions", carol, form=pay)
+    s, _, _, loc = bank("POST", "/money/transfers/transfers", carol, form=pay)
     check("... and her forms aren't carried out", to_sign_in(s, loc) and "expired=1" in loc, f"{s} {loc}")
     check("... and she can't sign in", session_for("carol", carol_pw) is None)
     s, _, _ = ident("POST", f"/identity/users/{carol_id}", cookie=SESSION, form={"to": "enable"})
     carol = session_for("carol", carol_pw)
-    check("re-enabled, she signs in and carries on", carol and bank("GET", "/money/instructions", carol)[0] == 200)
+    check("re-enabled, she signs in and carries on", carol and bank("GET", "/money/transfers", carol)[0] == 200)
 
     # Signing out reaches every component within 10 s too.
     bank("GET", "/money/disbursements", carol)
@@ -3562,7 +3563,7 @@ def web_tests(R):
     check("freeze via the page", s == 303 and broker("GET", f"/v1/bank-accounts/{depid}", user="alice")[1]["status"] == "frozen")
     req(P["accounts"], "POST", f"/accounts/{depid}/status", form={"status": "active"})
 
-    start("Web apps: External accounts and billers")
+    start("Web apps: External accounts")
     s, _, page, _ = req(P["external"], "GET", "/")
     page = re.sub(r'placeholder="[^"]*"', "", page)
     check("lists outside accounts with masked numbers only",
@@ -3572,11 +3573,22 @@ def web_tests(R):
         s, _, page, _ = req(P["external"], "GET", f"/?new={kind}")
         check(f"form for {kind}", s == 200 and f'value="{kind}"' in page)
     s, _, page, _ = req(P["external"], "GET", "/")
-    check("no card form any more: the page sends cards to Bills",
-          'value="card"' not in page and "?new=card" not in page and "/money/accounts/bills" in page, str(s))
+    check("no card form any more: the page sends cards to Bill Payment",
+          'value="card"' not in page and "?new=card" not in page and "/money/bill-payments/bills" in page
+          and "/money/transfers" in page, str(s))
+    check("... and has no Bills or Billers tabs: they're in Bill Payment",
+          'href="/money/accounts/bills"' not in page and 'href="/money/accounts/billers"' not in page)
     s, _, _, loc = req(P["external"], "GET", "/?new=card")
-    check("... and an old link to it goes to the Bills tab", s in (302, 303, 307) and loc.endswith("/bills#open"),
-          f"{s} {loc}")
+    check("... and an old link to it opens the add-bill form there",
+          s in (302, 303, 307) and loc == "/money/bill-payments/bills?add=1#open", f"{s} {loc}")
+    for old, new in (("/bills?q=water", "/money/bill-payments/bills?q=water"),
+                     ("/billers", "/money/bill-payments/billers"),
+                     ("/bills/7/status", "/money/bill-payments/bills/7/status")):
+        s, _, _, loc = req(P["external"], "GET", old)
+        check(f"the old {old} goes to Bill Payment (308)", s == 308 and loc == new, f"{s} {loc}")
+    s, _, _, loc = req(P["external"], "POST", "/billers", form={"name": "x"})
+    check("... a form posted to an old path too (308 keeps the POST)",
+          s == 308 and loc == "/money/bill-payments/billers", f"{s} {loc}")
     s, _, page, _ = req(P["external"], "POST", "/accounts",
                         form={"kind": "card", "name": "Web Tester", "card_number": "4000000000000077"})
     check("a card posted to the old form is refused (400), its number not echoed",
@@ -3608,93 +3620,95 @@ def web_tests(R):
     check("freeze via the page",
           s == 303 and broker("GET", f"/v1/external-accounts/{newid}", user="alice")[1]["status"] == "frozen")
     req(P["external"], "POST", f"/accounts/{newid}/status", form={"status": "active"})
-    s, _, page, _ = req(P["external"], "GET", "/bills")
+    start("Web apps: Bill Payment's My bills and Billers tabs")
+    s, _, page, _ = req(P["billpay"], "GET", "/bills")
     page = re.sub(r'placeholder="[^"]*"', "", page)
-    check("the bills tab lists bills with their billers, masked", s == 200 and R["City Power"] in page
+    check("My bills lists bills with their billers, masked", s == 200 and R["City Power"] in page
           and "XXXXXX5678" in page and "City Power · paid electronically" in page
           and not any(p in page for p in PLAIN), str(s))
     cp, wc = B["City Power"], B["Water Co"]
-    s, _, page, _ = req(P["external"], "GET", "/bills?q=water")
+    s, _, page, _ = req(P["billpay"], "GET", "/bills?q=water")
     check("search the directory from it: each match with its city, how it's paid and a Choose link",
           s == 200 and "Lakeview, OR" in page and "Salem, OR" in page and "by check" in page
           and f'/bills?biller={wc["id"]}#open' in page, str(s))
-    s, _, page, _ = req(P["external"], "GET", "/bills?q=w")
+    s, _, page, _ = req(P["billpay"], "GET", "/bills?q=w")
     check("... too short a search says so", s == 200 and "at least 2" in page)
-    s, _, page, _ = req(P["external"], "GET", "/bills?q=zzzz")
+    s, _, page, _ = req(P["billpay"], "GET", "/bills?q=zzzz")
     check("... no match offers to add the biller", s == 200 and "/billers#add" in page and "Not listed?" in page)
-    s, _, page, _ = req(P["external"], "GET", f"/bills?biller={wc['id']}")
+    s, _, page, _ = req(P["billpay"], "GET", f"/bills?biller={wc['id']}")
     check("choosing one shows the bill form for it", s == 200 and f'name="biller_id" value="{wc["id"]}"' in page
           and "8 Reservoir Rd, Lakeview, OR 97630" in page)
-    s, _, page, _ = req(P["external"], "GET", "/bills?biller=999999")
+    s, _, page, _ = req(P["billpay"], "GET", "/bills?biller=999999")
     check("... a biller that isn't there says so", s == 200 and "Biller 999999 isn" in page)
-    s, _, page, _ = req(P["external"], "POST", "/bills",
+    s, _, page, _ = req(P["billpay"], "POST", "/bills",
                         form={"biller_id": str(wc["id"]), "nickname": "Web water", "customer_number": "WG7770017777777A0123456"})
-    s2, _, page2, _ = req(P["external"], "POST", "/bills",
+    s2, _, page2, _ = req(P["billpay"], "POST", "/bills",
                           form={"biller_id": str(wc["id"]), "nickname": "Web water", "customer_number": "WG777001"})
     check("a rejected bill doesn't echo the customer number, and keeps the biller and nickname",
           s == 400 and "WG7770017777777A0123456" not in page and 'value="Web water"' in page and "form-error" in page
           and f'value="{wc["id"]}"' in page, str(s))
-    s, _, _, loc = req(P["external"], "POST", "/bills",
+    s, _, _, loc = req(P["billpay"], "POST", "/bills",
                        form={"biller_id": str(wc["id"]), "nickname": "Web water", "customer_number": "WG777001",
                              "owner": "regress-bot"})
     check("add a bill via the form, for regress-bot (the admin's owner field)",
           s2 in (303, 409) and s == 303 and "/bills?opened=" in loc, f"{s2} {s} {loc}")
     PLAIN.add("WG777001")
     bid = int(loc.split("opened=")[1]) if "opened=" in loc else 0
-    s, _, _, loc = req(P["external"], "POST", f"/bills/{bid}/status", form={"status": "frozen"})
+    s, _, _, loc = req(P["billpay"], "POST", f"/bills/{bid}/status", form={"status": "frozen"})
     check("freeze a bill via the page",
           s == 303 and broker("GET", f"/v1/billing-accounts/{bid}", user="alice")[1]["status"] == "frozen", f"{s} {loc}")
-    s, _, _, loc = req(P["external"], "GET", "/billers")
-    s, _, page, _ = req(P["external"], "GET", "/billers")
-    check("the billers tab (an admin): the whole directory, bank details masked",
+    s, _, page, _ = req(P["billpay"], "GET", "/billers")
+    check("Billers (an admin): the whole directory, bank details masked",
           s == 200 and "City Power" in page and "Erstwhile Cards" in page and "XXXXXX1112" in page
           and "7770001112" not in page and "Added by" in page, str(s))
-    s, _, page, _ = req(P["external"], "GET", "/billers", headers={"authorization": BOB_AUTH})
+    s, _, page, _ = req(P["billpay"], "GET", "/billers", headers={"authorization": BOB_AUTH})
     check("... bob (a user) gets a search, not the list", s == 200 and "Erstwhile Cards" not in page
           and 'name="q"' in page and "Bank details" not in page, str(s))
-    s, _, page, _ = req(P["external"], "GET", "/billers?q=power", headers={"authorization": BOB_AUTH})
+    s, _, page, _ = req(P["billpay"], "GET", "/billers?q=power", headers={"authorization": BOB_AUTH})
     check("... and finds a biller by name, without its bank details", s == 200 and "City Power" in page
           and "XXXXXX1112" not in page and "1 Grid Way" in page, str(s))
     form = {"name": "Web Sewer", "category": "utility", "line1": "5 Drain St", "city": "Reno", "state": "NV",
             "postal_code": "8950"}
-    s, _, page, _ = req(P["external"], "POST", "/billers", form=form, headers={"authorization": BOB_AUTH})
+    s, _, page, _ = req(P["billpay"], "POST", "/billers", form=form, headers={"authorization": BOB_AUTH})
     check("a rejected biller is shown again with what was typed", s == 400 and 'value="Web Sewer"' in page
           and 'value="5 Drain St"' in page and "ZIP" in page, str(s))
-    s, _, _, loc = req(P["external"], "POST", "/billers", form=dict(form, postal_code="89501"),
+    s, _, _, loc = req(P["billpay"], "POST", "/billers", form=dict(form, postal_code="89501"),
                        headers={"authorization": BOB_AUTH})
     check("bob adds one: it joins the directory", s == 303 and "/billers?added=" in loc, f"{s} {loc}")
     sid = int(loc.split("added=")[1]) if "added=" in loc else 0
-    s, _, page, _ = req(P["external"], "GET", f"/billers?added={sid}", headers={"authorization": BOB_AUTH})
+    s, _, page, _ = req(P["billpay"], "GET", f"/billers?added={sid}", headers={"authorization": BOB_AUTH})
     check("... paid by check, and the page says where to go next", "Web Sewer is in the directory, paid by check"
-          in page and "Bills tab" in page)
-    s, _, page, _ = req(P["external"], "POST", "/billers", headers={"authorization": BOB_AUTH},
+          in page and "My bills tab" in page)
+    s, _, page, _ = req(P["billpay"], "POST", "/billers", headers={"authorization": BOB_AUTH},
                         form=dict(form, name="Web Pipes", postal_code="89501", routing_number="021000021",
                                   account_number="31313131", account_type="checking"))
     check("... but can't give one bank details (the Broker refuses; the number isn't echoed)",
           s == 400 and "Only admins" in page and "31313131" not in page, str(s))
     edit = dict(form, name="Web Sewer Co", postal_code="89501", routing_number="011000015",
                 account_number="31313131", account_type="checking", status="active")
-    s, _, page, _ = req(P["external"], "POST", f"/billers/{sid}", form=edit, headers={"authorization": BOB_AUTH})
+    s, _, page, _ = req(P["billpay"], "POST", f"/billers/{sid}", form=edit, headers={"authorization": BOB_AUTH})
     check("... nor change one (403, shown)", s == 400 and "Only admins" in page, str(s))
-    s, _, _, loc = req(P["external"], "POST", f"/billers/{sid}", form=edit)
+    s, _, _, loc = req(P["billpay"], "POST", f"/billers/{sid}", form=edit)
     s2, js, _, _ = broker("GET", f"/v1/billers/{sid}", user="alice")
     check("an admin edits it on the page: renamed, paid by ACH", s == 303 and "/billers?changed=" in loc
           and js.get("name") == "Web Sewer Co" and js.get("paid_by") == "ach", f"{s} {loc} {js}")
     PLAIN.add("31313131")
-    s, _, page, _ = req(P["external"], "GET", f"/billers?changed={sid}")
+    s, _, page, _ = req(P["billpay"], "GET", f"/billers?changed={sid}")
     check("... and says so", "Web Sewer Co saved: paid electronically (ACH)." in page)
 
-    start("Web apps: Instructions (payments and transfers)")
+    start("Web apps: Funds Transfer (payments and transfers)")
     s, _, page, _ = req(P["instructions"], "GET", "/")
     frm, to = options(page, "debtor_account"), options(page, "creditor_account")
-    check("Instructions: the pickers list active Bank and outside accounts, not billers",
+    check("Funds Transfer: the pickers list active deposit accounts, the Bank's and outside, not bills",
           R["Jane Doe"] in frm and R["Acme Supplies"] in to and R["Frozen Fred"] not in frm
           and R["Close Me UK"] not in to and R["City Power"] not in to + frm, f"{frm} {to}")
-    check("... nor the Bank's cards: they're only paid, from Bill payments",
+    check("... nor the Bank's cards: they're only paid, from Bill Payment",
           R["Carla Card"] not in to + frm, f"{frm} {to}")
-    check("Instructions page has no full numbers", not any(p in page for p in PLAIN))
+    check("Funds Transfer page has no full numbers", not any(p in page for p in PLAIN))
+    check("... and it points to adding an outside account, and sends bills to Bill Payment",
+          'href="/money/accounts">Add an account at another bank' in page and "paid in Bill Payment" in page)
     check("... and its list says which kind each one is", "<th>Kind</th>" in page)
-    s, _, _, loc = req(P["instructions"], "POST", "/instructions",
+    s, _, _, loc = req(P["instructions"], "POST", "/transfers",
                        form={"amount": "12.34", "currency": "USD", "debtor_account": R["Jane Doe"],
                              "creditor_account": R["Acme Supplies"], "reference": "web"})
     check("one form: between two accounts of one person (regress-bot's) it's a transfer",
@@ -3706,11 +3720,12 @@ def web_tests(R):
     s, _, page, _ = req(P["instructions"], "GET", f"/?created={pid}&as=transfer")
     check("... and the page says so", f"Transfer #{pid} created" in page, notice_in(page))
     s, _, page, _ = req(P["instructions"], "GET", f"/?created={pid}&as=bill_payment")
-    check("... naming only a kind it holds", f"Instruction #{pid} created" in page, notice_in(page))
+    check("... naming only a kind it holds", f"Transfer #{pid} created" in page and "Bill payment #" not in page,
+          notice_in(page))
     _, other, _, _ = broker("POST", "/v1/external-accounts", {"name": "Bob's Plumber", "details": {
         "kind": "us_bank", "routing_number": "021000021", "account_number": "6600660066",
         "account_type": "checking"}}, user="bob")
-    s, _, _, loc = req(P["instructions"], "POST", "/instructions",
+    s, _, _, loc = req(P["instructions"], "POST", "/transfers",
                        form={"amount": "2.00", "currency": "USD", "debtor_account": R["Jane Doe"],
                              "creditor_account": other["account_ref"], "reference": "web pay"})
     check("... and to someone else's account (alice, an admin, paying bob's payee) a payment",
@@ -3724,14 +3739,14 @@ def web_tests(R):
     s, _, _, loc = req(P["disbursements"], "POST", f"/disbursements/{pid}/status", form={"status": "cancelled"})
     check("... and can't change one", broker("GET", f"/v1/transactions/{pid}")[1]["status"] == "pending",
           f"{s} {loc}")
-    s, _, page, loc = req(P["instructions"], "POST", "/instructions",
+    s, _, page, loc = req(P["instructions"], "POST", "/transfers",
                           form={"amount": "1.00", "currency": "USD", "debtor_account": R["Pat Payee"],
                                 "creditor_account": R["Acme Supplies"], "reference": "web"})
     check("page refuses a payment between two outside accounts, and says why",
           s == 400 and "created=" not in loc and "one side must be one of its own" in html.unescape(page), str(s))
-    req(P["instructions"], "POST", f"/instructions/{pid}/status", form={"status": "cancelled"})
+    req(P["instructions"], "POST", f"/transfers/{pid}/status", form={"status": "cancelled"})
     check("cancel via the page", broker("GET", f"/v1/transactions/{pid}")[1]["status"] == "cancelled")
-    s, _, _, loc = req(P["instructions"], "POST", "/instructions",
+    s, _, _, loc = req(P["instructions"], "POST", "/transfers",
                        form={"amount": "5.00", "currency": "USD", "debtor_account": R["Jane Doe"],
                              "creditor_account": R["Sam Saver"], "reference": "web book"})
     tid = created_id(loc)
@@ -3749,12 +3764,20 @@ def web_tests(R):
         set_status(did, "cancelled")
     s, _, page, _ = req(P["billpay"], "GET", "/")
     frm, to = options(page, "debtor_account"), options(page, "creditor_account")
-    check("Bill payments: pay from the Bank's own deposits (never a card), to active bills and the Bank's cards",
+    check("Bill Payment: pay from the Bank's own deposits (never a card), to active bills and the Bank's cards",
           R["Jane Doe"] in frm and R["Carla Card"] not in frm and R["Acme Supplies"] not in frm
           and to and all(r.startswith("BIL-") or (r.startswith("ACC-") and r not in frm) for r in to)
           and R["City Power"] in to and R["Carla Card"] in to and R["City Power 2"] not in to,
           f"{frm} {to}")
-    check("Bill payments page has no full numbers (nor customer numbers)", not any(p in page for p in PLAIN))
+    check("... and never an account at another bank (EXT-): those move money in Funds Transfer",
+          not any(r.startswith("EXT-") for r in frm + to), f"{frm} {to}")
+    check("Bill Payment page has no full numbers (nor customer numbers)", not any(p in page for p in PLAIN))
+    check("... has My bills and Billers tabs, and Add a bill beside the Bill picker",
+          'href="/money/bill-payments/bills"' in page and 'href="/money/bill-payments/billers"' in page
+          and 'href="/money/bill-payments/bills?add=1#open"' in page, str(s))
+    s, _, page, _ = req(P["billpay"], "GET", "/bills?add=1")
+    check("... which opens the add-bill search", s == 200 and re.search(r'<details class="card new-form" id="open" open>', page)
+          is not None, str(s))
     s, _, _, loc = req(P["billpay"], "POST", "/bill-payments",
                        form={"amount": "88.10", "currency": "USD", "debtor_account": R["Jane Doe"],
                              "creditor_account": R["City Power"], "reference": "web bill"})
@@ -3782,14 +3805,14 @@ def web_tests(R):
     written = summ["files_written"]
     check("hub loads, all six components up", s2 == 200 and hub.count("hub-health ok") >= 6,
           str(hub.count("hub-health ok")))
-    for name in ("Instructions", "Disbursements", "Bill payments", "External accounts"):
+    for name in ("Funds Transfer", "Disbursements", "Bill Payment", "External accounts"):
         check(f"... with a card for {name}", f"<h2>{name}</h2>" in hub or f">{name}</a></h2>" in hub)
     check("hub shows files written from the Broker", re.search(rf"Files written</dt>\s*<dd>{written}<", hub) is not None,
           str(written))
     comp = sum(c["count"] for c in summ["instructions"]
                if c["kind"] in ("payment", "transfer") and c["status"] == "completed")
-    m = re.search(r"<h2>Instructions</h2>.*?Completed</dt>\s*<dd>(\d+)", hub, re.S)
-    check("the Instructions card counts payments and transfers together, as the Broker does",
+    m = re.search(r"<h2>Funds Transfer</h2>.*?Completed</dt>\s*<dd>(\d+)", hub, re.S)
+    check("the Funds Transfer card counts payments and transfers together, as the Broker does",
           m and int(m.group(1)) == comp, f"{m and m.group(1)} vs {comp}")
     fams = {c["family"] for c in summ["accounts"]}
     check("the Broker's summary counts accounts by family", fams == {"bank", "external", "billing"}, str(fams))
@@ -3804,40 +3827,43 @@ def bank_tests():
     s, _, page, _ = req(b, "GET", "/")
     page = html.unescape(page)
     cards = re.findall(r'<h2><a href="([^"]+)">', page)
-    check("signed in: a card for each function", cards == ["/accounts", "/identity", "/money"], str(cards))
-    check("... each one up", page.count("hub-health ok") == 3, str(page.count("hub-health ok")))
+    check("signed in: a card for each function, Funds Transfer and Bill Payment their own",
+          cards == ["/identity", "/accounts", "/money/transfers", "/money/bill-payments", "/money"], str(cards))
+    check("... each one up", page.count("hub-health ok") == 5, str(page.count("hub-health ok")))
     check("... with Money's numbers, from Money itself", "Awaiting a file" in page and "At the bank" in page)
     check("... and Account Management's", re.search(r"Active</dt><dd>\d+<", page) is not None)
-    for path, owner in (("/money", "Money"), ("/money/instructions", "Instructions"),
-                        ("/money/disbursements", "Disbursements"), ("/money/bill-payments", "Bill payments"),
+    for path, owner in (("/money", "Money"), ("/money/transfers", "Funds Transfer"),
+                        ("/money/disbursements", "Disbursements"), ("/money/bill-payments", "Bill Payment"),
+                        ("/money/bill-payments/bills", "Bill Payment"), ("/money/bill-payments/billers", "Bill Payment"),
                         ("/money/accounts", "External accounts"),
                         ("/money/settlement", "Settlement"), ("/accounts", "Account Management"),
                         ("/identity/account", "Identity"), ("/money/activity", "Money")):
         s, _, page, _ = req(b, "GET", path)
         check(f"{path} reaches {owner}", s == 200 and f'app-badge">{owner}<' in page, str(s))
-    s, _, page, _ = req(b, "GET", "/money/instructions/connectivity")
-    check("... the longest prefix wins: /money/instructions/… goes to Instructions, not Money",
-          s == 200 and "app-badge\">Instructions" in page, str(s))
-    s, _, _, loc = req(b, "GET", "/money/instructions/", anon=True)
-    check("a trailing slash is the same page", s == 308 and loc == "/money/instructions", f"{s} {loc}")
-    for old in ("/money/payments", "/money/transfers/", "/money/payments/connectivity"):
+    s, _, page, _ = req(b, "GET", "/money/transfers/connectivity")
+    check("... the longest prefix wins: /money/transfers/… goes to Funds Transfer, not Money",
+          s == 200 and "app-badge\">Funds Transfer" in page, str(s))
+    s, _, _, loc = req(b, "GET", "/money/transfers/", anon=True)
+    check("a trailing slash is the same page", s == 308 and loc == "/money/transfers", f"{s} {loc}")
+    for old in ("/money/payments", "/money/instructions/", "/money/payments/connectivity",
+                "/money/instructions/instructions"):
         s, _, _, loc = req(b, "GET", old, anon=True)
-        check(f"{old}, from an app that was replaced: to Instructions (308)",
-              s == 308 and loc == "/money/instructions", f"{s} {loc}")
+        check(f"{old}, from an app that was replaced or renamed: to Funds Transfer (308)",
+              s == 308 and loc == "/money/transfers", f"{s} {loc}")
     s, _, _, _ = req(b, "POST", "/money/payments/payments", form={"amount": "1.00"})
     check("... but a form sent to the old path isn't carried anywhere (404)", s in (404, 405), str(s))
     s, _, _, _ = req(b, "GET", "/money/paymentsx")
     check("... only that path: /money/paymentsx is still Money's (404)", s == 404, str(s))
 
     # Deep links come back after signing in.
-    s, _, _, loc = req(b, "GET", "/money/instructions?status=pending", anon=True)
+    s, _, _, loc = req(b, "GET", "/money/transfers?status=pending", anon=True)
     check("a deep link without a session goes to sign in",
-          loc == "/identity/sign-in?return=/money/instructions%3Fstatus%3Dpending", loc)
+          loc == "/identity/sign-in?return=/money/transfers%3Fstatus%3Dpending", loc)
     alice_pw = credentials(WEB_AUTH)[1]
     s, _, _, loc = req(b, "POST", "/identity/sign-in", anon=True,
-                       form={"name": "alice", "password": alice_pw, "return": "/money/instructions?status=pending"})
+                       form={"name": "alice", "password": alice_pw, "return": "/money/transfers?status=pending"})
     check("... and signing in through the Bank goes back to it",
-          s == 303 and loc == "/money/instructions?status=pending", f"{s} {loc}")
+          s == 303 and loc == "/money/transfers?status=pending", f"{s} {loc}")
 
     # What the Bank won't pass on.
     for path, want in (("/internal/sessions/validate", 404), ("/no-such-function", 404), ("/moneybags", 404),
@@ -3850,14 +3876,14 @@ def bank_tests():
     check("Identity's session check isn't reachable through the Bank", s == 404, str(s))
     for host in ("payments.localhost", "transfers.localhost"):
         s, _, _, loc = req(b, "GET", "/", anon=True, headers={"host": host})
-        check(f"the old app host {host} is sent to Instructions on the Bank",
-              s == 308 and loc == "https://bank.localhost/money/instructions", f"{s} {loc}")
+        check(f"the old app host {host} is sent to Funds Transfer on the Bank",
+              s == 308 and loc == "https://bank.localhost/money/transfers", f"{s} {loc}")
     s, _, _, loc = req(b, "GET", "/", anon=True, headers={"host": "users.localhost:443"})
     check("... the old Users app's to Identity", s == 308 and loc == "https://bank.localhost/identity", f"{s} {loc}")
-    s, _, page, _ = req(b, "POST", "/money/instructions/instructions", raw=b"x" * (1024 * 1024 + 1),
+    s, _, page, _ = req(b, "POST", "/money/transfers/transfers", raw=b"x" * (1024 * 1024 + 1),
                         headers={"content-type": "application/x-www-form-urlencoded", "sec-fetch-site": "same-origin"})
     check("a body over 1 MiB isn't passed on (413)", s == 413, str(s))
-    s, _, _, _ = req(b, "POST", "/money/instructions/instructions", headers={"sec-fetch-site": "cross-site"},
+    s, _, _, _ = req(b, "POST", "/money/transfers/transfers", headers={"sec-fetch-site": "cross-site"},
                      form={"amount": "1.00"})
     check("a cross-site form through the Bank is still refused by the component (403)", s == 403, str(s))
     sessions = ipsql("SELECT count(*) FROM sessions WHERE client_ip = '6.6.6.6'")

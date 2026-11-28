@@ -1,6 +1,6 @@
 [package]
 name = "external-account-app"
-description = "External accounts: the funding accounts and billers Money moves money to and from."
+description = "External accounts: the funding accounts at other banks that money moves to and from."
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
