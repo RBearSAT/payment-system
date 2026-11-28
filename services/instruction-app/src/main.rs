@@ -48,8 +48,9 @@ static PAGES: InstructionPages = InstructionPages {
         even at this Bank, add them under External accounts with their routing and account \
         numbers: at this Bank's routing number it's booked into their account at once. Accounts \
         abroad only receive: they're paid by Bacs, SEPA or wire through the Bank's correspondent \
-        bank, in the payee's currency, at a rate you're shown and confirm first. Bills and credit \
-        cards are paid in Bill Payment.",
+        bank, in the payee's currency, at a rate you're shown and confirm first, for a flat fee \
+        (wire $25.00, Bacs or SEPA $5.00) on top. Bills and credit cards are paid in Bill \
+        Payment.",
 };
 
 #[tokio::main]

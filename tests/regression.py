@@ -1603,6 +1603,9 @@ def fx_tests(R):
           and q["source_amount_minor"] == 10_000 and q["source_currency"] == "USD"
           and q["target_amount_minor"] == 7_821 and q["target_currency"] == "GBP" and q["rail"] == "bacs",
           f"{s} {text[:300]}")
+    check("... plus the Bank's flat Bacs fee of $5.00", s == 201 and q.get("fee_minor") == 500, str(q)[:200])
+    if s == 201:
+        check("... kept with the quote", psql(f"SELECT fee_minor FROM fx_quotes WHERE id = '{q['id']}'") == "500")
     if s == 201:
         held = (datetime.datetime.fromisoformat(q["expires_at"].replace("Z", "+00:00"))
                 - datetime.datetime.fromisoformat(q["quoted_at"].replace("Z", "+00:00"))).total_seconds()
@@ -1616,6 +1619,7 @@ def fx_tests(R):
     s, q, text, _ = quote(R["Jane Doe"], R["Tokyo Trading"], send=10_000)
     check("yen have no decimals: $100.00 at 148.7475 = ¥14,874.75, rounded to ¥14,875",
           s == 201 and q["target_amount_minor"] == 14_875 and q["rail"] == "wire", f"{s} {text[:300]}")
+    check("... a wire's fee is $25.00", s == 201 and q.get("fee_minor") == 2_500, str(q)[:200])
     s, q, text, _ = quote(R["Jane Doe"], R["Tokyo Trading"], receive=15_000)
     check("... or say what arrives: ¥15,000 costs $100.84 (15000 / 148.7475 = 100.8420)",
           s == 201 and q["source_amount_minor"] == 10_084 and q["target_amount_minor"] == 15_000,
@@ -1659,8 +1663,8 @@ def fx_tests(R):
         used = psql(f"SELECT used_at IS NOT NULL FROM fx_quotes WHERE id = '{q['id']}'")
         check("... and the quote is used up", used == "t", used)
         n = psql(f"SELECT count(*) FROM audit_log WHERE target = 'instruction {w['id']}' "
-                 f"AND detail LIKE '%at 148.7475 (quote {q['id']})%'")
-        check("... and the log says at what rate", n == "1", n)
+                 f"AND detail LIKE '%at 148.7475 plus a fee of 25.00 USD (quote {q['id']})%'")
+        check("... and the log says at what rate, and the fee", n == "1", n)
         s2, _, text, _ = instr("payment", 15_000, "JPY", R["Jane Doe"], R["Tokyo Trading"], "again", quote=q["id"])
         check("a quote can't be used twice (409)", s2 == 409 and "used" in text, f"{s2} {text[:160]}")
         set_status(w["id"], "cancelled")
@@ -1833,11 +1837,11 @@ def correspondent_tests(R, I, outbox):
               got_ok.get("settled") == {"rate": "150.25", "usd_minor": 9_983}, str(got_ok.get("settled")))
         lines = psql("SELECT account || ' ' || currency || ' ' || amount_minor FROM ledger_lines l "
                      f"JOIN ledger_entries e ON e.id = l.entry_id WHERE e.instruction_id = {ok['id']} ORDER BY l.id")
-        check("... booked so: Jane pays the $100.84 quoted, the yen cost $99.83, the $1.01 between is the "
-              "Bank's exchange gain, and the yen leave the JPY nostro",
-              lines.splitlines() == [f"{R['Jane Doe']} USD -10084", "GL:fx-conversion USD 9983",
-                                     "GL:fx-gain-loss USD 101", "GL:fx-conversion JPY -15000",
-                                     "GL:nostro:jpy JPY 15000"], lines)
+        check("... booked so: Jane pays the $100.84 quoted and the $25.00 wire fee, the yen cost $99.83, "
+              "the $1.01 between is the Bank's exchange gain, the fee its income, and the yen leave the JPY nostro",
+              lines.splitlines() == [f"{R['Jane Doe']} USD -12584", "GL:fx-conversion USD 9983",
+                                     "GL:fx-gain-loss USD 101", "GL:fee-income USD 2500",
+                                     "GL:fx-conversion JPY -15000", "GL:nostro:jpy JPY 15000"], lines)
         n = psql("SELECT count(*) FROM audit_log WHERE target = 'instruction " + str(ok["id"]) + "' AND detail = "
                  "'submitted → completed, at the correspondent''s rate 150.25: cost 99.83 USD, quoted 100.84 USD'")
         check("... and logged with the rate and both amounts", n == "1", n)
@@ -1917,6 +1921,11 @@ def hidden(page, name):
 
 def web_fx_tests(R):
     start("Pages: paying abroad")
+    s, _, page, _ = req(P["instructions"], "GET", "/")
+    check("Funds Transfer marks each payee abroad with its fee",
+          s == 200 and re.search(re.escape(R["Thames Lettings"]) + r"[^<]*· abroad: 5\.00 USD fee", page)
+          and re.search(re.escape(R["Tokyo Trading"]) + r"[^<]*· abroad: 25\.00 USD fee", page)
+          and not re.search(re.escape(R["Jane Doe"]) + r"[^<]*abroad", page), str(s))
     form = {"amount": "100.00", "currency": "USD", "debtor_account": R["Jane Doe"],
             "creditor_account": R["Thames Lettings"], "reference": "rent abroad"}
     s, _, page, _ = req(P["instructions"], "POST", "/transfers", form=form)
@@ -1924,16 +1933,18 @@ def web_fx_tests(R):
     check("a payee abroad: the page shows a quote to confirm, not a payment",
           s == 200 and "Confirm payment abroad" in page and q1 and re.fullmatch(r"Q-[0-9a-f]{32}", q1), f"{s} {page[:300]}")
     check("... you send $100.00, they receive £78.21, at 0.7821 (mid 0.79, less 1.00%)",
-          "100.00</strong> USD" in page and "78.21</strong> GBP" in page and "= 0.7821 GBP" in page
+          "<dd>100.00 USD" in page and "78.21</strong> GBP" in page and "= 0.7821 GBP" in page
           and "mid-market 0.79" in page and "1.00%" in page and "Bacs, through the correspondent bank" in page,
           page[page.find("<dl"):page.find("</dl>")][:600])
+    check("... plus the $5.00 Bacs fee: $105.00 leaves the account",
+          "<dt>Fee</dt><dd>5.00 USD" in page and "105.00</strong> USD" in page, page[page.find("<dl"):page.find("</dl>")][:600])
     check("... with both accounts by name, and when the rate runs out",
           "Thames Lettings" in page and "Jane Doe" in page and "UTC</strong> (two minutes" in page)
     n = broker("GET", "/v1/instructions?status=pending&limit=200")[1]
     check("... and nothing is paid yet", not any(i["reference"] == "rent abroad" for i in n))
     s, _, page2, _ = req(P["instructions"], "POST", "/transfers", form=dict(form, amount="50", currency="GBP"))
     check("... or give what arrives: £50.00 costs $63.93 (50 / 0.7821)",
-          s == 200 and "50.00</strong> GBP" in page2 and "63.93</strong> USD" in page2, page2[:300])
+          s == 200 and "50.00</strong> GBP" in page2 and "<dd>63.93 USD" in page2 and "68.93</strong> USD" in page2, page2[:300])
     s, _, page3, _ = req(P["instructions"], "POST", "/transfers", form=dict(form, currency="EUR"))
     check("... in neither currency, it says which to use (400)",
           s == 400 and "Give the amount in USD" in page3 and "GBP" in page3, f"{s}")
@@ -1942,9 +1953,13 @@ def web_fx_tests(R):
     s, _, _, loc = req(P["instructions"], "POST", "/transfers/confirm", form=confirm)
     made = created_id(loc) if s == 303 else None
     got = broker("GET", f"/v1/transactions/{made}")[1] if made else {}
-    check("Confirm and pay: the payment is made at the quote",
+    check("Confirm and pay: the payment is made at the quote, with its fee",
           made and got["rail"] == "bacs" and got["amount_minor"] == 7_821 and got["fx"]["quote_id"] == q1
-          and got["fx"]["source_amount_minor"] == 10_000, f"{s} {loc} {str(got)[:200]}")
+          and got["fx"]["source_amount_minor"] == 10_000 and got["fx"]["fee_minor"] == 500,
+          f"{s} {loc} {str(got)[:200]}")
+    if made:
+        n = psql(f"SELECT fx_fee_minor FROM payment_instructions WHERE id = {made}")
+        check("... kept on the instruction", n == "500", n)
     s, _, page4, _ = req(P["instructions"], "POST", "/transfers/confirm", form=confirm)
     q2 = hidden(page4, "quote_id")
     check("confirming the same quote again offers a fresh one instead",
@@ -1960,7 +1975,7 @@ def web_fx_tests(R):
     check("a confirm that doesn't match its quote goes back to the form (400)",
           s == 400 and "78.21" in page6, f"{s}")
     s, _, page7, _ = req(P["instructions"], "GET", "/?status=pending")
-    check("the list says what it cost and at what rate", "for 100.00 USD at 0.7821" in page7, "")
+    check("the list says what it cost and at what rate", "for 100.00 USD + 5.00 USD fee at 0.7821" in page7, "")
     s, _, page8, _ = req(P["instructions"], "GET", "/?status=failed")
     check("... and why a payment abroad failed", "account closed" in page8 and "beneficiary bank rejected" in page8)
     s, _, page9, _ = req(P["instructions"], "POST", "/transfers", form=dict(form, creditor_account=R["Tokyo Trading"],
@@ -2332,8 +2347,9 @@ def fx_expiry_tests(R):
               "expired: still pending after 24 h, so its quoted rate is too old"), str(got)[:300])
     jane = next(a for a in broker("GET", "/v1/bank-accounts?limit=200", user="alice")[1]
                 if a["account_ref"] == R["Jane Doe"])
-    check("... its hold is released", jane["held_minor"] == held - old["fx"]["source_amount_minor"],
-          f"{held} -> {jane['held_minor']}")
+    check("... its hold is released, its fee too",
+          jane["held_minor"] == held - old["fx"]["source_amount_minor"] - old["fx"]["fee_minor"]
+          and old["fx"]["fee_minor"] == 500, f"{held} -> {jane['held_minor']}")
     check("... one made just now is left pending",
           broker("GET", f"/v1/transactions/{fresh['id']}")[1]["status"] == "pending")
     n = psql(f"SELECT actor || '|' || via || '|' || detail FROM audit_log WHERE target = 'instruction {old['id']}' "

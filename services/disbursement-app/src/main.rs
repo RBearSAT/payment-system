@@ -32,7 +32,7 @@ static PAGES: InstructionPages = InstructionPages {
     from: instruction_pages::deposit_accounts,
     to: instruction_pages::deposit_accounts,
     add_account: None,
-    form_note: "Every disbursement involves at least one of this Bank's own accounts (ACC-).         Between two of them it's booked at once; to or from a US bank it goes by ACH, in USD; to         a bank account abroad by Bacs, SEPA or wire through the Bank's correspondent bank, in the         payee's currency, at a rate you're shown and confirm first. Only deposit accounts are         offered, and both must be active.",
+    form_note: "Every disbursement involves at least one of this Bank's own accounts (ACC-).         Between two of them it's booked at once; to or from a US bank it goes by ACH, in USD; to         a bank account abroad by Bacs, SEPA or wire through the Bank's correspondent bank, in the         payee's currency, at a rate you're shown and confirm first, for a flat fee         (wire $25.00, Bacs or SEPA $5.00) on top. Only deposit accounts are         offered, and both must be active.",
 };
 
 #[tokio::main]

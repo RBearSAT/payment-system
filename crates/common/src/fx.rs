@@ -23,6 +23,27 @@ pub const DEFAULT_MARGIN_BPS: u32 = 100;
 /// How long a quote holds, in seconds.
 pub const QUOTE_SECONDS: i64 = 120;
 
+/// The Bank's flat fee for a payment abroad, in US cents, by how it goes: charged to the
+/// payer on top of what the currency costs, shown before they confirm.
+pub fn abroad_fee_minor(scheme: crate::accounts::ForeignScheme) -> i64 {
+    use crate::accounts::ForeignScheme;
+    match scheme {
+        ForeignScheme::Wire => 2_500,
+        ForeignScheme::Bacs | ForeignScheme::Sepa => 500,
+    }
+}
+
+/// [`abroad_fee_minor`] for a rail through the correspondent; none for the others.
+pub fn rail_fee_minor(rail: crate::instructions::Rail) -> Option<i64> {
+    use crate::{accounts::ForeignScheme, instructions::Rail};
+    match rail {
+        Rail::Wire => Some(abroad_fee_minor(ForeignScheme::Wire)),
+        Rail::Bacs => Some(abroad_fee_minor(ForeignScheme::Bacs)),
+        Rail::Sepa => Some(abroad_fee_minor(ForeignScheme::Sepa)),
+        _ => None,
+    }
+}
+
 const EVEN: RoundingStrategy = RoundingStrategy::MidpointNearestEven;
 
 /// A new quote id: "Q-" and 32 random hex digits (128 bits), so ids can't be guessed.
@@ -158,6 +179,8 @@ pub struct Quote {
     pub creditor_account: String,
     pub source_amount_minor: i64,
     pub source_currency: String,
+    /// The Bank's fee, in `source_currency`: the payer pays `source_amount_minor` plus it.
+    pub fee_minor: i64,
     pub target_amount_minor: i64,
     pub target_currency: String,
     /// The customer's rate (mid-market less the markup), as a decimal string.
@@ -174,6 +197,10 @@ pub struct Quote {
 pub struct FxDetails {
     pub source_amount_minor: i64,
     pub source_currency: String,
+    /// The Bank's fee, in `source_currency`, on top of `source_amount_minor` (0 on
+    /// payments from before there was one).
+    #[serde(default)]
+    pub fee_minor: i64,
     pub rate: String,
     pub mid_rate: String,
     pub margin_bps: u32,
@@ -185,6 +212,16 @@ pub struct FxDetails {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn abroad_fees() {
+        use crate::instructions::Rail;
+        assert_eq!(rail_fee_minor(Rail::Wire), Some(2_500));
+        assert_eq!(rail_fee_minor(Rail::Bacs), Some(500));
+        assert_eq!(rail_fee_minor(Rail::Sepa), Some(500));
+        assert_eq!(rail_fee_minor(Rail::Ach), None);
+        assert_eq!(rail_fee_minor(Rail::Book), None);
+    }
 
     fn r(s: &str) -> Decimal {
         parse_rate(s).unwrap()

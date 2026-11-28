@@ -167,6 +167,18 @@ struct ListPage {
     to_choices: Vec<Choice>,
 }
 
+/// A picker's label for `a`: an account abroad says what the Bank charges to pay it.
+fn choice_label(a: &Account) -> String {
+    match (a.kind, a.details.scheme) {
+        (crate::accounts::AccountKind::ForeignBank, Some(scheme)) => format!(
+            "{} · abroad: {} USD fee",
+            a.short_label(),
+            money::format_amount(crate::fx::abroad_fee_minor(scheme), "USD")
+        ),
+        _ => a.short_label(),
+    }
+}
+
 /// One option in an account picker.
 struct Choice {
     account_ref: String,
@@ -249,8 +261,17 @@ impl Row {
             submitted_by: i.submitted_by,
             awaiting_bank: i.status == InstructionStatus::Submitted,
             fx_note: i.fx.as_ref().map(|f| {
+                let fee = if f.fee_minor > 0 {
+                    format!(
+                        " + {} {} fee",
+                        money::format_amount(f.fee_minor, &f.source_currency),
+                        f.source_currency
+                    )
+                } else {
+                    String::new()
+                };
                 format!(
-                    "for {} {} at {}",
+                    "for {} {}{fee} at {}",
                     money::format_amount(f.source_amount_minor, &f.source_currency),
                     f.source_currency,
                     f.rate
@@ -319,7 +340,7 @@ async fn list_page(
             .filter(|a| a.status == AccountStatus::Active && offered(a))
             .map(|a| Choice {
                 account_ref: a.account_ref.clone(),
-                label: a.short_label(),
+                label: choice_label(a),
             })
             .collect()
     };
@@ -522,9 +543,14 @@ struct QuotePage {
     from: String,
     to: String,
     send: String,
+    /// The Bank's fee, and what leaves the account with it.
+    fee: String,
+    total: String,
     receive: String,
     margin: String,
     rail: &'static str,
+    /// "wire", "Bacs", "SEPA".
+    rail_short: &'static str,
     expires: String,
     reference: String,
     /// Carried to the confirm form: the form's own key.
@@ -627,12 +653,21 @@ async fn quote_page(
         from: name(&quote.debtor_account),
         to: name(&quote.creditor_account),
         send: money::format_amount(quote.source_amount_minor, &quote.source_currency),
+        fee: money::format_amount(quote.fee_minor, &quote.source_currency),
+        total: money::format_amount(
+            quote.source_amount_minor + quote.fee_minor,
+            &quote.source_currency,
+        ),
         receive: money::format_amount(quote.target_amount_minor, &quote.target_currency),
         margin: format!("{}.{:02}%", quote.margin_bps / 100, quote.margin_bps % 100),
         rail: match quote.rail {
             crate::instructions::Rail::Wire => "Wire, through the correspondent bank",
             crate::instructions::Rail::Bacs => "Bacs, through the correspondent bank",
             crate::instructions::Rail::Sepa => "SEPA, through the correspondent bank",
+            other => other.label(),
+        },
+        rail_short: match quote.rail {
+            crate::instructions::Rail::Wire => "wire",
             other => other.label(),
         },
         expires: quote.expires_at.format("%H:%M:%S").to_string(),

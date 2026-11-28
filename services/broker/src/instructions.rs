@@ -116,6 +116,7 @@ pub struct Row {
     batch_id: Option<i64>,
     source_amount_minor: Option<i64>,
     source_currency: Option<String>,
+    fx_fee_minor: Option<i64>,
     fx_rate: Option<rust_decimal::Decimal>,
     fx_mid_rate: Option<rust_decimal::Decimal>,
     fx_margin_bps: Option<i32>,
@@ -183,6 +184,7 @@ impl Row {
             ) => Some(common::fx::FxDetails {
                 source_amount_minor,
                 source_currency,
+                fee_minor: self.fx_fee_minor.unwrap_or(0),
                 rate: rate.normalize().to_string(),
                 mid_rate: mid.normalize().to_string(),
                 margin_bps: u32::try_from(margin).map_err(|_| {
@@ -394,9 +396,10 @@ async fn insert(
         .unwrap_or_else(|| new.creditor_account.clone());
     crate::ledger::lock(&mut tx, &[&new.debtor_account, &credited]).await?;
     if new.debtor_account.starts_with("ACC-") {
+        // Abroad: what the currency costs and the Bank's fee.
         let cost = fx
             .as_ref()
-            .map_or(new.amount_minor, |f| f.source_amount_minor);
+            .map_or(new.amount_minor, |f| f.source_amount_minor + f.fee_minor);
         crate::ledger::require_funds(&mut tx, &new.debtor_account, cost).await?;
     }
     if accounts
@@ -415,9 +418,9 @@ async fn insert(
              (kind, amount_minor, currency, debtor_account, creditor_account, reference, rail,
               status, source_amount_minor, source_currency, fx_rate, fx_mid_rate,
               fx_margin_bps, fx_quote_id, fx_rate_source, fx_quoted_at, submitted_by,
-              book_account, idempotency_key)
+              book_account, idempotency_key, fx_fee_minor)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::numeric, $12::numeric, $13, $14,
-                 $15, $16, $17, $18, $19)
+                 $15, $16, $17, $18, $19, $20)
          RETURNING *",
     )
     .bind(new.kind.as_str())
@@ -439,6 +442,7 @@ async fn insert(
     .bind(submitted_by)
     .bind(&book_account)
     .bind(key)
+    .bind(fx.as_ref().map(|f| f.fee_minor))
     .fetch_one(&mut *tx)
     .await?;
     let instruction = row.into_instruction()?;
@@ -459,10 +463,12 @@ async fn insert(
             instruction.creditor_account,
             match (&instruction.fx, rail.is_filed()) {
                 (Some(f), _) => format!(
-                    ", for {} {} at {} (quote {})",
+                    ", for {} {} at {} plus a fee of {} {} (quote {})",
                     common::money::format_amount(f.source_amount_minor, &f.source_currency),
                     f.source_currency,
                     f.rate,
+                    common::money::format_amount(f.fee_minor, &f.source_currency),
+                    f.source_currency,
                     f.quote_id
                 ),
                 (None, true) => String::new(),

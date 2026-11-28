@@ -217,9 +217,17 @@ pays in US dollars; the payee gets their own currency.
    someone else (403); get a new one. The instruction keeps both amounts, the rate, the
    mid rate, the markup and the quote: the rate is never worked out again.
 
-On the **Funds Transfer and Disbursements pages**, choosing a payee abroad shows the
-quote first: both amounts, the rate (and the mid-market rate it came from), the rail and
-when it runs out. Give the amount in either currency: the paying account's (what leaves
+**The fee.** Each payment abroad also costs a **flat fee**, in dollars, on top of what's
+sent: **wire $25.00, Bacs $5.00, SEPA $5.00** (`common::fx::abroad_fee_minor`). The quote
+fixes it (`fee_minor`), and the instruction keeps it (`fx.fee_minor`). The deposit must
+have what's sent plus the fee, and holds both while the payment is pending. When the
+payment completes, the deposit pays both and the fee goes to `GL:fee-income`. A cancelled
+or failed payment costs nothing. Payments from before the fee show `fee_minor: 0`.
+
+On the **Funds Transfer and Disbursements pages**, every payee abroad is marked in the
+To list with its fee ("abroad: 25.00 USD fee"). Choosing one shows the quote first: what
+you send, the fee, the total that leaves the account, what arrives, the rate (and the
+mid-market rate it came from), the rail and when it runs out. Give the amount in either currency: the paying account's (what leaves
 it) or the payee's (what arrives). Nothing is paid until **Confirm and pay**. A quote that
 ran out or was already used is replaced by a fresh one for the same amount received, shown
 to confirm again, never taken silently. The lists show what each payment abroad cost and
@@ -453,7 +461,8 @@ change or delete one. Each ACC- account comes back with `balance_minor` and `hel
 - **Payments abroad** are booked at the correspondent's rate when they complete: the
   deposit pays the quoted dollars, `GL:fx-conversion` buys the currency (dollars in, the
   currency out), the currency leaves `GL:nostro:<currency>`, and the quote less the cost
-  goes to `GL:fx-gain-loss` (positive: a gain).
+  goes to `GL:fx-gain-loss` (positive: a gain). The deposit pays the flat fee too, to
+  `GL:fee-income`.
 - **Nostro reconciliation.** The Settlement app checks the correspondent's statement
   (`/nostro`) against the ledger's nostro movements (`GET /settlement/nostro?since=`),
   payment by payment, since the statement began. Its page shows each currency's balance

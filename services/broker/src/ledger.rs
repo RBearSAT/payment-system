@@ -54,6 +54,8 @@ pub const GL_CARD_PURCHASES: &str = "GL:card-purchases";
 pub const GL_FX_CONVERSION: &str = "GL:fx-conversion";
 /// What payments abroad were quoted at, less what their currency cost: positive, a gain.
 pub const GL_FX_GAIN_LOSS: &str = "GL:fx-gain-loss";
+/// The Bank's fees (the flat fee on payments abroad), as they're earned.
+pub const GL_FEE_INCOME: &str = "GL:fee-income";
 
 /// Money on its way out or in through `rail`.
 pub fn clearing(rail: Rail) -> String {
@@ -203,10 +205,10 @@ pub async fn post_lines(
 }
 
 /// What an instruction costs its debtor here, in USD cents: what a payment abroad costs
-/// in dollars, else its amount.
+/// in dollars with its fee, else its amount.
 pub fn cost(i: &Instruction) -> i64 {
     i.fx.as_ref()
-        .map_or(i.amount_minor, |f| f.source_amount_minor)
+        .map_or(i.amount_minor, |f| f.source_amount_minor + f.fee_minor)
 }
 
 /// A book payment, posted as it's made: `debtor` down, `credited` (the creditor, or the
@@ -280,11 +282,12 @@ pub fn nostro(currency: &str) -> String {
 /// A payment abroad that completed, booked at what its currency cost (the correspondent's
 /// rate, `i.settled`): the deposit pays what the customer was quoted, the currency bought
 /// goes through `GL:fx-conversion` and out of the nostro, and the difference between the
-/// quote and the cost is the Bank's exchange gain (positive) or loss.
+/// quote and the cost is the Bank's exchange gain (positive) or loss. The fee is earned
+/// then too.
 ///
 /// | Currency | Lines |
 /// |---|---|
-/// | USD | deposit −quoted · GL:fx-conversion +cost · GL:fx-gain-loss +(quoted − cost) |
+/// | USD | deposit −(quoted + fee) · GL:fx-conversion +cost · GL:fx-gain-loss +(quoted − cost) · GL:fee-income +fee |
 /// | the payment's | GL:fx-conversion −amount · GL:nostro:<currency> +amount |
 async fn post_abroad(
     conn: &mut PgConnection,
@@ -297,16 +300,22 @@ async fn post_abroad(
             i.id
         ))
     })?;
-    let quoted = cost(i);
+    let fee = i.fx.as_ref().map_or(0, |f| f.fee_minor);
+    let quoted = cost(i) - fee;
     let nostro = nostro(&i.currency);
     let mut lines: Vec<(&str, &str, i64)> = vec![
-        (&i.debtor_account, USD, -quoted),
+        (&i.debtor_account, USD, -(quoted + fee)),
         (GL_FX_CONVERSION, USD, settled.usd_minor),
         (GL_FX_GAIN_LOSS, USD, quoted - settled.usd_minor),
+        (GL_FEE_INCOME, USD, fee),
     ];
     if i.currency == USD {
         // Dollars sent abroad: nothing to convert.
-        lines = vec![(&i.debtor_account, USD, -quoted), (&nostro, USD, quoted)];
+        lines = vec![
+            (&i.debtor_account, USD, -(quoted + fee)),
+            (&nostro, USD, quoted),
+            (GL_FEE_INCOME, USD, fee),
+        ];
     } else {
         lines.push((GL_FX_CONVERSION, &i.currency, -i.amount_minor));
         lines.push((&nostro, &i.currency, i.amount_minor));

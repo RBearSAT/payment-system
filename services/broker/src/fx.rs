@@ -8,6 +8,10 @@
 //! exactly its target amount, between the same two accounts. The rate is never worked
 //! out again after that: Settlement pays what the instruction records.
 //!
+//! Each quote also fixes the Bank's flat fee ([`fx::abroad_fee_minor`]: wire $25, Bacs
+//! and SEPA $5), in dollars on top of what's sent: the deposit must have both, holds
+//! both, and pays both when the payment completes (the fee to `GL:fee-income`).
+//!
 //! Settings: `CORRESPONDENT_URL` / `CORRESPONDENT_TOKEN` (without a token, quotes are
 //! refused and so are payments abroad), `FX_MARGIN_BPS` (default 100), `FX_CURRENCIES`
 //! (what the Bank sends; default GBP, EUR and the wire currencies), `WIRE_LIMIT_USD`
@@ -240,14 +244,15 @@ async fn create_quote(
     .await?
     .map_err(AppError::BadRequest)?;
     s.fx.check_wire_limit(rail, source_minor)?;
+    let fee_minor = fx::rail_fee_minor(rail).unwrap_or(0);
     let id = fx::new_quote_id();
     let (quoted_at, expires_at): (DateTime<Utc>, DateTime<Utc>) = sqlx::query_as(
         "INSERT INTO fx_quotes
              (id, issued_to, debtor_account, creditor_account, source_amount_minor,
               source_currency, target_amount_minor, target_currency, rate, mid_rate,
-              margin_bps, rate_source, expires_at)
+              margin_bps, rate_source, expires_at, fee_minor)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12,
-                 now() + make_interval(secs => $13))
+                 now() + make_interval(secs => $13), $14)
          RETURNING quoted_at, expires_at",
     )
     .bind(&id)
@@ -263,10 +268,11 @@ async fn create_quote(
     .bind(s.fx.margin_bps as i32)
     .bind(&sheet.source)
     .bind(fx::QUOTE_SECONDS as f64)
+    .bind(fee_minor)
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;
-    tracing::info!(%rail, %target_currency, %rate, "quote issued");
+    tracing::info!(%rail, %target_currency, %rate, fee_minor, "quote issued");
     Ok((
         StatusCode::CREATED,
         Json(Quote {
@@ -276,6 +282,7 @@ async fn create_quote(
             creditor_account: creditor.to_string(),
             source_amount_minor: source_minor,
             source_currency,
+            fee_minor,
             target_amount_minor: target_minor,
             target_currency,
             rate: rate.normalize().to_string(),
@@ -312,6 +319,7 @@ struct QuoteRow {
     creditor_account: String,
     source_amount_minor: i64,
     source_currency: String,
+    fee_minor: i64,
     target_amount_minor: i64,
     target_currency: String,
     rate: Decimal,
@@ -335,7 +343,7 @@ pub async fn take(
 ) -> Result<FxDetails, AppError> {
     let q = sqlx::query_as::<_, QuoteRow>(
         "SELECT issued_to, debtor_account, creditor_account, source_amount_minor,
-                source_currency, target_amount_minor, target_currency, rate, mid_rate,
+                source_currency, fee_minor, target_amount_minor, target_currency, rate, mid_rate,
                 margin_bps, rate_source, quoted_at, used_at IS NOT NULL AS used,
                 expires_at <= now() AS expired
          FROM fx_quotes WHERE id = $1 FOR UPDATE",
@@ -379,6 +387,7 @@ pub async fn take(
     Ok(FxDetails {
         source_amount_minor: q.source_amount_minor,
         source_currency: q.source_currency,
+        fee_minor: q.fee_minor,
         rate: q.rate.normalize().to_string(),
         mid_rate: q.mid_rate.normalize().to_string(),
         margin_bps: u32::try_from(q.margin_bps)
