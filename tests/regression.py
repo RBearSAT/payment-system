@@ -178,6 +178,8 @@ TOKEN = None      # SETTLEMENT_TOKEN
 RECOVER_MINUTES = 600
 APP_TOKEN = None  # the web apps' token
 CORRESPONDENT_TOKEN = ""  # the Broker's and Settlement's, for the mock: from keygen in boot()
+SEAL_PRIVATE_KEY = ""  # the Settlement app's, to open sealed outbox files: from keygen in boot()
+RECEIVED = ""  # where the mock correspondent keeps a copy of each file it takes
 
 
 def identity_token(name):
@@ -369,11 +371,28 @@ def write_file(rail, port=None):
     return s, {k: v[0] for k, v in q.items()}
 
 
+def open_sealed(path):
+    """An outbox file's plain contents, opened as an operator would: `settlement-app open-file`."""
+    out = subprocess.run([os.path.join(BIN, "settlement-app" + EXE), "open-file", path], capture_output=True,
+                         env={**os.environ, "SEAL_PRIVATE_KEY": SEAL_PRIVATE_KEY})
+    if out.returncode != 0:
+        raise RuntimeError(out.stderr.decode(errors="replace"))
+    return out.stdout.decode("utf-8")
+
+
 def outbox_file(root, rail, batch_id):
-    d = os.path.join(root, rail)
-    for f in os.listdir(d):
-        if f.startswith(f"{rail}-{batch_id:06d}-"):
-            return os.path.join(d, f), open(os.path.join(d, f), encoding="utf-8").read()
+    """A batch's file: (path, plain text). Files abroad are deleted from the outbox once the
+    correspondent has them, so those are read from the mock's copy (`MOCK_RECEIVED_DIR`)."""
+    prefix = f"{rail}-{batch_id:06d}-"
+    for d in (os.path.join(root, rail), os.path.join(RECEIVED, rail)):
+        if not os.path.isdir(d):
+            continue
+        for f in os.listdir(d):
+            if f.startswith(prefix):
+                p = os.path.join(d, f)
+                if f.endswith(".sealed"):
+                    return p, open_sealed(p)
+                return p, open(p, encoding="utf-8").read()
     return None, None
 
 
@@ -508,7 +527,7 @@ HUB_COMPONENTS = {"INSTRUCTIONS": "instructions", "DISBURSEMENTS": "disbursement
 
 def boot():
     global TOKEN, APP_TOKEN, WEB_AUTH, BOB_AUTH, BOB_PW, DB_URL, BROKER_DB_PASSWORD
-    global IKEYS, SESSION, CORRESPONDENT_TOKEN
+    global IKEYS, SESSION, CORRESPONDENT_TOKEN, SEAL_PRIVATE_KEY, RECEIVED
     keys, other = keygen(), keygen()
     CORRESPONDENT_TOKEN = keys.get("CORRESPONDENT_TOKEN", "")
     check("keygen issues a correspondent token (32+ characters, fresh each time)",
@@ -521,6 +540,8 @@ def boot():
           (out.stdout + out.stderr)[-300:])
     DB_URL = ADMIN_URL.replace("postgres://payments:regress@", f"postgres://broker:{BROKER_DB_PASSWORD}@")
     TOKEN = keys["SETTLEMENT_TOKEN"]
+    SEAL_PRIVATE_KEY = keys["SEAL_PRIVATE_KEY"]
+    RECEIVED = os.path.join(WORK, "received")
     APP_TOKEN = keys["APP_TOKEN"]
     check("keygen no longer issues the old Users app's token", "ADMIN_TOKEN" not in keys, str(sorted(keys)))
     # People are Identity's: the Broker's old users table is kept, renamed, for Identity to
@@ -556,7 +577,7 @@ def boot():
     ca = dict(BROKER_CA=os.path.join(CERTS, "ca.crt"))
     # The MOCK correspondent bank, with rates held still so the sums can be checked.
     launch("correspondent", "correspondent-mock", dict(PORT=str(P["correspondent"]), MOCK_FX_FIXED="true",
-                                                       MOCK_RESULT_SECONDS="2",
+                                                       MOCK_RESULT_SECONDS="2", MOCK_RECEIVED_DIR=RECEIVED,
                                                        CORRESPONDENT_TOKEN=CORRESPONDENT_TOKEN,
                                                        TLS_CERT=os.path.join(CERTS, "correspondent-mock.crt"),
                                                        TLS_KEY=os.path.join(CERTS, "correspondent-mock.key")))
@@ -631,11 +652,27 @@ def boot():
     check("outbox: a file past 14 days is deleted at start-up",
           not os.path.exists(os.path.join(ach, "ach-expired.ach")))
     check("... and logged", "ach/ach-expired.ach" in open(os.path.join(WORK, "settlement.log"), encoding="utf-8", errors="replace").read())
-    check("outbox: a recent file is kept", os.path.exists(os.path.join(ach, "ach-recent.ach")))
+    recent = os.path.join(ach, "ach-recent.ach.sealed")
+    check("outbox: a recent file left in plain text by an older version is kept, sealed",
+          os.path.exists(recent) and not os.path.exists(os.path.join(ach, "ach-recent.ach")), str(os.listdir(ach)))
+    check("... and logged", "outbox: sealed a file left in plain text" in open(
+        os.path.join(WORK, "settlement.log"), encoding="utf-8", errors="replace").read())
+    check("... still as old as it was (so it's deleted on time)",
+          os.path.exists(recent) and time.time() - os.stat(recent).st_mtime > 12 * 86400)
+    check("... and `settlement-app open-file` gives back what it held",
+          os.path.exists(recent) and open_sealed(recent) == "old\n")
     if os.name == "posix":
-        modes = [oct(os.stat(p).st_mode & 0o7777) for p in (outbox, ach, os.path.join(ach, "ach-recent.ach"))]
+        modes = [oct(os.stat(p).st_mode & 0o7777) for p in (outbox, ach, recent)]
         check("outbox: folders made 0700 and files 0600 again", modes == ["0o700", "0o700", "0o600"], str(modes))
-    os.remove(os.path.join(ach, "ach-recent.ach"))
+    if os.path.exists(recent):
+        renamed = os.path.join(ach, "ach-other.ach.sealed")
+        shutil.copy(recent, renamed)
+        out = subprocess.run([os.path.join(BIN, "settlement-app" + EXE), "open-file", renamed],
+                             capture_output=True, text=True, env={**os.environ, "SEAL_PRIVATE_KEY": SEAL_PRIVATE_KEY})
+        check("... but not one renamed: a sealed file is bound to its name",
+              out.returncode != 0 and out.stdout == "", out.stderr[-200:])
+        os.remove(renamed)
+        os.remove(recent)
     return outbox, keys
 
 
@@ -1920,6 +1957,10 @@ def recovery_tests(R, outbox):
         s, _, text, _ = broker("POST", f"/v1/transactions/{p3['id']}/result",
                                {"status": "failed", "reason": "recovery test"}, auth=True)
         check("... and its payment takes a bank result as usual", s == 200, f"{s} {text[:120]}")
+        # Planted in plain text, as an older version would have left it: not the app's own.
+        for f in (name, name + ".sealed"):
+            if os.path.exists(os.path.join(d, f)):
+                os.remove(os.path.join(d, f))
     n = psql("SELECT count(*) FROM audit_log WHERE actor = 'settlement-app' AND action LIKE 'settlement.%' "
              "AND detail LIKE '%left claimed%'")
     check("... each logged as the Settlement app's own", int(n or 0) >= 2, n)
@@ -2456,6 +2497,10 @@ def settlement_file_tests(R, I, outbox):
           and all(e[6] == "PPD" for e in entries if e not in bills), str([(e[0], e[6]) for e in entries]))
     check("NACHA: no card in it: the Bank's own cards are paid by book, never by ACH",
           not any(e[2].startswith(BANK_BIN) for e in entries), str([e[2][:8] for e in entries]))
+    raw = open(path, "rb").read() if path else b""
+    check("the ACH file is sealed on disk: <name>.sealed, no account number in it",
+          path and path.endswith(".sealed") and b"5550001" not in raw and b"NACHA" not in raw
+          and not any(n.encode() in raw for n in ISSUED.values()), path)
     path2, text2 = outbox_file(outbox, "ach", ach_batch2)
     check("NACHA: second file has the skipped one", text2 and verify_nacha(text2, 1)[0] == [] and "8642097531" in text2)
     if os.name != "nt":
@@ -2463,6 +2508,16 @@ def settlement_file_tests(R, I, outbox):
 
     s, q = write_file("bacs")
     path, text = outbox_file(outbox, "bacs", int(q["written"]))
+    check("a file abroad is deleted from the outbox once the correspondent has it",
+          path and path.startswith(RECEIVED) and not any(
+              f.startswith(f"bacs-{int(q['written']):06d}-") for f in os.listdir(os.path.join(outbox, "bacs"))
+              if os.path.isdir(os.path.join(outbox, "bacs"))), str(path))
+    got = broker("GET", "/settlement", auth=True)[1]
+    check("... and its SHA-256 stays with its batch",
+          any(b["id"] == int(q["written"]) and b.get("file_sha256") == hashlib.sha256(text.encode()).hexdigest()
+              for b in got.get("batches", [])) if text else False)
+    check("... logged", "outbox: deleted a file the correspondent has" in open(
+        os.path.join(WORK, "settlement.log"), encoding="utf-8", errors="replace").read())
     lines = text.rstrip("\n").split("\n")
     data = [l for l in lines if len(l) == 100]
     labels = [l for l in lines if len(l) == 80]
@@ -2510,7 +2565,7 @@ def settlement_file_tests(R, I, outbox):
     rows = list(csv.DictReader(io.StringIO(text or "")))
     chk = I["check"][0]
     row = next((r for r in rows if r["check_number"] == str(chk["id"])), {})
-    check("Check: a check file, one row per check", s == 303 and path and path.endswith(".csv")
+    check("Check: a check file, one row per check", s == 303 and path and path.endswith(".csv.sealed")
           and len(rows) == len(I["check"]), f"{q} {len(rows)} rows")
     check("Check: made out to the biller and mailed to its address, the customer number as the memo",
           row.get("payee_name") == "Water Co" and row.get("address_line1") == "8 Reservoir Rd"
@@ -4125,9 +4180,14 @@ def leak_tests(outbox):
     logs = "".join(open(os.path.join(WORK, f"{n}.log"), encoding="utf-8", errors="replace").read()
                    for n, _, _ in procs)
     check("no service log has one", not [p for p in PLAIN if p in logs], str([p for p in PLAIN if p in logs]))
-    files = "".join(open(os.path.join(r, f), encoding="utf-8").read()
-                    for r, _, fs in os.walk(outbox) for f in fs)
-    check("the outbox files do have them (the scan works)", "123456789" in files and "5550001" in files)
+    paths = [os.path.join(r, f) for r, _, fs in os.walk(outbox) for f in fs]
+    raw = [open(p, "rb").read() for p in paths]
+    on_disk = [p for p in PLAIN if any(p.encode() in b for b in raw)]
+    check("no outbox file on disk has one: they're all sealed",
+          paths and all(p.endswith(".sealed") for p in paths) and not on_disk,
+          str([os.path.basename(p) for p in paths if not p.endswith(".sealed")] + on_disk))
+    files = "".join(open_sealed(p) for p in paths if p.endswith(".sealed"))
+    check("... yet opened they do have them (the scan works)", "123456789" in files and "5550001" in files)
     check("no temporary files left in the outbox", not any(f.endswith(".tmp") for _, _, fs in os.walk(outbox) for f in fs))
 
 

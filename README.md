@@ -459,12 +459,15 @@ on each rail. **Write … file** then:
 1. claims them from the Broker, which re-checks their accounts and moves them to
    `submitted` in a new batch (instructions that fail the check stay pending);
 2. decrypts each party's number with the private key, in memory;
-3. writes the file to the outbox (`$OUTBOX_DIR/<rail>/`, owner-only, written atomically);
+3. writes the file to the outbox, **sealed** (`$OUTBOX_DIR/<rail>/<name>.sealed`,
+   owner-only, written atomically; see below);
 4. for Bacs, SEPA and wires, uploads the file to the correspondent bank: if it refuses
    the file, the file comes back out of the outbox and the batch is released (an upload
    that gets no answer is tried again; the correspondent gives the same file the same id);
 5. reports the file name and SHA-256 (and the correspondent's id for it) to the Broker,
-   or releases the batch (its instructions go back to pending) if anything failed.
+   or releases the batch (its instructions go back to pending) if anything failed. Once
+   the Broker knows the correspondent has a Bacs, SEPA or wire file, the app deletes it
+   from the outbox: nothing here needs it again.
 
 **An upload that gets no answer may still have arrived**, and releasing its batch would
 send the same payments again in a new file. So the app first asks the correspondent
@@ -486,11 +489,24 @@ The correspondent answers for each payment later. Every `CORRESPONDENT_POLL_SECO
 logs them as `settlement-app`. ACH and check results are still recorded by hand on the
 page.
 
-The files hold the decrypted numbers, so they don't stay: the app deletes each one
-`OUTBOX_KEEP_DAYS` days after it was written (14 by default), checking at start-up and
-then hourly, and logs each file it deletes. The Broker keeps each file's name and
-SHA-256 for good. The same sweep makes the outbox folders 0700 and the files 0600
-again if anything loosened them. In Kubernetes the outbox is `/outbox/files`, a folder
+The files hold the decrypted numbers, so they're **never on disk in plain text**: each
+is sealed to the Settlement app's own key, the same way the Broker seals account numbers
+(HPKE, bound to the file's name, so a sealed file renamed won't open). Whoever takes an
+ACH or check file to the bank opens it with the app's private key:
+
+```sh
+kubectl -n payment-system exec deploy/settlement-app -- \
+  service open-file /outbox/files/ach/ach-000012-20261128T101500.ach.sealed > ach-000012.ach
+```
+
+(In the image the app is `/usr/local/bin/service`; `open-file` reads `SEAL_PRIVATE_KEY`, already set in the pod.) The Broker's SHA-256 is of
+the plain file, what the bank gets. Files abroad go to the correspondent straight from
+memory and are deleted once it has them. The rest don't stay either: the app deletes
+each one `OUTBOX_KEEP_DAYS` days after it was written (14 by default), checking at
+start-up and then hourly, and logs each file it deletes. The Broker keeps each file's
+name and SHA-256 for good. The same sweep seals any file an older version left in plain
+text (keeping its age, so it's still deleted on time), and makes the outbox folders 0700
+and the files 0600 again if anything loosened them. In Kubernetes the outbox is `/outbox/files`, a folder
 of the app's own: the volume's root belongs to root and is world-writable.
 
 | Rail | File | Notes |
