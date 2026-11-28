@@ -42,6 +42,8 @@ const HEADER_LEN: usize = 1 + KEY_ID_LEN + ENCAPPED_LEN;
 /// HPKE "info": ties sealed values to this use, so they can't be confused with anything
 /// else sealed to the same key.
 const INFO: &[u8] = b"payment-system/account-number/v1";
+/// HPKE "info" for a transaction file sealed in the outbox (bound to its file name).
+const FILE_INFO: &[u8] = b"payment-system/outbox-file/v1";
 
 /// Why a key or a sealed value couldn't be used. Never contains key material or plain
 /// text.
@@ -129,6 +131,27 @@ impl SealingKey {
     }
 }
 
+impl SealingKey {
+    /// Seal a transaction file's `contents`, bound to its `name` (the name the bank sees,
+    /// so a sealed file renamed to another won't open). Same format as a sealed number.
+    pub fn seal_file(&self, name: &str, contents: &[u8]) -> Result<Vec<u8>, SealError> {
+        let (encapped, ciphertext) = hpke::single_shot_seal::<Aead, Kdf, Kem>(
+            &OpModeS::Base,
+            &self.public,
+            FILE_INFO,
+            contents,
+            name.as_bytes(),
+        )
+        .map_err(|_| SealError::Internal)?;
+        let mut out = Vec::with_capacity(HEADER_LEN + ciphertext.len());
+        out.push(VERSION);
+        out.extend_from_slice(&self.key_id);
+        out.extend_from_slice(&encapped.to_bytes());
+        out.extend_from_slice(&ciphertext);
+        Ok(out)
+    }
+}
+
 /// The private half: opens sealed numbers. Held only by the Settlement app.
 pub struct OpeningKey {
     private: <Kem as hpke::Kem>::PrivateKey,
@@ -181,6 +204,30 @@ impl OpeningKey {
         );
         let text = std::str::from_utf8(&plain).map_err(|_| SealError::Malformed)?;
         Ok(Sensitive::new(text))
+    }
+
+    /// Open a transaction file sealed by [`SealingKey::seal_file`] under `name`. The
+    /// contents are wiped when the result is dropped.
+    pub fn open_file(&self, name: &str, sealed: &[u8]) -> Result<Zeroizing<Vec<u8>>, SealError> {
+        if sealed.len() <= HEADER_LEN || sealed[0] != VERSION {
+            return Err(SealError::Malformed);
+        }
+        if sealed[1..1 + KEY_ID_LEN] != self.key_id {
+            return Err(SealError::WrongKey);
+        }
+        let encapped =
+            <Kem as hpke::Kem>::EncappedKey::from_bytes(&sealed[1 + KEY_ID_LEN..HEADER_LEN])
+                .map_err(|_| SealError::Malformed)?;
+        hpke::single_shot_open::<Aead, Kdf, Kem>(
+            &OpModeR::Base,
+            &self.private,
+            &encapped,
+            FILE_INFO,
+            &sealed[HEADER_LEN..],
+            name.as_bytes(),
+        )
+        .map(Zeroizing::new)
+        .map_err(|_| SealError::OpenFailed)
     }
 
     /// Open a sealed value given as base64 (as the Broker sends it).
@@ -276,6 +323,52 @@ pub fn generate_keys() -> GeneratedKeys {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn files_seal_to_their_name() {
+        let keys = generate_keys();
+        let open = OpeningKey::from_base64(&keys.seal_private_key).unwrap();
+        let seal = open.sealing_key();
+        let sealed = seal
+            .seal_file(
+                "ach-000001-x.ach",
+                b"101 line
+",
+            )
+            .unwrap();
+        assert!(
+            !sealed.windows(8).any(|w| w == b"101 line"),
+            "no plain text"
+        );
+        assert_eq!(
+            &open.open_file("ach-000001-x.ach", &sealed).unwrap()[..],
+            b"101 line
+"
+        );
+        assert_eq!(
+            open.open_file("ach-000002-x.ach", &sealed).unwrap_err(),
+            SealError::OpenFailed
+        );
+        // A sealed account number isn't a file, nor the other way round.
+        let number = seal
+            .seal(
+                "ach-000001-x.ach",
+                &Sensitive::new(
+                    "101 line
+",
+                ),
+            )
+            .unwrap();
+        assert_eq!(
+            open.open_file("ach-000001-x.ach", &number).unwrap_err(),
+            SealError::OpenFailed
+        );
+        assert_eq!(
+            open.open("ach-000001-x.ach", &sealed).unwrap_err(),
+            SealError::OpenFailed
+        );
+    }
+
     use super::*;
 
     fn keys() -> (OpeningKey, SealingKey) {

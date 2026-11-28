@@ -66,6 +66,9 @@ struct AppState {
     token: Arc<Zeroizing<String>>,
     identity: Arc<files::Identity>,
     result_after: Duration,
+    /// `MOCK_RECEIVED_DIR`: where to save a copy of each file taken, as
+    /// `<rail>/<name>` (for tests: the Settlement app deletes its own copy once sent).
+    received: Option<Arc<std::path::PathBuf>>,
 }
 
 struct Inner {
@@ -212,6 +215,10 @@ async fn main() -> anyhow::Result<()> {
         token: Arc::new(Zeroizing::new(token)),
         identity: Arc::new(identity),
         result_after: Duration::from_secs(seconds),
+        received: env::var("MOCK_RECEIVED_DIR")
+            .ok()
+            .filter(|d| !d.is_empty())
+            .map(|d| Arc::new(d.into())),
     };
     let api = Router::new()
         .route("/rates", get(rates_handler))
@@ -271,6 +278,25 @@ async fn rates_handler(
     match sheet {
         Some(sheet) => Json(sheet).into_response(),
         None => error(StatusCode::BAD_REQUEST, format!("no rates from {base}")),
+    }
+}
+
+/// Keep a copy of a file taken (`MOCK_RECEIVED_DIR`), under its plain name only.
+fn save_received(dir: &std::path::Path, rail: Rail, name: &str, contents: &str) {
+    let plain = !name.is_empty()
+        && !name.starts_with('.')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b));
+    if !plain {
+        tracing::warn!(%name, "not saving a received file with that name");
+        return;
+    }
+    let folder = dir.join(rail.as_str());
+    if let Err(e) =
+        std::fs::create_dir_all(&folder).and_then(|_| std::fs::write(folder.join(name), contents))
+    {
+        tracing::warn!(%name, "couldn't save the received file: {e}");
     }
 }
 
@@ -347,6 +373,9 @@ async fn upload(
         },
     );
     tracing::info!(file = %id, rail = %file.rail, payments = count, "file accepted");
+    if let Some(dir) = &s.received {
+        save_received(dir, file.rail, &file.file_name, &file.contents);
+    }
     if lose_answer {
         tracing::warn!(file = %id, "taken, but answering 503 as if the answer were lost");
         return error(StatusCode::SERVICE_UNAVAILABLE, "the answer was lost");

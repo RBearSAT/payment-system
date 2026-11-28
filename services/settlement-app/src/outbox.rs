@@ -1,24 +1,45 @@
 //! The outbox: where finished transaction files go, one folder per rail
 //! (`$OUTBOX_DIR/ach/…`). In Kubernetes and Compose it's a volume only this app mounts.
 //!
-//! These files hold the decrypted numbers, so they're written owner-only (0600 on
-//! Unix, in 0700 folders) and atomically: to a hidden temporary name first, then
-//! renamed, so a reader never sees half a file. They're kept only as long as the banks
-//! might need them resent (`OUTBOX_KEEP_DAYS`, 14 by default): [`Outbox::tidy`] deletes
-//! older ones, and puts owner-only permissions back on the rest in case something (such
-//! as a Kubernetes `fsGroup`) loosened them.
+//! These files hold full account numbers, so they're never on disk in plain text: each
+//! is **sealed** to the Settlement app's own key (HPKE, as account numbers are, bound to
+//! the file's name) and stored as `<name>.sealed`. Whoever takes an ACH or check file to
+//! the bank opens it with `settlement-app open-file <path>` (it needs
+//! `SEAL_PRIVATE_KEY`). They're also written owner-only (0600 on Unix, in 0700 folders)
+//! and atomically: to a hidden temporary name first, then renamed, so a reader never
+//! sees half a file.
+//!
+//! A file abroad (Bacs, SEPA, wire) is taken out as soon as the correspondent has it
+//! and the Broker knows: only its SHA-256 is kept, with its batch. The rest are kept as
+//! long as the banks might need them resent (`OUTBOX_KEEP_DAYS`, 14 by default):
+//! [`Outbox::tidy`] deletes older ones, seals any file left in plain text by an older
+//! version (keeping its age), and puts owner-only permissions back in case something
+//! (such as a Kubernetes `fsGroup`) loosened them.
 
 use std::{
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
+    sync::Arc,
     time::{Duration, SystemTime},
 };
 
 use common::instructions::Rail;
+use sealing::OpeningKey;
 use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
 
 use crate::files::File;
+
+/// What a sealed file's name ends in.
+pub const SEALED: &str = ".sealed";
+
+/// What the outbox did when tidied: files deleted, and files sealed, as `<rail>/<name>`.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Tidied {
+    pub removed: Vec<String>,
+    pub sealed: Vec<String>,
+}
 
 /// How long a written file is kept, unless `OUTBOX_KEEP_DAYS` says otherwise.
 pub const DEFAULT_KEEP_DAYS: u64 = 14;
@@ -27,13 +48,16 @@ pub const DEFAULT_KEEP_DAYS: u64 = 14;
 pub struct Outbox {
     root: PathBuf,
     keep: Duration,
+    /// Seals the files (its public half) and opens them again to hash them.
+    key: Arc<OpeningKey>,
 }
 
 impl Outbox {
-    pub fn new(root: impl Into<PathBuf>, keep_days: u64) -> Self {
+    pub fn new(root: impl Into<PathBuf>, keep_days: u64, key: OpeningKey) -> Self {
         Self {
             root: root.into(),
             keep: Duration::from_secs(keep_days * 24 * 60 * 60),
+            key: Arc::new(key),
         }
     }
 
@@ -50,8 +74,9 @@ impl Outbox {
     /// Delete the files last changed more than the keep period before `now` (stale
     /// temporary files included), and make everything left owner-only again. Returns
     /// the deleted files as `<rail>/<name>`.
-    pub fn tidy(&self, now: SystemTime) -> io::Result<Vec<String>> {
+    pub fn tidy(&self, now: SystemTime) -> io::Result<Tidied> {
         let mut removed = Vec::new();
+        let mut sealed = Vec::new();
         for rail in fs::read_dir(&self.root)? {
             let rail = rail?;
             // DirEntry::file_type doesn't follow symlinks: only real folders and files.
@@ -66,20 +91,51 @@ impl Outbox {
                 }
                 let path = entry.path();
                 let changed = entry.metadata()?.modified()?;
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let shown = format!("{}/{name}", rail.file_name().to_string_lossy());
                 if now.duration_since(changed).unwrap_or_default() > self.keep {
                     fs::remove_file(&path)?;
-                    removed.push(format!(
-                        "{}/{}",
-                        rail.file_name().to_string_lossy(),
-                        entry.file_name().to_string_lossy()
-                    ));
+                    removed.push(shown);
+                } else if !name.starts_with('.') && !name.ends_with(SEALED) {
+                    // Left in plain text by an older version: seal it, keeping its age.
+                    self.seal_in_place(&rail.path(), &name, changed)?;
+                    sealed.push(shown);
                 } else {
                     owner_only(&path, false)?;
                 }
             }
         }
         removed.sort();
-        Ok(removed)
+        sealed.sort();
+        Ok(Tidied { removed, sealed })
+    }
+
+    /// Replace the plain file `dir/name` with `dir/name.sealed`, as old as it was.
+    fn seal_in_place(&self, dir: &Path, name: &str, changed: SystemTime) -> io::Result<()> {
+        let plain = Zeroizing::new(fs::read(dir.join(name))?);
+        let sealed = self.seal(name, &plain)?;
+        let target = dir.join(format!("{name}{SEALED}"));
+        write_atomically(dir, &target, &sealed, Some(changed))?;
+        fs::remove_file(dir.join(name))
+    }
+
+    fn seal(&self, name: &str, contents: &[u8]) -> io::Result<Vec<u8>> {
+        self.key
+            .sealing_key()
+            .seal_file(name, contents)
+            .map_err(|e| io::Error::other(format!("couldn't seal {name}: {e}")))
+    }
+
+    /// The plain contents of the file stored as `dir/disk_name` (sealed or not).
+    fn read(&self, dir: &Path, disk_name: &str) -> io::Result<Zeroizing<Vec<u8>>> {
+        let bytes = Zeroizing::new(fs::read(dir.join(disk_name))?);
+        match disk_name.strip_suffix(SEALED) {
+            Some(name) => self
+                .key
+                .open_file(name, &bytes)
+                .map_err(|e| io::Error::other(format!("couldn't open {disk_name}: {e}"))),
+            None => Ok(bytes),
+        }
     }
 
     /// The file written for `batch_id`, if it's here: its name and SHA-256. Hidden
@@ -105,52 +161,107 @@ impl Outbox {
             }
             found = Some(name);
         }
-        let Some(name) = found else {
+        let Some(disk_name) = found else {
             return Ok(None);
         };
-        // The file holds full account numbers: wipe the copy read to hash it.
-        let bytes = zeroize::Zeroizing::new(fs::read(dir.join(&name))?);
-        Ok(Some((name, sha256_hex(&bytes))))
+        // Opened in memory only, to hash what the bank gets; wiped when dropped.
+        let plain = self.read(&dir, &disk_name)?;
+        let name = disk_name
+            .strip_suffix(SEALED)
+            .unwrap_or(&disk_name)
+            .to_string();
+        Ok(Some((name, sha256_hex(&plain))))
     }
 
-    /// Take a file back out (one that was never sent after all).
+    /// Take a file out: one that was never sent after all, or one the correspondent has.
     pub fn remove(&self, rail: Rail, name: &str) -> std::io::Result<()> {
-        fs::remove_file(self.root.join(rail.as_str()).join(name))
+        let dir = self.root.join(rail.as_str());
+        match fs::remove_file(dir.join(format!("{name}{SEALED}"))) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => fs::remove_file(dir.join(name)),
+            other => other,
+        }
     }
 
-    /// Write `file` into the rail's folder. Returns its SHA-256 (lowercase hex).
+    /// Write `file`, sealed, into the rail's folder as `<name>.sealed`. Returns the
+    /// SHA-256 (lowercase hex) of its plain contents: what the bank gets.
     pub fn write(&self, rail: Rail, file: &File) -> std::io::Result<String> {
         let dir = self.root.join(rail.as_str());
         fs::create_dir_all(&dir)?;
         owner_only(&dir, true)?;
-        let target = dir.join(&file.name);
-        if target.exists() {
+        let target = dir.join(format!("{}{SEALED}", file.name));
+        if target.exists() || dir.join(&file.name).exists() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::AlreadyExists,
                 format!("{} already exists", file.name),
             ));
         }
-        let temp = dir.join(format!(".{}.tmp", file.name));
-        {
-            let mut options = fs::OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            let mut f = options.open(&temp)?;
-            let written = f
-                .write_all(file.contents.as_bytes())
-                .and_then(|_| f.sync_all());
-            if let Err(e) = written {
-                let _ = fs::remove_file(&temp);
-                return Err(e);
-            }
-        }
-        fs::rename(&temp, &target)?;
+        let sealed = self.seal(&file.name, file.contents.as_bytes())?;
+        write_atomically(&dir, &target, &sealed, None)?;
         Ok(sha256_hex(file.contents.as_bytes()))
     }
+}
+
+/// Write `bytes` to `target` (owner-only) through a hidden temporary file in `dir`, so a
+/// reader never sees half of it; `modified` backdates it.
+fn write_atomically(
+    dir: &Path,
+    target: &Path,
+    bytes: &[u8],
+    modified: Option<SystemTime>,
+) -> io::Result<()> {
+    let name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let temp = dir.join(format!(".{name}.tmp"));
+    {
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut f = options.open(&temp)?;
+        let written = f
+            .write_all(bytes)
+            .and_then(|_| modified.map_or(Ok(()), |m| f.set_modified(m)))
+            .and_then(|_| f.sync_all());
+        if let Err(e) = written {
+            let _ = fs::remove_file(&temp);
+            return Err(e);
+        }
+    }
+    fs::rename(&temp, target)
+}
+
+/// The correspondent has a file abroad and the Broker knows (it keeps the SHA-256 with
+/// the batch), so nothing needs it here any more: take it out. A failure is only logged;
+/// the keep period deletes it later.
+pub fn taken(outbox: &Outbox, rail: Rail, name: &str) {
+    match outbox.remove(rail, name) {
+        Ok(()) => tracing::info!(file = %name, "outbox: deleted a file the correspondent has"),
+        Err(e) => {
+            tracing::warn!(file = %name, "outbox: couldn't delete a file the correspondent has: {e}")
+        }
+    }
+}
+
+/// `settlement-app open-file <path>`: the plain contents of a sealed outbox file, for
+/// whoever takes it to the bank.
+pub fn open_path(key: &OpeningKey, path: &Path) -> io::Result<Zeroizing<Vec<u8>>> {
+    let disk_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let Some(name) = disk_name.strip_suffix(SEALED) else {
+        return Err(io::Error::other(format!(
+            "{disk_name} isn't a sealed outbox file (its name ends in {SEALED})"
+        )));
+    };
+    let bytes = Zeroizing::new(fs::read(path)?);
+    key.open_file(name, &bytes)
+        .map_err(|e| io::Error::other(format!("couldn't open {disk_name}: {e}")))
 }
 
 /// 0700 for a folder, 0600 for a file (Unix only; elsewhere a no-op).
@@ -179,11 +290,15 @@ mod tests {
 
     use super::*;
 
+    fn key() -> OpeningKey {
+        OpeningKey::from_base64(&sealing::generate_keys().seal_private_key).unwrap()
+    }
+
     #[test]
     fn finds_a_batch_s_file_but_not_a_half_written_one() {
         let dir = std::env::temp_dir().join(format!("outbox-find-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        let outbox = Outbox::new(&dir, 14);
+        let outbox = Outbox::new(&dir, 14, key());
         assert_eq!(outbox.find(Rail::Sepa, 7).unwrap(), None, "no folder yet");
         let f = File {
             name: "sepa-000007-20261128T101500.xml".into(),
@@ -202,23 +317,38 @@ mod tests {
             "only a temporary file"
         );
         assert_eq!(outbox.find(Rail::Ach, 7).unwrap(), None, "another rail");
+        // One left in plain text by an older version is found too, by its own name.
+        fs::write(dir.join("sepa/sepa-000009-old.xml"), "<Old/>").unwrap();
+        assert_eq!(
+            outbox.find(Rail::Sepa, 9).unwrap(),
+            Some(("sepa-000009-old.xml".into(), sha256_hex(b"<Old/>")))
+        );
+        outbox.remove(Rail::Sepa, &f.name).unwrap();
+        outbox.remove(Rail::Sepa, "sepa-000009-old.xml").unwrap();
+        assert_eq!(outbox.find(Rail::Sepa, 7).unwrap(), None, "removed, sealed");
+        assert_eq!(outbox.find(Rail::Sepa, 9).unwrap(), None, "removed, plain");
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn writes_once_with_its_hash() {
         let dir = std::env::temp_dir().join(format!("outbox-test-{}", std::process::id()));
-        let outbox = Outbox::new(&dir, DEFAULT_KEEP_DAYS);
+        let outbox = Outbox::new(&dir, DEFAULT_KEEP_DAYS, key());
         let file = File {
             name: "ach-000001-test.ach".into(),
             contents: Zeroizing::new("hello\n".into()),
         };
         let hash = outbox.write(Rail::Ach, &file).unwrap();
-        assert_eq!(hash, sha256_hex(b"hello\n"));
         assert_eq!(
-            fs::read_to_string(dir.join("ach").join(&file.name)).unwrap(),
-            "hello\n"
+            hash,
+            sha256_hex(b"hello\n"),
+            "the hash of what the bank gets"
         );
+        let on_disk = dir.join("ach").join("ach-000001-test.ach.sealed");
+        let raw = fs::read(&on_disk).unwrap();
+        assert!(!raw.windows(5).any(|w| w == b"hello"), "sealed, not plain");
+        assert!(!dir.join("ach").join(&file.name).exists());
+        assert_eq!(&open_path(&outbox.key, &on_disk).unwrap()[..], b"hello\n");
         assert!(outbox.write(Rail::Ach, &file).is_err(), "never overwrites");
         let leftovers = fs::read_dir(dir.join("ach")).unwrap().count();
         assert_eq!(leftovers, 1, "no temporary file left behind");
@@ -228,7 +358,7 @@ mod tests {
     #[test]
     fn tidy_deletes_old_files_and_tightens_the_rest() {
         let dir = std::env::temp_dir().join(format!("outbox-tidy-{}", std::process::id()));
-        let outbox = Outbox::new(&dir, 14);
+        let outbox = Outbox::new(&dir, 14, key());
         outbox.prepare().unwrap();
         let ach = dir.join("ach");
         fs::create_dir_all(&ach).unwrap();
@@ -238,7 +368,7 @@ mod tests {
             ("old.ach", 15 * day),
             (".old.ach.tmp", 20 * day),
             ("recent.ach", 13 * day),
-            ("new.ach", Duration::ZERO),
+            ("new.ach.sealed", Duration::ZERO),
         ] {
             let path = ach.join(name);
             fs::write(&path, "x").unwrap();
@@ -252,14 +382,21 @@ mod tests {
         }
         fs::write(dir.join("not-a-rail"), "x").unwrap();
 
-        let removed = outbox.tidy(now).unwrap();
-        assert_eq!(removed, ["ach/.old.ach.tmp", "ach/old.ach"]);
+        let done = outbox.tidy(now).unwrap();
+        assert_eq!(done.removed, ["ach/.old.ach.tmp", "ach/old.ach"]);
+        assert_eq!(done.sealed, ["ach/recent.ach"], "plain text sealed");
         let mut left: Vec<_> = fs::read_dir(&ach)
             .unwrap()
             .map(|e| e.unwrap().file_name().into_string().unwrap())
             .collect();
         left.sort();
-        assert_eq!(left, ["new.ach", "recent.ach"]);
+        assert_eq!(left, ["new.ach.sealed", "recent.ach.sealed"]);
+        let recent = ach.join("recent.ach.sealed");
+        assert_eq!(&open_path(&outbox.key, &recent).unwrap()[..], b"x");
+        let age = now
+            .duration_since(fs::metadata(&recent).unwrap().modified().unwrap())
+            .unwrap();
+        assert!(age > 12 * day, "sealed, it keeps its age: {age:?}");
         assert!(
             dir.join("not-a-rail").exists(),
             "only rail folders are swept"
@@ -270,10 +407,18 @@ mod tests {
             let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o7777;
             assert_eq!(mode(&dir), 0o700);
             assert_eq!(mode(&ach), 0o700);
-            assert_eq!(mode(&ach.join("new.ach")), 0o600);
-            assert_eq!(mode(&ach.join("recent.ach")), 0o600);
+            assert_eq!(mode(&ach.join("new.ach.sealed")), 0o600);
+            assert_eq!(mode(&recent), 0o600);
         }
-        assert!(outbox.tidy(now).unwrap().is_empty(), "nothing more to do");
+        assert_eq!(
+            outbox.tidy(now).unwrap(),
+            Tidied::default(),
+            "nothing more to do"
+        );
+        // Not a sealed name, or renamed: open-file refuses.
+        assert!(open_path(&outbox.key, &ach.join("new.ach")).is_err());
+        fs::rename(&recent, ach.join("other.ach.sealed")).unwrap();
+        assert!(open_path(&outbox.key, &ach.join("other.ach.sealed")).is_err());
         fs::remove_dir_all(&dir).unwrap();
     }
 

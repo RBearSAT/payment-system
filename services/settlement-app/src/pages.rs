@@ -512,6 +512,9 @@ async fn write_file(s: Arc<Settlement>, form: FileForm) -> Result<Response, Page
                 }
             }
             tracing::info!(batch_id = batch.id, %rail, file = %name, "transaction file written");
+            if correspondent_file_id.is_some() {
+                crate::outbox::taken(&s.outbox, rail, &name);
+            }
             Ok(Redirect::to(&format!(
                 "{}?written={}&skipped={skipped}",
                 common::webapp::base(),

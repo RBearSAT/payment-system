@@ -125,6 +125,9 @@ pub async fn once(s: &Settlement, after: TimeDelta) -> Result<usize, String> {
                     .await
                     .map_err(|e| e.to_string())?;
                 tracing::warn!(batch_id = batch.id, file = %file_name, "recovered a batch left claimed: written");
+                if correspondent_file_id.is_some() {
+                    crate::outbox::taken(&s.outbox, batch.rail, &file_name);
+                }
                 settled += 1;
             }
             Action::Release {

@@ -62,6 +62,26 @@ async fn main() -> anyhow::Result<()> {
                 .ok_or_else(|| anyhow::anyhow!("usage: settlement-app certgen <folder>"))?;
             return certgen::run(std::path::Path::new(&dir));
         }
+        // An outbox file's plain contents on stdout, for whoever takes it to the bank.
+        Some("open-file") => {
+            let path = env::args().nth(2).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "usage: settlement-app open-file <outbox file>.sealed  (needs SEAL_PRIVATE_KEY)"
+                )
+            })?;
+            let key = env::var("SEAL_PRIVATE_KEY")
+                .map(Zeroizing::new)
+                .map_err(|_| {
+                    anyhow::anyhow!("SEAL_PRIVATE_KEY must be set to open outbox files")
+                })?;
+            let key = sealing::OpeningKey::from_base64(&key)?;
+            let plain = outbox::open_path(&key, std::path::Path::new(&path))?;
+            use std::io::Write as _;
+            let mut out = std::io::stdout().lock();
+            out.write_all(&plain)?;
+            out.flush()?;
+            return Ok(());
+        }
         _ => {}
     }
     // Before the outbox sweep below, so the files it deletes are logged.
@@ -127,7 +147,12 @@ async fn main() -> anyhow::Result<()> {
         .ok_or_else(|| {
             anyhow::anyhow!("OUTBOX_KEEP_DAYS must be a whole number of days, 1-3650")
         })?;
-    let outbox = Outbox::new(setting("OUTBOX_DIR", "/outbox"), keep_days);
+    // The outbox seals its files to this app's own key (see outbox.rs).
+    let outbox = Outbox::new(
+        setting("OUTBOX_DIR", "/outbox"),
+        keep_days,
+        sealing::OpeningKey::from_base64(&secret("SEAL_PRIVATE_KEY")?)?,
+    );
     outbox
         .prepare()
         .map_err(|e| anyhow::anyhow!("can't set up the outbox {}: {e}", outbox.root().display()))?;
@@ -193,9 +218,12 @@ async fn main() -> anyhow::Result<()> {
 async fn tidy(outbox: &Outbox) {
     let swept = outbox.clone();
     match tokio::task::spawn_blocking(move || swept.tidy(std::time::SystemTime::now())).await {
-        Ok(Ok(removed)) => {
-            for file in removed {
+        Ok(Ok(done)) => {
+            for file in done.removed {
                 tracing::info!(file, "outbox: deleted a file past its keep period");
+            }
+            for file in done.sealed {
+                tracing::info!(file, "outbox: sealed a file left in plain text");
             }
         }
         Ok(Err(e)) => tracing::warn!(error = %e, "outbox: tidying failed"),
