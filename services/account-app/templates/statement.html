@@ -27,7 +27,7 @@
           {% for l in lines %}
             <tr>
               <td class="nowrap">{{ l.at }}</td>
-              <td>{% if let Some(id) = l.instruction_id %}<a href="/money/instructions/{{ id }}">{{ l.what }}</a>{% else %}{{ l.what }}{% endif %}</td>
+              <td>{{ l.what }}{% if let Some(id) = l.instruction_id %} <span class="muted">#{{ id }}</span>{% endif %}</td>
               <td class="num nowrap">{% if l.is_credit %}+{% endif %}{{ l.amount }}</td>
               <td class="num nowrap">{{ l.balance }}</td>
             </tr>

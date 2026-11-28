@@ -21,44 +21,49 @@ description = "Open and manage accounts."
 old_hosts = ["accounts.localhost"]
 
 [[function]]
+name = "Funds Transfer"
+prefix = "/money/transfers"
+url = "https://instruction-app:3000"
+slug = "transfers"
+description = "Move money between your accounts, or pay someone at this Bank, another bank or abroad."
+# Payments and transfers together. It replaced the Payments and Transfers apps, and was
+# called Instructions (/money/instructions) before: those old paths and hosts come here.
+old_hosts = ["payments.localhost", "transfers.localhost"]
+old_prefixes = ["/money/payments", "/money/instructions"]
+
+[[function]]
+name = "Bill Payment"
+prefix = "/money/bill-payments"
+url = "https://bill-payment-app:3000"
+slug = "bill-payments"
+description = "Pay your bills from your accounts at this Bank, and add the bills and billers you pay."
+links = [
+  { label = "Pay a bill", href = "/money/bill-payments" },
+  { label = "My bills", href = "/money/bill-payments/bills" },
+  { label = "Billers", href = "/money/bill-payments/billers" },
+]
+
+[[function]]
 name = "Money"
 prefix = "/money"
 url = "https://money-app:3000"
 slug = "money"
 summary = "/money/summary.json"
-description = "Payments, transfers, bills and settlement with the banks."
+description = "External accounts, disbursements and settlement with the banks."
 links = [
-  { label = "Instructions", href = "/money/instructions" },
-  { label = "Disbursements", href = "/money/disbursements" },
-  { label = "Bill payments", href = "/money/bill-payments" },
   { label = "External accounts", href = "/money/accounts" },
+  { label = "Disbursements", href = "/money/disbursements" },
   { label = "Settlement", href = "/money/settlement" },
   { label = "Activity", href = "/money/activity" },
 ]
 old_hosts = ["money.localhost"]
 
-# Money's components: each reached directly at its own path, not through Money.
-
-# Payments and transfers together; it replaced the Payments and Transfers apps, so their
-# old paths and hosts come here.
-[[function]]
-name = "Instructions"
-prefix = "/money/instructions"
-url = "https://instruction-app:3000"
-card = false
-old_hosts = ["payments.localhost", "transfers.localhost"]
-old_prefixes = ["/money/payments", "/money/transfers"]
+# Money's other components: each reached directly at its own path, not through Money.
 
 [[function]]
 name = "Disbursements"
 prefix = "/money/disbursements"
 url = "https://disbursement-app:3000"
-card = false
-
-[[function]]
-name = "Bill payments"
-prefix = "/money/bill-payments"
-url = "https://bill-payment-app:3000"
 card = false
 
 [[function]]

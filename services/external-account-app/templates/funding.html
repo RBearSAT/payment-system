@@ -4,7 +4,7 @@
 
 {% block content %}
 <h1>Funding accounts</h1>
-<p class="muted">{% if admin %}Everyone's accounts{% else %}Your accounts{% endif %} at other banks that the Bank's own accounts pay and are paid by. The Bank's own accounts are in <a href="/accounts">Account Management</a>. A card issued elsewhere is a bill: add it under <a href="{{ app.base }}/bills">Bills</a>.</p>
+<p class="muted">{% if admin %}Everyone's accounts{% else %}Your accounts{% endif %} at other banks that the Bank's own accounts pay and are paid by, in <a href="/money/transfers">Funds Transfer</a>. The Bank's own accounts are in <a href="/accounts">Account Management</a>. Bills, and cards issued elsewhere, are added in <a href="/money/bill-payments/bills">Bill Payment</a>.</p>
 
 {% if let Some(n) = notice %}
   <p class="notice{% if n.is_error %} error{% endif %}" role="status">{{ n.text }}</p>

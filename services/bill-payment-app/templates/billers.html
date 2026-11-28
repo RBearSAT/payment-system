@@ -4,7 +4,7 @@
 
 {% block content %}
 <h1>Billers</h1>
-<p class="muted">The directory of companies people pay bills to, shared by everyone. Each has a mailing address and is paid by check there, until an admin adds its bank details: then it's paid electronically (ACH). Add your own account with one on the <a href="{{ app.base }}/bills">Bills</a> tab.</p>
+<p class="muted">The directory of companies people pay bills to, shared by everyone. Each has a mailing address and is paid by check there, until an admin adds its bank details: then it's paid electronically (ACH). Add your own account with one on the <a href="{{ app.base }}/bills">My bills</a> tab.</p>
 
 {% if let Some(n) = notice %}
   <p class="notice{% if n.is_error %} error{% endif %}" role="status">{{ n.text }}</p>

@@ -12,13 +12,13 @@
 }
 
 /* One accent colour per app, so it's obvious which one you're looking at. */
-.theme-instructions { --accent: #2f6fde; }
+.theme-transfers { --accent: #2f6fde; }
 .theme-accounts  { --accent: #7b4fd6; }
 .theme-disbursements     { --accent: #a8457a; }
 .theme-bill-payments     { --accent: #8a6d12; }
 .theme-external-accounts { --accent: #3d7a3a; }
 @media (prefers-color-scheme: dark) {
-  .theme-instructions { --accent: #6b9cf0; }
+  .theme-transfers { --accent: #6b9cf0; }
   .theme-accounts  { --accent: #a98af0; }
   .theme-disbursements     { --accent: #e07fb2; }
   .theme-bill-payments     { --accent: #d9b44a; }

@@ -1,9 +1,9 @@
 //! A ready-made set of pages for one collection of payment instructions: a list with
 //! status tabs, a form to create one, and Cancel for pending ones.
 //!
-//! The Instructions, Disbursements and Bill payments components are each this module
+//! The Funds Transfer, Disbursements and Bill Payment components are each this module
 //! plus an [`InstructionPages`] describing their collection, wording and which account
-//! families each picker offers. Instructions is payments and transfers together: the
+//! families each picker offers. Funds Transfer is payments and transfers together: the
 //! Broker says which a new one is (a transfer when the money stays with one person), and
 //! the list shows each one's kind. For `slug = "transfers"` the routes are:
 //!
@@ -44,7 +44,7 @@ use axum::{
 use serde::Deserialize;
 
 use crate::{
-    accounts::{Account, AccountFamily, AccountKind, AccountStatus},
+    accounts::{Account, AccountKind, AccountStatus},
     broker::BrokerError,
     fx::{NewQuote, Quote},
     instructions::{
@@ -52,7 +52,7 @@ use crate::{
         NewTransaction, new_idempotency_key, valid_idempotency_key,
     },
     money,
-    webapp::{AppContext, AppInfo, Notice, PageError, Tab, capitalize, render},
+    webapp::{AppContext, AppInfo, NavLink, Notice, PageError, Tab, capitalize, render},
 };
 
 /// How many instructions the list shows (newest first).
@@ -77,21 +77,28 @@ pub struct InstructionPages {
     /// Which (active) accounts the From and To pickers offer.
     pub from: fn(&Account) -> bool,
     pub to: fn(&Account) -> bool,
+    /// Where to add an account the To picker could offer (absolute path), shown beside it.
+    pub add_account: Option<NavLink>,
+    /// The note under the form: what may be paid, and how. Fixed text, never user input.
+    pub form_note: &'static str,
 }
 
-/// Both pickers of most kinds: the Bank's own accounts and external ones, except cards.
-/// A card never pays, and is only paid as a bill: the Bank's own from Bill payments, any
-/// other added under Bills.
-pub fn bank_or_external(a: &Account) -> bool {
-    matches!(a.family(), AccountFamily::Bank | AccountFamily::External) && !a.kind.is_card()
+/// Both pickers of Funds Transfer and Disbursements: deposit accounts only, the Bank's own
+/// (ACC-) and other banks' (EXT-, in the US or abroad). A card never pays, and is only
+/// paid as a bill, in Bill Payment; bills (BIL-) are paid there too.
+pub fn deposit_accounts(a: &Account) -> bool {
+    matches!(
+        a.kind,
+        AccountKind::Deposit | AccountKind::UsBank | AccountKind::ForeignBank
+    )
 }
 
-/// What Bill payments pays from: the Bank's own deposit accounts.
+/// What Bill Payment pays from: the Bank's own deposit accounts.
 pub fn pays_bills(a: &Account) -> bool {
     a.kind == AccountKind::Deposit
 }
 
-/// What Bill payments pays: bills (BIL-), and the Bank's own credit cards.
+/// What Bill Payment pays: bills (BIL-), and the Bank's own credit cards.
 pub fn is_a_bill(a: &Account) -> bool {
     matches!(a.kind, AccountKind::Biller | AccountKind::CreditCard)
 }
@@ -766,7 +773,7 @@ async fn change_status(
     }
 
     // Only this app's kinds: the Broker's path for them (`/v1/instructions/{id}/cancel`)
-    // answers 404 for a bill payment, so the Instructions app can't change one.
+    // answers 404 for a bill payment, so Funds Transfer can't change one.
     match ctx.broker.cancel_instruction(pages.collection, id).await {
         Ok(_) => {
             let back = list_url(filter);

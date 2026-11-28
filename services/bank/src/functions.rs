@@ -10,7 +10,7 @@
 //! health = "/health"                   # on `url`, for the home page (default /health)
 //! summary = "/money/summary.json"      # optional: headline numbers for its card
 //! role = "user"                        # who sees its card: "user" (everyone) or "admin"
-//! card = true                          # a card on the home page (false: a part of another)
+//! card = true                          # a card on the home page, in the file's order (false: none)
 //! slug = "money"                       # colour theme
 //! description = "Payments, transfers and settlement."
 //! links = [{ label = "Payments", href = "/money/payments" }]
@@ -59,6 +59,9 @@ pub struct Function {
     /// goes to this function's home page. The paths under them were different.
     #[serde(default)]
     pub old_prefixes: Vec<String>,
+    /// Where it stands in the file: home-page cards keep that order.
+    #[serde(skip)]
+    pub position: usize,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -99,7 +102,8 @@ impl Functions {
     pub fn parse(text: &str) -> anyhow::Result<Self> {
         let file: File = toml::from_str(text)?;
         let mut all = file.function;
-        for f in &mut all {
+        for (i, f) in all.iter_mut().enumerate() {
+            f.position = i;
             f.url = f.url.trim_end_matches('/').to_string();
             let p = &f.prefix;
             let ok = p.len() > 1
@@ -183,14 +187,14 @@ impl Functions {
         &self.all
     }
 
-    /// The home page's cards `role` may see, by path.
+    /// The home page's cards `role` may see, in the file's order.
     pub fn cards(&self, role: Role) -> Vec<&Function> {
         let mut cards: Vec<_> = self
             .all
             .iter()
             .filter(|f| f.card && (f.role == Role::User || role == Role::Admin))
             .collect();
-        cards.sort_by(|a, b| a.prefix.cmp(&b.prefix));
+        cards.sort_by_key(|f| f.position);
         cards
     }
 
@@ -254,10 +258,10 @@ prefix = "/money"
 url = "http://money-app:3000"
 
 [[function]]
-name = "Instructions"
-prefix = "/money/instructions"
+name = "Funds Transfer"
+prefix = "/money/transfers"
 url = "http://instruction-app:3000"
-old_prefixes = ["/money/payments", "/money/transfers"]
+old_prefixes = ["/money/payments", "/money/instructions"]
 
 [[function]]
 name = "Bill payments"
@@ -267,11 +271,12 @@ url = "http://bill-payment-app:3000"
         )
         .unwrap();
         let moved = |p| f.renamed_from(p).map(|f| f.prefix.as_str());
-        assert_eq!(moved("/money/payments"), Some("/money/instructions"));
+        assert_eq!(moved("/money/payments"), Some("/money/transfers"));
         assert_eq!(
-            moved("/money/transfers/transfers/3/status"),
-            Some("/money/instructions")
+            moved("/money/instructions/instructions/3/status"),
+            Some("/money/transfers")
         );
+        assert_eq!(moved("/money/transfers/transfers"), None);
         assert_eq!(moved("/money/paymentsx"), None);
         assert_eq!(moved("/money/bill-payments"), None);
         assert_eq!(moved("/money"), None);
@@ -330,8 +335,9 @@ old_prefixes = ["/money/payments"]
                 .map(|f| f.name.clone())
                 .collect::<Vec<_>>()
         };
-        assert_eq!(names(Role::User), ["Identity", "Money"]);
-        assert_eq!(names(Role::Admin), ["Identity", "Loans", "Money"]);
+        // In the file's order.
+        assert_eq!(names(Role::User), ["Money", "Identity"]);
+        assert_eq!(names(Role::Admin), ["Money", "Identity", "Loans"]);
     }
 
     #[test]
@@ -381,19 +387,32 @@ old_prefixes = ["/money/payments"]
         ] {
             let f = Functions::parse(text).unwrap();
             assert_eq!(
-                f.owner("/money/instructions/x").unwrap().name,
-                "Instructions"
+                f.owner("/money/transfers/x").unwrap().name,
+                "Funds Transfer"
             );
-            assert_eq!(
-                f.renamed_from("/money/payments/x").unwrap().name,
-                "Instructions"
-            );
+            for old in ["/money/payments/x", "/money/instructions"] {
+                assert_eq!(f.renamed_from(old).unwrap().name, "Funds Transfer");
+            }
             assert_eq!(
                 f.moved_from("transfers.localhost").unwrap().prefix,
-                "/money/instructions"
+                "/money/transfers"
             );
             assert_eq!(f.moved_from("users.localhost").unwrap().prefix, "/identity");
-            assert_eq!(f.cards(Role::User).len(), 3);
+            let cards: Vec<_> = f
+                .cards(Role::User)
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect();
+            assert_eq!(
+                cards,
+                [
+                    "Identity",
+                    "Account Management",
+                    "Funds Transfer",
+                    "Bill Payment",
+                    "Money"
+                ]
+            );
         }
     }
 
