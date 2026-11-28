@@ -42,7 +42,7 @@ use axum::{
 use chrono::Utc;
 use common::{
     correspondent::{
-        FileAccepted, FileResults, FileStatus, FileUpload, NostroAccount, NostroEntry,
+        Conversion, FileAccepted, FileResults, FileStatus, FileUpload, NostroAccount, NostroEntry,
         NostroStatement, PaymentResult,
     },
     fx::RateSheet,
@@ -92,6 +92,7 @@ struct FileRecord {
 }
 
 struct Ledger {
+    opened_at: chrono::DateTime<Utc>,
     opening_minor: i64,
     balance_minor: i64,
     entries: Vec<NostroEntry>,
@@ -109,6 +110,9 @@ impl Inner {
             let mut results = Vec::with_capacity(file.payments.len());
             for p in &file.payments {
                 let failure = p.failure();
+                // What the currency cost the Bank: at its own mid-rate now (a real
+                // correspondent adds its spread).
+                let conversion = failure.is_none().then(|| conversion(&mut self.rates, p));
                 if failure.is_none() {
                     let ledger = self
                         .nostro
@@ -120,12 +124,14 @@ impl Inner {
                         instruction_id: p.instruction_id,
                         amount_minor: -p.amount_minor,
                         file_id: id.clone(),
+                        conversion: conversion.clone(),
                     });
                 }
                 results.push(PaymentResult {
                     instruction_id: p.instruction_id,
                     completed: failure.is_none(),
                     reason: failure.map(str::to_string),
+                    conversion,
                 });
             }
             tracing::info!(file = %id, rail = %file.rail, payments = results.len(), "results ready");
@@ -134,10 +140,27 @@ impl Inner {
     }
 }
 
+/// What `p`'s currency costs in US dollars at the rate now.
+fn conversion(rates: &mut Rates, p: &Payment) -> Conversion {
+    let rate = rates
+        .usd_to(&p.currency)
+        .unwrap_or(rust_decimal::Decimal::ONE);
+    let usd_minor = if p.currency == "USD" {
+        p.amount_minor
+    } else {
+        common::fx::source_for(p.amount_minor, "USD", &p.currency, rate).unwrap_or(0)
+    };
+    Conversion {
+        rate: rate.normalize().to_string(),
+        usd_minor,
+    }
+}
+
 impl Ledger {
     fn open(currency: &str) -> Self {
         let opening = OPENING_MAJOR * 10_i64.pow(money::decimals(currency));
         Self {
+            opened_at: Utc::now(),
             opening_minor: opening,
             balance_minor: opening,
             entries: Vec::new(),
@@ -383,6 +406,7 @@ fn statement(s: &AppState) -> NostroStatement {
             .iter()
             .map(|(c, l)| NostroAccount {
                 currency: c.clone(),
+                opened_at: Some(l.opened_at),
                 opening_minor: l.opening_minor,
                 balance_minor: l.balance_minor,
                 entries: l.entries.iter().rev().cloned().collect(),

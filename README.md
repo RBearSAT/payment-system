@@ -221,6 +221,15 @@ ran out or was already used is replaced by a fresh one for the same amount recei
 to confirm again, never taken silently. The lists show what each payment abroad cost and
 at what rate, and why a failed one failed.
 
+**What the currency cost.** The customer pays the quote, but the Bank buys the
+currency when the correspondent pays, at the rate it deals then. Each completed payment
+abroad comes back with that rate and its dollar cost (`settled`), and is booked at it
+(see Balances below): the gap between the quote and the cost is the Bank's exchange gain
+or loss. **A payment abroad left pending** for `FX_PENDING_HOURS` (24; 0 = never) is
+cancelled by the Broker, its hold released, with the reason ("expired: … get a new
+quote") and an audit entry of its own (`broker`), so the rate never drifts far: the
+customer quotes again. The Broker checks every `FX_EXPIRY_SECONDS` (60).
+
 Rates are fixed-point (`NUMERIC(18,8)`, `rust_decimal`), never floats. Currencies:
 GBP (Bacs), EUR (SEPA), and CAD, MXN, CHF, JPY, AUD by wire (`FX_CURRENCIES`).
 
@@ -423,7 +432,18 @@ change or delete one. Each ACC- account comes back with `balance_minor` and `hel
 - **Opening balances.** When the ledger arrived, each deposit that wasn't closed opened
   with 10,000.00 USD (logged as `ledger.opening`). A new deposit opens at 0.00: it's
   funded by incoming payments or an admin's cash deposit.
-- The nostro accounts at the correspondent aren't in the ledger yet.
+- **Payments abroad** are booked at the correspondent's rate when they complete: the
+  deposit pays the quoted dollars, `GL:fx-conversion` buys the currency (dollars in, the
+  currency out), the currency leaves `GL:nostro:<currency>`, and the quote less the cost
+  goes to `GL:fx-gain-loss` (positive: a gain).
+- **Nostro reconciliation.** The Settlement app checks the correspondent's statement
+  (`/nostro`) against the ledger's nostro movements (`GET /settlement/nostro?since=`),
+  payment by payment, since the statement began. Its page shows each currency's balance
+  there, what both sides moved, and every difference (paid there but not booked, booked
+  but not paid there, or different amounts), with the exchange gain or loss so far; the
+  poller logs a warning when the differences change. A difference is only flagged:
+  payments abroad keep going. (One the correspondent paid whose result isn't recorded
+  yet is shown as waiting, not as a difference.)
 
 ```sh
 curl $CA -X POST $B/v1/bank-accounts/1/deposits -H "$APP" -H "$WHO" -H 'content-type: application/json'   -d '{"amount_minor": 50000, "memo": "branch deposit"}'          # admins

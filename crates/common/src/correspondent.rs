@@ -87,6 +87,20 @@ pub struct PaymentResult {
     /// Why it failed, in words ("account closed").
     #[serde(default)]
     pub reason: Option<String>,
+    /// A completed payment: what the currency it paid out cost the Bank.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversion: Option<Conversion>,
+}
+
+/// What the correspondent charged the Bank for a payment's currency: at `rate` (units of
+/// the payment's currency per US dollar, as it dealt when it paid), `usd_minor` cents.
+/// The Bank books a payment abroad at this, not at its own quote: the difference is its
+/// exchange gain or loss.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Conversion {
+    pub rate: String,
+    pub usd_minor: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -97,6 +111,9 @@ pub struct NostroStatement {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NostroAccount {
     pub currency: String,
+    /// When the statement starts (the balance was `opening_minor` then).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opened_at: Option<chrono::DateTime<chrono::Utc>>,
     pub opening_minor: i64,
     pub balance_minor: i64,
     /// Newest first.
@@ -107,8 +124,12 @@ pub struct NostroAccount {
 pub struct NostroEntry {
     pub at: chrono::DateTime<chrono::Utc>,
     pub instruction_id: i64,
+    /// In the account's currency: negative, money out.
     pub amount_minor: i64,
     pub file_id: String,
+    /// What that currency cost the Bank.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversion: Option<Conversion>,
 }
 
 #[derive(Debug)]

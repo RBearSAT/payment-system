@@ -70,6 +70,42 @@
   {% endif %}
 </section>
 
+{% if let Some(err) = nostro_error %}
+<h2 class="hub-section">Nostro accounts</h2>
+<p class="notice error" role="status">Couldn't check the nostro accounts: {{ err }}</p>
+{% endif %}
+{% if let Some(n) = nostro %}
+<h2 class="hub-section">Nostro accounts</h2>
+<p class="notice{% if n.differences > 0 %} error{% endif %}" role="status">{% if n.differences == 0 %}The Bank's accounts at the correspondent match the ledger, payment for payment.{% else %}{{ n.differences }} difference{% if n.differences != 1 %}s{% endif %} between the correspondent's statement and the ledger. Payments abroad keep going: look into each one below.{% endif %}{% if n.truncated %} (The ledger had more lines than it sends: the check is incomplete.){% endif %}</p>
+<section class="card flush">
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr><th>Currency</th><th class="num">Balance there</th><th>Statement since</th><th class="num">Moved (statement)</th><th class="num">Moved (ledger)</th><th>Check</th></tr>
+      </thead>
+      <tbody>
+        {% for r in n.rows %}
+          <tr>
+            <td><strong>{{ r.currency }}</strong></td>
+            <td class="num nowrap">{{ r.balance }}</td>
+            <td class="nowrap muted">{{ r.since }}</td>
+            <td class="num nowrap">{{ r.correspondent_moved }}</td>
+            <td class="num nowrap">{{ r.ledger_moved }}</td>
+            <td>
+              {% if r.differences.is_empty() %}<span class="status status-completed">matches</span>{% else %}<span class="status status-failed">{{ r.differences.len() + r.more }} off</span>{% endif %}
+              {% if r.waiting > 0 %}<span class="muted">· {{ r.waiting }} paid, result not recorded yet</span>{% endif %}
+              {% for d in r.differences %}<br><span class="muted">{{ d }}</span>{% endfor %}
+              {% if r.more > 0 %}<br><span class="muted">and {{ r.more }} more</span>{% endif %}
+            </td>
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  <p class="muted table-note">Exchange gain or loss on payments abroad so far (quoted, less what the currency cost at the correspondent's rate): <strong>{{ n.fx_gain_loss }} USD</strong>.</p>
+</section>
+{% endif %}
+
 <h2 class="hub-section">Batches</h2>
 <section class="card flush">
   {% if batches.is_empty() %}

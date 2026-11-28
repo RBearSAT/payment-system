@@ -123,6 +123,8 @@ pub struct Row {
     fx_rate_source: Option<String>,
     fx_quoted_at: Option<DateTime<Utc>>,
     failure_reason: Option<String>,
+    settled_rate: Option<rust_decimal::Decimal>,
+    settled_usd_minor: Option<i64>,
     submitted_by: String,
     /// The deposit a payment to someone at this Bank went into (never shown as is).
     #[allow(dead_code)]
@@ -205,6 +207,13 @@ impl Row {
             batch_id: self.batch_id,
             fx,
             failure_reason: self.failure_reason,
+            settled: match (self.settled_rate, self.settled_usd_minor) {
+                (Some(rate), Some(usd_minor)) => Some(common::correspondent::Conversion {
+                    rate: rate.normalize().to_string(),
+                    usd_minor,
+                }),
+                _ => None,
+            },
             submitted_by: self.submitted_by,
             paid_into: self.paid_into,
             created_at: self.created_at,
@@ -618,6 +627,7 @@ async fn cancel(
         Some(collection),
         InstructionStatus::Cancelled,
         None,
+        None,
     )
     .await
 }
@@ -669,6 +679,32 @@ async fn record_result(
             rail.label()
         )));
     }
+    // A payment abroad that completed says what its currency cost (the correspondent's
+    // rate): it's booked at that. Nothing else has one.
+    let conversion = match (change.conversion, next, rail.via_correspondent()) {
+        (Some(c), InstructionStatus::Completed, true) => {
+            let rate = common::fx::parse_rate(&c.rate)
+                .map_err(|e| AppError::BadRequest(format!("conversion rate: {e}")))?;
+            if !(1..=crate::ledger::MAX_CONVERSION_MINOR).contains(&c.usd_minor) {
+                return Err(AppError::BadRequest(
+                    "the conversion's usd_minor must be a positive amount".into(),
+                ));
+            }
+            Some((rate, c.usd_minor))
+        }
+        (None, InstructionStatus::Completed, true) => {
+            return Err(AppError::BadRequest(format!(
+                "a completed {} payment needs its conversion: the rate the correspondent charged, and what that cost in dollars",
+                rail.label()
+            )));
+        }
+        (Some(_), _, _) => {
+            return Err(AppError::BadRequest(
+                "only a completed payment abroad has a conversion".into(),
+            ));
+        }
+        (None, _, _) => None,
+    };
     // The Settlement app records the correspondent's results by itself, for no one in
     // particular: they're logged as its own.
     let actor = if actor.is_named() {
@@ -676,7 +712,7 @@ async fn record_result(
     } else {
         Actor::service(caller, "settlement-app")
     };
-    change_status(&s, &actor, id, None, next, reason.as_deref()).await
+    change_status(&s, &actor, id, None, next, reason.as_deref(), conversion).await
 }
 
 /// Move instruction `id` (in `collection`, when given: another kind is 404) to `next`.
@@ -690,6 +726,7 @@ async fn change_status(
     collection: Option<Collection>,
     next: InstructionStatus,
     reason: Option<&str>,
+    conversion: Option<(rust_decimal::Decimal, i64)>,
 ) -> Result<Json<Instruction>, AppError> {
     actor.user()?;
     let mut tx = s.db.begin().await?;
@@ -715,15 +752,28 @@ async fn change_status(
     }
 
     let row = sqlx::query_as::<_, Row>(
-        "UPDATE payment_instructions SET status = $1, failure_reason = $3, updated_at = now()
+        "UPDATE payment_instructions
+         SET status = $1, failure_reason = $3, settled_rate = $4, settled_usd_minor = $5,
+             updated_at = now()
          WHERE id = $2
          RETURNING *",
     )
     .bind(next.as_str())
     .bind(id)
     .bind(reason)
+    .bind(conversion.map(|(r, _)| r))
+    .bind(conversion.map(|(_, u)| u))
     .fetch_one(&mut *tx)
     .await?;
+    let settled = match (&current.fx, conversion) {
+        (Some(f), Some((rate, usd))) => format!(
+            ", at the correspondent's rate {}: cost {} USD, quoted {} USD",
+            rate.normalize(),
+            common::money::format_amount(usd, "USD"),
+            common::money::format_amount(f.source_amount_minor, "USD")
+        ),
+        _ => String::new(),
+    };
     audit::record(
         &mut tx,
         actor,
@@ -731,7 +781,7 @@ async fn change_status(
         &format!("instruction {id}"),
         &match reason {
             Some(r) => format!("{} → {next}: {r}", current.status),
-            None => format!("{} → {next}", current.status),
+            None => format!("{} → {next}{settled}", current.status),
         },
     )
     .await?;

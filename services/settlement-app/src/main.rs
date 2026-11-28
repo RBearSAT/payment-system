@@ -19,6 +19,7 @@ mod correspondent;
 mod files;
 mod outbox;
 mod pages;
+mod reconcile;
 mod recover;
 mod reseal;
 
