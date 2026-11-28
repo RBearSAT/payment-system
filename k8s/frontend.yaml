@@ -1,0 +1,85 @@
+# The React frontend (frontend/): nginx serving its built files over HTTPS.
+# - Traefik sends https://bank.localhost/assets/… straight here (ingress.yaml), so the
+#   Bank never handles the JavaScript and CSS.
+# - The Bank fetches /index.html, the page shell, for each page the frontend draws (the
+#   function list's [web] pages), after checking the session.
+# It reaches nothing itself (network-policy.yaml).
+apiVersion: v1
+kind: Service
+metadata:
+  name: frontend
+  annotations:
+    # nginx serves HTTPS: Traefik connects with TLS, checking the certificate against the
+    # internal CA and the name frontend.payment-system.svc (traefik-backend-tls.yaml).
+    traefik.ingress.kubernetes.io/service.serversscheme: https
+    traefik.ingress.kubernetes.io/service.serverstransport: payment-system-frontend@kubernetescrd
+spec:
+  selector:
+    app.kubernetes.io/name: frontend
+  ports:
+    - name: https
+      port: 8443
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: frontend
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: frontend
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: frontend
+    spec:
+      # Hardening (the namespace enforces the "restricted" Pod Security standard).
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        # The nginx-unprivileged image's own user.
+        runAsUser: 101
+        runAsGroup: 101
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: frontend
+          image: paysys-frontend:latest
+          imagePullPolicy: Never
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+          ports:
+            - name: https
+              containerPort: 8443
+          volumeMounts:
+            - name: certs
+              mountPath: /certs
+              readOnly: true
+            - name: config
+              mountPath: /etc/nginx/conf.d
+              readOnly: true
+            # nginx's pid file and temporary files: the rest is read-only.
+            - name: tmp
+              mountPath: /tmp
+          readinessProbe:
+            httpGet: { path: /health, port: https, scheme: HTTPS }
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: { path: /health, port: https, scheme: HTTPS }
+            periodSeconds: 20
+          resources:
+            requests: { cpu: 10m, memory: 16Mi }
+            limits: { memory: 64Mi }
+      volumes:
+        - name: certs
+          secret: { secretName: frontend-tls }
+        - name: config
+          configMap:
+            name: frontend-nginx
+            items:
+              - { key: nginx-tls.conf, path: default.conf }
+        - name: tmp
+          emptyDir: { sizeLimit: 16Mi }

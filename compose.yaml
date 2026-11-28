@@ -63,6 +63,19 @@ services:
     networks: [apps]
     depends_on:
       - identity
+      - frontend
+
+  # The React frontend (frontend/): nginx serving its built files. Only the Bank reaches
+  # it here (there's no Traefik in Compose): the page shell, and /assets/….
+  frontend:
+    <<: *hardened
+    build: { context: ./frontend }
+    image: paysys-frontend:latest
+    restart: unless-stopped
+    mem_limit: 32m
+    # nginx's pid file and temporary files: the rest is read-only.
+    tmpfs: [/tmp]
+    networks: [apps]
 
   money-app:
     <<: *hardened

@@ -78,3 +78,10 @@ prefix = "/money/settlement"
 url = "https://settlement-app:3000"
 card = false
 old_hosts = ["settlement.localhost"]
+
+# The React frontend (frontend/, k8s/frontend.yaml): its nginx, and the pages it draws
+# (exact paths; a GET for one is the frontend's shell, after the session check). Taking a
+# page off this list gives it back to its component.
+[web]
+url = "https://frontend:8443"
+pages = ["/web-check"]

@@ -5,6 +5,8 @@
 //! in one hop: `/money/payments/...` straight to Payments, not through Money. Each
 //! component checks the session itself. The Bank's own pages are the home page (`/`),
 //! with a card per function, and the error pages; the home page checks the session too.
+//! Pages the React frontend draws (the function list's `[web]`) are its shell, after the
+//! same session check; their files (`/assets/…`) come from its nginx.
 //!
 //! Settings: `FUNCTIONS_FILE` (default `functions.toml`), `IDENTITY_URL` and
 //! `SESSION_CHECK_TOKEN` (the home page's session check), `BROKER_CA` (the internal CA,
@@ -52,6 +54,9 @@ async fn main() -> anyhow::Result<()> {
     let functions = Functions::load(&file)?;
     for f in functions.all() {
         tracing::info!("{} -> {} ({})", f.prefix, f.url, f.name);
+    }
+    if let Some(web) = functions.web() {
+        tracing::info!("frontend at {}, drawing {:?}", web.url, web.pages);
     }
     let behind_proxy = env::var("BEHIND_PROXY").is_ok_and(|v| v == "true");
     let tls = env::var("TLS_CERT").is_ok();
@@ -137,9 +142,28 @@ async fn route(State(s): State<AppState>, request: Request) -> Response {
     {
         return Redirect::permanent(&f.prefix).into_response();
     }
+    let read = matches!(
+        *request.method(),
+        axum::http::Method::GET | axum::http::Method::HEAD
+    );
+    if let Some(web) = s.functions.web()
+        && read
+    {
+        if s.functions.drawn_by_web(path) {
+            return pages::web_shell(&s, &web.url, request).await;
+        }
+        // Only Compose: in Kubernetes Traefik sends these to nginx itself.
+        if path.starts_with(functions::ASSETS) {
+            let client = client_address(&request, s.behind_proxy);
+            // Plain files: nginx has no use for the session.
+            let mut request = request;
+            request.headers_mut().remove(header::COOKIE);
+            return proxy::pass(&s.http, pages::WEB_NAME, &web.url, request, client, s.https).await;
+        }
+    }
     let Some(owner) = s.functions.owner(path) else {
         return PageError::NotFound.into_response();
     };
     let client = client_address(&request, s.behind_proxy);
-    proxy::pass(&s.http, owner, request, client, s.https).await
+    proxy::pass(&s.http, &owner.name, &owner.url, request, client, s.https).await
 }

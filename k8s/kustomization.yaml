@@ -24,6 +24,7 @@ resources:
   - correspondent-mock.yaml
   - identity.yaml
   - bank.yaml
+  - frontend.yaml
   - ingress.yaml
   - https-redirect.yaml
   - traefik-backend-tls.yaml
@@ -111,12 +112,20 @@ secretGenerator:
     files:
       - certs/bank.crt
       - certs/bank.key
+  - name: frontend-tls
+    files:
+      - certs/frontend.crt
+      - certs/frontend.key
 
 configMapGenerator:
   # The Bank's function list: which component owns which path.
   - name: bank-functions
     files:
       - bank/functions.toml
+  # The frontend's nginx server block: HTTPS with its own certificate.
+  - name: frontend-nginx
+    files:
+      - frontend/nginx-tls.conf
   # The private CA's certificate (public): everyone that connects checks against it.
   - name: internal-ca
     files:

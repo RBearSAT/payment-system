@@ -1,5 +1,6 @@
 //! The Bank's own pages: the home page (one card per function, with its health and
-//! headline numbers) and the error pages. The home page needs a session, like every page.
+//! headline numbers), the React frontend's page shell, and the error pages. Both pages
+//! need a session, like every page.
 
 use std::time::{Duration, Instant};
 
@@ -109,20 +110,33 @@ struct Card {
     links: Vec<(String, String)>,
 }
 
-/// `GET /`: needs a session, like every page.
-pub async fn home(State(s): State<AppState>, request: Request) -> Response {
-    let headers = request.headers();
+/// Who is signed in, or the answer that sends the browser to sign in (and back to
+/// `back_to`), or says Identity can't be asked.
+async fn signed_in(
+    s: &AppState,
+    headers: &axum::http::HeaderMap,
+    back_to: &str,
+) -> Result<common::identity_token::CheckedSession, Box<Response>> {
     let checked = match session::cookie_token(headers) {
         Some(token) => s.sessions.check(&token).await,
         None => Checked::SignIn,
     };
-    let who = match checked {
-        Checked::Valid(who) => who,
-        Checked::SignIn => return session::sign_in_redirect("/", false),
+    match checked {
+        Checked::Valid(who) => Ok(who),
+        Checked::SignIn => Err(Box::new(session::sign_in_redirect(back_to, false))),
         Checked::Unavailable(e) => {
             tracing::error!("can't check the session: {e}");
-            return PageError::IdentityUnavailable.into_response();
+            Err(Box::new(PageError::IdentityUnavailable.into_response()))
         }
+    }
+}
+
+/// `GET /`: needs a session, like every page.
+pub async fn home(State(s): State<AppState>, request: Request) -> Response {
+    let headers = request.headers();
+    let who = match signed_in(&s, headers, "/").await {
+        Ok(who) => who,
+        Err(answer) => return *answer,
     };
     let cookie = headers.get(header::COOKIE).cloned();
     let cards = s.functions.cards(who.role);
@@ -137,6 +151,43 @@ pub async fn home(State(s): State<AppState>, request: Request) -> Response {
         Err(e) => {
             tracing::error!("template error: {e}");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
+// ---- The React frontend ----
+
+/// What the frontend is called in logs and the "not responding" page.
+pub const WEB_NAME: &str = "The web frontend";
+
+/// A page the frontend draws: its shell (`index.html` from nginx), once the session is
+/// checked, so signing in works as on every other page. The shell holds no data of its
+/// own; the page asks its component's API for that.
+pub async fn web_shell(s: &AppState, web_url: &str, request: Request) -> Response {
+    let back_to = request
+        .uri()
+        .path_and_query()
+        .map_or("/", |p| p.as_str())
+        .to_string();
+    if let Err(answer) = signed_in(s, request.headers(), &back_to).await {
+        return *answer;
+    }
+    let fetched = s
+        .http
+        .get(format!("{web_url}/index.html"))
+        .timeout(Duration::from_secs(3))
+        .send()
+        .await;
+    let html = match fetched {
+        Ok(r) if r.status().is_success() => r.text().await.map_err(|e| e.to_string()),
+        Ok(r) => Err(format!("answered {}", r.status())),
+        Err(e) => Err(e.to_string()),
+    };
+    match html {
+        Ok(html) => ([(header::CACHE_CONTROL, "no-store")], Html(html)).into_response(),
+        Err(e) => {
+            tracing::warn!("{WEB_NAME}: no shell: {e}");
+            PageError::NotResponding(WEB_NAME.into()).into_response()
         }
     }
 }

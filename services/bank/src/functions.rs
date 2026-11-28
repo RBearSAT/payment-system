@@ -18,6 +18,20 @@
 //! old_prefixes = ["/money/payments"]   # paths it had before: a GET for one comes to its home
 //! ```
 //!
+//! And optionally the React frontend (`frontend/`, served by nginx), which draws some
+//! pages itself:
+//!
+//! ```toml
+//! [web]
+//! url = "https://frontend:8443"        # nginx: /index.html is the page shell, /assets/… its files
+//! pages = ["/money/activity"]          # exact paths the frontend draws
+//! ```
+//!
+//! A GET for one of `pages` is answered with the shell (after the session check, like
+//! every page); a form sent to the same path still goes to the function that owns it.
+//! `/assets/…` goes to nginx (in Kubernetes Traefik sends it there first, so only Compose
+//! reaches the Bank with it). Moving a page back to its component is taking it off `pages`.
+//!
 //! A request goes to the function with the longest prefix that matches it whole
 //! (`/money/payments/x` → `/money/payments`, not `/money`), in one hop. Adding a function
 //! (Loans, say) is a new entry here; the Bank's code doesn't change.
@@ -31,7 +45,22 @@ use serde::Deserialize;
 #[serde(deny_unknown_fields)]
 struct File {
     function: Vec<Function>,
+    web: Option<Web>,
 }
+
+/// The React frontend: nginx serving the built files, and the pages it draws.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Web {
+    /// Where nginx is: `{url}/index.html` is the page shell, `{url}/assets/…` its files.
+    pub url: String,
+    /// The pages the frontend draws, as exact paths.
+    #[serde(default)]
+    pub pages: Vec<String>,
+}
+
+/// Where the frontend's built files are, on the Bank and on nginx.
+pub const ASSETS: &str = "/assets/";
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -90,6 +119,7 @@ fn role<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Role, D::Error> {
 #[derive(Debug, Clone)]
 pub struct Functions {
     all: Vec<Function>,
+    web: Option<Web>,
 }
 
 impl Functions {
@@ -102,6 +132,7 @@ impl Functions {
     pub fn parse(text: &str) -> anyhow::Result<Self> {
         let file: File = toml::from_str(text)?;
         let mut all = file.function;
+        let mut web = file.web;
         for (i, f) in all.iter_mut().enumerate() {
             f.position = i;
             f.url = f.url.trim_end_matches('/').to_string();
@@ -135,14 +166,31 @@ impl Functions {
                 anyhow::bail!("two functions claim {}", f.prefix);
             }
         }
-        if all.iter().any(|f| f.url.starts_with("https://"))
-            && all.iter().any(|f| f.url.starts_with("http://"))
-        {
-            anyhow::bail!("the functions' urls must all be https://, or all http://");
+        if let Some(w) = &mut web {
+            w.url = w.url.trim_end_matches('/').to_string();
+            if !(w.url.starts_with("http://") || w.url.starts_with("https://")) {
+                anyhow::bail!("web: url {:?} must be http:// or https://", w.url);
+            }
+            for page in &w.pages {
+                let ok = page.len() > 1
+                    && plain_path(page)
+                    && !page.ends_with('/')
+                    && !page.contains(['?', '#'])
+                    && !page.starts_with(ASSETS);
+                if !ok {
+                    anyhow::bail!(
+                        "web: page {page:?} must be a plain path like /money/activity (not /, nor under {ASSETS})"
+                    );
+                }
+            }
+        }
+        let urls = || all.iter().map(|f| &f.url).chain(web.iter().map(|w| &w.url));
+        if urls().any(|u| u.starts_with("https://")) && urls().any(|u| u.starts_with("http://")) {
+            anyhow::bail!("the functions' and web's urls must all be https://, or all http://");
         }
         // Longest prefix first, so the first match is the right one.
         all.sort_by_key(|f| std::cmp::Reverse(f.prefix.len()));
-        Ok(Self { all })
+        Ok(Self { all, web })
     }
 
     /// Who owns `path`: the longest prefix it matches whole.
@@ -187,6 +235,18 @@ impl Functions {
         &self.all
     }
 
+    /// The React frontend, if there is one.
+    pub fn web(&self) -> Option<&Web> {
+        self.web.as_ref()
+    }
+
+    /// Whether the frontend draws `path` (exact match).
+    pub fn drawn_by_web(&self, path: &str) -> bool {
+        self.web
+            .as_ref()
+            .is_some_and(|w| w.pages.iter().any(|p| p == path))
+    }
+
     /// The home page's cards `role` may see, in the file's order.
     pub fn cards(&self, role: Role) -> Vec<&Function> {
         let mut cards: Vec<_> = self
@@ -200,7 +260,11 @@ impl Functions {
 
     /// Whether the components are reached over https.
     pub fn https(&self) -> bool {
-        self.all.iter().any(|f| f.url.starts_with("https://"))
+        self.all
+            .iter()
+            .map(|f| &f.url)
+            .chain(self.web.iter().map(|w| &w.url))
+            .any(|u| u.starts_with("https://"))
     }
 }
 
@@ -398,6 +462,7 @@ old_prefixes = ["/money/payments"]
                 "/money/transfers"
             );
             assert_eq!(f.moved_from("users.localhost").unwrap().prefix, "/identity");
+            assert!(f.drawn_by_web("/web-check"));
             let cards: Vec<_> = f
                 .cards(Role::User)
                 .iter()
@@ -413,6 +478,51 @@ old_prefixes = ["/money/payments"]
                     "Money"
                 ]
             );
+        }
+    }
+
+    #[test]
+    fn web_pages() {
+        let with_web = |web: &str| {
+            Functions::parse(&format!(
+                "{LIST}
+[web]
+{web}"
+            ))
+        };
+        let f = with_web(
+            "url = \"http://frontend:8080/\"
+pages = [\"/money/activity\"]",
+        )
+        .unwrap();
+        assert_eq!(f.web().unwrap().url, "http://frontend:8080");
+        assert!(f.drawn_by_web("/money/activity"));
+        assert!(!f.drawn_by_web("/money/activity/x"));
+        assert!(!f.drawn_by_web("/money"));
+        assert!(
+            !Functions::parse(LIST)
+                .unwrap()
+                .drawn_by_web("/money/activity")
+        );
+        for bad in [
+            "url = \"ftp://frontend\"",
+            "url = \"https://frontend:8443\"",
+            "url = \"http://f\"
+pages = [\"/\"]",
+            "url = \"http://f\"
+pages = [\"money\"]",
+            "url = \"http://f\"
+pages = [\"/money/\"]",
+            "url = \"http://f\"
+pages = [\"/assets/x\"]",
+            "url = \"http://f\"
+pages = [\"/a/../b\"]",
+            "url = \"http://f\"
+pages = [\"/a?b=1\"]",
+            "url = \"http://f\"
+other = 1",
+        ] {
+            assert!(with_web(bad).is_err(), "{bad}");
         }
     }
 
