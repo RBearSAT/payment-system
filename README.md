@@ -328,9 +328,12 @@ and it never stops anyone else adding the same one. Admins see every biller.
   Payment → Billers → Waiting for review), likely copies of a shared biller (same name
   and ZIP code) first, and either clear one or **merge** it into the shared biller it
   copies (`POST /v1/billers/{id}/merge`): its bills move there, and are paid by ACH, and
-  it's retired. (A merged bill keeps its old duplicate-check fingerprint, which can't be
-  taken again without opening the customer number, so the same number could be added
-  once more with the shared biller.)
+  it's retired. A merged bill keeps its old duplicate-check fingerprint (it can't be taken
+  again without opening the customer number), so the retired biller remembers which
+  biller it went into, and a bill added to that biller later is checked against what it
+  would have been with each biller merged into it: the same number isn't added twice.
+  (Two bills someone already had before the merge, one with each biller, stay: they
+  can't be compared without opening them.)
 - **Search** with `GET /v1/billers?q=` (two characters at least, any case): up to 20
   active billers whose name contains it, those starting with it first, each with its
   address and how it's paid: the shared ones and the asker's own private ones.

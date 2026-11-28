@@ -1484,6 +1484,18 @@ def biller_switch_tests(R):
     check("... and can't be merged twice (409)", s == 409, str(s))
     row = psql(f"SELECT detail FROM audit_log WHERE action = 'biller.merge' AND target = 'biller {mine_copy['id']}'")
     check("... logged with who added it", "added by bob" in row and "1 bills moved, 1 pending moved" in row, row)
+    row = psql(f"SELECT merged_into FROM billers WHERE id = {mine_copy['id']}")
+    check("... and it remembers where it went", row == str(hg["id"]), row)
+    s, _, text, _ = open_bill(hg["id"], "HG-42", user="bob")
+    check("bob can't add his merged bill's number again with the shared biller (409)",
+          s == 409 and mine_bill["account_ref"] in text, f"{s} {text[:160]}")
+    s, _, text, _ = open_bill(hg["id"], "hg42", user="bob")
+    check("... written another way either", s == 409 and mine_bill["account_ref"] in text, f"{s} {text[:160]}")
+    s, other, text, _ = open_bill(hg["id"], "HG-43", user="bob")
+    check("... a different number is fine", s == 201, f"{s} {text[:160]}")
+    PLAIN.add("HG43")
+    s, _, text, _ = open_bill(hg["id"], "HG-42", user="alice")
+    check("... and someone else may have the same number (bills are per owner)", s == 201, f"{s} {text[:160]}")
     set_status(hp["id"], "cancelled")
 
     start("Billers: retired")
@@ -2909,6 +2921,7 @@ def past_migration_tests():
         "external_accounts_cards_closed": "an external card is never open",
         "billers_private_until_electronic": "a biller is private exactly while it has no bank details",
         "fx_fee_with_fx": "a payment abroad always records its fee",
+        "billers_merged_retired": "only a retired biller was merged into another",
         "entry_instruction": "a ledger entry for a payment names it",
     }
     have = set(psql("SELECT conname FROM pg_constraint").split())
