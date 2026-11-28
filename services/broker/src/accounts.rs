@@ -499,6 +499,36 @@ async fn create_billing(
             new.biller_id
         )));
     };
+    // A bill moved here by a merge kept the fingerprint taken with its old biller: check
+    // against what this one would have had with each biller merged into this one.
+    let merged: Vec<i64> = sqlx::query_scalar("SELECT id FROM billers WHERE merged_into = $1")
+        .bind(new.biller_id)
+        .fetch_all(&mut *tx)
+        .await?;
+    if !merged.is_empty() {
+        let earlier: Vec<Vec<u8>> = merged
+            .iter()
+            .map(|m| {
+                s.keys
+                    .fingerprints
+                    .fingerprint(&common::accounts::bill_identity(*m, &new.number))
+            })
+            .collect();
+        let open: Option<String> = sqlx::query_scalar(
+            "SELECT account_ref FROM billing_accounts
+             WHERE owner = $1 AND fingerprint = ANY($2) AND status <> 'closed'
+             LIMIT 1",
+        )
+        .bind(&owner)
+        .bind(&earlier)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(r) = open {
+            return Err(AppError::Conflict(format!(
+                "this bill is already open as {r}"
+            )));
+        }
+    }
     let name = new.nickname.clone().unwrap_or(biller);
     let account_ref = new_ref(&mut tx, AccountFamily::Billing).await?;
     let sealed = seal(&s, &account_ref, &new.number)?;

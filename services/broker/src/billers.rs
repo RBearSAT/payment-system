@@ -641,8 +641,10 @@ async fn change(
 /// pending check payments to ACH, as `into` is paid) and it's retired.
 ///
 /// A bill's fingerprint (the duplicate check) was taken with its old biller and can't be
-/// taken again here: the customer number is sealed to the Settlement app. So a person
-/// could still add the same customer number with `into` afterwards.
+/// taken again here: the customer number is sealed to the Settlement app. So the retired
+/// biller remembers where it went (`merged_into`), and a bill added to `into` later is
+/// checked against both fingerprints. (Two bills the same person already had, one with
+/// each biller, can't be told apart: both stay.)
 async fn merge(
     State(s): State<AppState>,
     Extension(actor): Extension<Actor>,
@@ -712,10 +714,13 @@ async fn merge(
     .execute(&mut *tx)
     .await?
     .rows_affected();
-    sqlx::query("UPDATE billers SET status = 'retired', updated_at = now() WHERE id = $1")
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(
+        "UPDATE billers SET status = 'retired', merged_into = $2, updated_at = now() WHERE id = $1",
+    )
+    .bind(id)
+    .bind(into.id)
+    .execute(&mut *tx)
+    .await?;
     let detail = format!(
         "{} (added by {}) merged into biller {} ({}): {bills} bills moved, {moved} pending moved to ACH",
         from.name,

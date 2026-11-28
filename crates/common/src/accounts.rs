@@ -784,7 +784,7 @@ impl NewBillingAccount {
                 "the customer number must be 1 to {MAX_CUSTOMER_NUMBER_LEN} letters and digits"
             ));
         }
-        let identity = Sensitive::new(format!("bill:{}:{n}", self.biller_id));
+        let identity = bill_identity(self.biller_id, &number);
         Ok(ValidBillingAccount {
             biller_id: self.biller_id,
             nickname,
@@ -793,6 +793,12 @@ impl NewBillingAccount {
             identity,
         })
     }
+}
+
+/// What a bill's fingerprint is taken of: its biller and the customer number (as
+/// [`NewBillingAccount::validate`] leaves it).
+pub fn bill_identity(biller_id: i64, number: &Sensitive) -> Sensitive {
+    Sensitive::new(format!("bill:{biller_id}:{}", number.expose()))
 }
 
 /// Body of `PUT /v1/{family}/{id}/owner` (admins only).
