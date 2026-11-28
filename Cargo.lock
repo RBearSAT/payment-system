@@ -2229,6 +2229,7 @@ dependencies = [
  "chrono",
  "common",
  "deunicode",
+ "getrandom 0.4.3",
  "rcgen",
  "reqwest",
  "rust_decimal",

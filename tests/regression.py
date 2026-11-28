@@ -631,7 +631,10 @@ def boot():
     launch("wrongbic", "settlement-app", dict(BROKER_URL=burl, PORT=str(P["wrongbic"]),
                                               SEAL_PRIVATE_KEY=keys["SEAL_PRIVATE_KEY"], SETTLEMENT_TOKEN=TOKEN,
                                               OUTBOX_DIR=os.path.join(WORK, "outbox-wrongbic"),
-                                              CORRESPONDENT_BIC="WRONGB22XXX", RECOVER_STALE_MINUTES="0",
+                                              CORRESPONDENT_BIC="WRONGB22XXX",
+                                              # Recovering too, from its own (empty) outbox: it
+                                              # must leave the main app's batches alone.
+                                              RECOVER_STALE_MINUTES=str(RECOVER_MINUTES), RECOVER_SECONDS="1",
                                               **web, **ca, **corr))
     launch("wrongkey", "settlement-app", dict(BROKER_URL=burl, PORT=str(P["wrongkey"]),
                                               SEAL_PRIVATE_KEY=other["SEAL_PRIVATE_KEY"],
@@ -2048,9 +2051,13 @@ def recovery_tests(R, outbox):
     the Settlement app once stale. Each is claimed here through the API, as if the app had
     died, then backdated past RECOVER_MINUTES."""
     start("Settlement app: batches left claimed")
+    mine = open(os.path.join(outbox, "outbox-id"), encoding="utf-8").read().strip()
+    other = open(os.path.join(WORK, "outbox-wrongbic", "outbox-id"), encoding="utf-8").read().strip()
+    check("each Settlement app's outbox has its own id", re.fullmatch(r"O-[0-9a-f]{16}", mine) is not None
+          and re.fullmatch(r"O-[0-9a-f]{16}", other) is not None and mine != other, f"{mine} {other}")
 
-    def claim_stale(rail, iid):
-        s, js, text, _ = broker("POST", "/settlement/batches", {"rail": rail}, auth=True)
+    def claim_stale(rail, iid, box=mine):
+        s, js, text, _ = broker("POST", "/settlement/batches", {"rail": rail, "outbox": box}, auth=True)
         b = (js or {}).get("batch") or {}
         mine = [it["instruction"]["id"] for it in (js or {}).get("items", [])]
         ok = s == 201 and b and mine == [iid]
@@ -2130,6 +2137,34 @@ def recovery_tests(R, outbox):
     n = psql("SELECT count(*) FROM audit_log WHERE actor = 'settlement-app' AND action LIKE 'settlement.%' "
              "AND detail LIKE '%left claimed%'")
     check("... each logged as the Settlement app's own", int(n or 0) >= 2, n)
+
+    # 4. Claimed by another outbox: neither app may judge it from its own, so neither does.
+    start("Settlement app: another outbox's batch")
+    s, _, text, _ = broker("POST", "/settlement/batches", {"rail": "sepa", "outbox": "outbox-1"}, auth=True)
+    check("a claim's outbox must be an outbox id (400)", s == 400 and "outbox" in text, f"{s} {text[:120]}")
+    gone = "O-" + "0" * 15 + "1"
+    s, p4, text, _ = fx_instr("payment", 4_444, "EUR", R["Jane Doe"], R["Belgique SA"], "claimed elsewhere")
+    ok, b4, why = claim_stale("sepa", p4.get("id"), box=gone)
+    check("(a SEPA batch claimed by an outbox neither app has, backdated, no file anywhere)", ok, why)
+    if ok:
+        check("... the batch names the outbox that claimed it", b4.get("outbox") == gone, str(b4)[:200])
+        time.sleep(4)
+        got = [b for b in broker("GET", "/settlement", auth=True)[1]["claimed"] if b["id"] == b4["id"]]
+        check("neither Settlement app releases it, though neither has its file: it could have been sent",
+              got and got[0]["status"] == "claimed", str(got)[:200])
+        for label, path, body in (("released", "release", {"error": "x"}),
+                                  ("marked written", "written", {"file_name": "sepa-x.xml", "file_sha256": "a" * 64,
+                                                                 "correspondent_file_id": "F-1"})):
+            s, _, text, _ = broker("POST", f"/settlement/batches/{b4['id']}/{path}", dict(body, outbox=mine),
+                                   auth=True)
+            check(f"... and the Broker refuses it {label} by another outbox (409, naming the one that claimed it)",
+                  s == 409 and gone in text, f"{s} {text[:160]}")
+            s, _, text, _ = broker("POST", f"/settlement/batches/{b4['id']}/{path}", body, auth=True)
+            check(f"... or {label} by a caller naming no outbox (409)", s == 409 and gone in text, f"{s} {text[:120]}")
+        s, js, text, _ = broker("POST", f"/settlement/batches/{b4['id']}/release",
+                                {"error": "recovery test", "outbox": gone}, auth=True)
+        check("with that outbox, it's released as usual", s == 200 and js["status"] == "released", f"{s} {text[:120]}")
+        set_status(p4["id"], "cancelled")
 
 
 def idempotency_tests(R):
@@ -2865,7 +2900,8 @@ def settlement_file_tests(R, I, outbox):
     check("wrong-key app can't write a file", "written" not in q, str(q))
     s, ins, _, _ = broker("GET", f"/v1/transactions/{tj['id']}")
     check("instruction still pending after the wrong-key attempt", ins["status"] == "pending")
-    check("wrong-key outbox stays empty", not any(files for _, _, files in os.walk(os.path.join(WORK, "outbox-wrong"))))
+    check("wrong-key outbox stays empty (but for its id)",
+          not any([f for f in files if f != "outbox-id"] for _, _, files in os.walk(os.path.join(WORK, "outbox-wrong"))))
     set_status(tj["id"], "cancelled")
     check("the Settlement app had nothing to re-seal on a fresh database",
           "re-sealed" not in open(os.path.join(WORK, "settlement.log"), encoding="utf-8", errors="replace").read())
@@ -4364,7 +4400,7 @@ def leak_tests(outbox):
     logs = "".join(open(os.path.join(WORK, f"{n}.log"), encoding="utf-8", errors="replace").read()
                    for n, _, _ in procs)
     check("no service log has one", not [p for p in PLAIN if p in logs], str([p for p in PLAIN if p in logs]))
-    paths = [os.path.join(r, f) for r, _, fs in os.walk(outbox) for f in fs]
+    paths = [os.path.join(r, f) for r, _, fs in os.walk(outbox) for f in fs if f != "outbox-id"]
     raw = [open(p, "rb").read() for p in paths]
     on_disk = [p for p in PLAIN if any(p.encode() in b for b in raw)]
     check("no outbox file on disk has one: they're all sealed",

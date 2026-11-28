@@ -16,9 +16,12 @@
 //! A batch is never released while its file might have reached the correspondent: its
 //! instructions would go back to pending and be paid again in a new file.
 //!
-//! It trusts this app's outbox to hold every file written, so only one Settlement app
-//! per outbox may recover. Others sharing the Broker but not the outbox set
-//! `RECOVER_STALE_MINUTES=0`, which turns it off.
+//! It trusts this app's outbox to hold every file written, so it only finishes batches
+//! claimed with this outbox's id (the Broker notes it on each claim, and refuses anyone
+//! else's written or release). A second Settlement app with its own outbox leaves this
+//! one's batches alone, so recovery can stay on in every copy; `RECOVER_STALE_MINUTES=0`
+//! still turns it off. A batch claimed by an outbox that's gone for good stays claimed:
+//! nothing can tell whether its file was sent.
 
 use std::sync::Arc;
 
@@ -81,11 +84,16 @@ pub fn decide(file: Option<(String, String)>, abroad: Option<Found>) -> Action {
     }
 }
 
-/// The batches due for recovery.
-pub fn stale(claimed: &[Batch], now: DateTime<Utc>, after: TimeDelta) -> Vec<&Batch> {
+/// The batches due for recovery: this outbox's, claimed long enough.
+pub fn stale<'a>(
+    claimed: &'a [Batch],
+    outbox: &str,
+    now: DateTime<Utc>,
+    after: TimeDelta,
+) -> Vec<&'a Batch> {
     claimed
         .iter()
-        .filter(|b| now - b.updated_at > after)
+        .filter(|b| b.outbox.as_deref() == Some(outbox) && now - b.updated_at > after)
         .collect()
 }
 
@@ -93,7 +101,7 @@ pub fn stale(claimed: &[Batch], now: DateTime<Utc>, after: TimeDelta) -> Vec<&Ba
 pub async fn once(s: &Settlement, after: TimeDelta) -> Result<usize, String> {
     let overview = s.client.overview().await.map_err(|e| e.to_string())?;
     let mut settled = 0;
-    for batch in stale(&overview.claimed, Utc::now(), after) {
+    for batch in stale(&overview.claimed, s.client.outbox(), Utc::now(), after) {
         let file = s
             .outbox
             .find(batch.rail, batch.id)
@@ -232,7 +240,7 @@ mod tests {
     fn only_batches_claimed_long_enough_are_due() {
         use common::{instructions::Rail, settlement::BatchStatus};
         let now = Utc::now();
-        let batch = |id, minutes| Batch {
+        let batch = |id, minutes, outbox: &str| Batch {
             id,
             rail: Rail::Sepa,
             status: BatchStatus::Claimed,
@@ -242,18 +250,29 @@ mod tests {
             file_sha256: None,
             error: None,
             correspondent_file_id: None,
+            outbox: Some(outbox.into()),
             created_at: now - chrono::TimeDelta::minutes(minutes),
             updated_at: now - chrono::TimeDelta::minutes(minutes),
         };
-        let claimed = [batch(1, 11), batch(2, 1)];
-        let due: Vec<i64> = stale(&claimed, now, TimeDelta::minutes(DEFAULT_STALE_MINUTES))
-            .iter()
-            .map(|b| b.id)
-            .collect();
+        let mine = "O-00000000000000aa";
+        let claimed = [
+            batch(1, 11, mine),
+            batch(2, 1, mine),
+            batch(3, 11, "O-00000000000000bb"),
+        ];
+        let due: Vec<i64> = stale(
+            &claimed,
+            mine,
+            now,
+            TimeDelta::minutes(DEFAULT_STALE_MINUTES),
+        )
+        .iter()
+        .map(|b| b.id)
+        .collect();
         assert_eq!(
             due,
             [1],
-            "a batch claimed a minute ago may still be being written"
+            "a batch claimed a minute ago may still be being written, and another outbox's isn't ours to judge"
         );
     }
 }

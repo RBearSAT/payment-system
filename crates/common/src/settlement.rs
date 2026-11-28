@@ -36,6 +36,20 @@ pub struct ClaimRequest {
     /// At most this many instructions (default and maximum [`MAX_BATCH`]).
     #[serde(default)]
     pub limit: Option<i64>,
+    /// The claiming app's outbox ([`is_outbox_id`]): only an app with it finishes the
+    /// batch. The Settlement app always gives it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outbox: Option<String>,
+}
+
+/// An outbox's id: "O-" and 16 lowercase hex digits, kept in the outbox itself.
+pub fn is_outbox_id(id: &str) -> bool {
+    id.strip_prefix("O-").is_some_and(|hex| {
+        hex.len() == 16
+            && hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
 }
 
 /// One side of an instruction, with what's needed to write it into a file.
@@ -135,6 +149,9 @@ pub struct Batch {
     /// Sent to the correspondent bank: its id for the file.
     #[serde(default)]
     pub correspondent_file_id: Option<String>,
+    /// The outbox of the app that claimed it, if it named one.
+    #[serde(default)]
+    pub outbox: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -154,12 +171,18 @@ pub struct BatchWritten {
     /// for the results. Required on those rails, refused on the others.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub correspondent_file_id: Option<String>,
+    /// The caller's outbox: it must be the one that claimed the batch, if one did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outbox: Option<String>,
 }
 
 /// Body of `POST /settlement/batches/{id}/release`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BatchReleased {
     pub error: String,
+    /// The caller's outbox, as for [`BatchWritten`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outbox: Option<String>,
 }
 
 /// `GET /settlement/batches/{id}`: one batch and what's in it.
@@ -259,3 +282,22 @@ pub struct NostroLine {
 
 /// The most lines `GET /settlement/nostro` returns.
 pub const MAX_NOSTRO_LINES: i64 = 10_000;
+
+#[cfg(test)]
+mod outbox_id_tests {
+    use super::is_outbox_id;
+
+    #[test]
+    fn outbox_ids() {
+        assert!(is_outbox_id("O-0123456789abcdef"));
+        for bad in [
+            "O-0123456789ABCDEF",
+            "O-0123456789abcde",
+            "X-0123456789abcdef",
+            "",
+            "O-",
+        ] {
+            assert!(!is_outbox_id(bad), "{bad}");
+        }
+    }
+}
