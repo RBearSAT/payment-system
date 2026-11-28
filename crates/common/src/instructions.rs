@@ -384,6 +384,36 @@ impl NewInstruction {
     }
 }
 
+/// **Idempotency.** Every request that creates an instruction carries an
+/// `Idempotency-Key` header: one random key per thing the person means to do (a UUID, or
+/// [`new_idempotency_key`]). Sent again with the same key and the same request, the
+/// Broker answers with the instruction it already made (200, `Idempotent-Replayed:
+/// true`) instead of making a second: a retry after a lost answer, or a form submitted
+/// twice, can't pay twice. The same key with a different request is refused (409).
+/// Keys are per person, and kept for good.
+pub const IDEMPOTENCY_HEADER: &str = "idempotency-key";
+
+/// The header on an answer that's a replay of an earlier request.
+pub const REPLAYED_HEADER: &str = "idempotent-replayed";
+
+/// A new idempotency key: 32 random hex digits (128 bits).
+pub fn new_idempotency_key() -> String {
+    let (a, b) = (
+        getrandom::u64().expect("the OS random number generator"),
+        getrandom::u64().expect("the OS random number generator"),
+    );
+    format!("{a:016x}{b:016x}")
+}
+
+/// Whether `key` may be an idempotency key: 16 to 64 letters, digits, `-` or `_` (a UUID
+/// fits), so it's hard to reuse one by accident.
+pub fn valid_idempotency_key(key: &str) -> bool {
+    (16..=64).contains(&key.len())
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 /// Body of `POST /v1/{payments|transfers|disbursements}`. There's no `kind`: the path is
 /// the kind, and a body that names one anyway is refused rather than quietly ignored.
 #[derive(Debug, Clone, Serialize, Deserialize)]

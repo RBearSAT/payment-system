@@ -15,6 +15,7 @@
   <summary>+ New {{ pages.noun|lower }}</summary>
   {% if let Some(msg) = form_error %}<p class="form-error">{{ msg }}</p>{% endif %}
   <form method="post" action="{{ app.base }}/{{ pages.slug }}" class="form-grid">
+    <input type="hidden" name="idempotency_key" value="{{ form.idempotency_key }}">
     <label>Amount
       <input name="amount" value="{{ form.amount }}" inputmode="decimal" placeholder="125.50" required autocomplete="off">
     </label>
