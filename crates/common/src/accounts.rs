@@ -310,9 +310,13 @@ pub struct AccountDetails {
     /// Credit card: its limit, in cents.
     #[serde(default)]
     pub credit_limit_minor: Option<i64>,
-    /// Biller: the EXT- US bank account the money goes to.
-    #[serde(default)]
-    pub linked_account: Option<String>,
+    /// Bill: its biller in the directory, the biller's name, and how it's paid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub biller_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub biller_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paid_by: Option<crate::billers::PaidBy>,
     /// The account number, IBAN, card number or customer number with all but the last 4
     /// characters replaced by X, e.g. "XXXXX6789".
     pub number_masked: String,
@@ -332,6 +336,8 @@ pub struct Account {
     pub status: AccountStatus,
     pub kind: AccountKind,
     pub details: AccountDetails,
+    /// Who it belongs to: an Identity user name.
+    pub owner: String,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -360,7 +366,10 @@ impl Account {
                 (ForeignScheme::Bacs, _) | (_, None) => s.label().to_string(),
                 (_, Some(c)) => format!("{} · {c}", s.label()),
             }),
-            AccountKind::Biller => d.linked_account.as_ref().map(|l| format!("paid to {l}")),
+            AccountKind::Biller => d.biller_name.as_ref().map(|b| match d.paid_by {
+                Some(p) => format!("{b} · paid {}", p.label()),
+                None => b.clone(),
+            }),
         };
         match extra {
             Some(e) => format!("{} · {e}", self.kind.label()),
@@ -440,6 +449,10 @@ fn clean_name(name: &str) -> Result<String, String> {
 pub struct NewBankAccount {
     pub name: String,
     pub details: NewBankAccountDetails,
+    /// Who it's for: an Identity user name. Only an admin may name someone else; absent
+    /// means whoever is signed in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -501,6 +514,10 @@ pub struct NewExternalAccount {
     #[serde(default)]
     pub currency: String,
     pub details: NewAccountDetails,
+    /// Who it's for: an Identity user name. Only an admin may name someone else; absent
+    /// means whoever is signed in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
 }
 
 /// The kind-specific part of a new external account, tagged by `"kind"`. UK, EU and
@@ -569,6 +586,10 @@ pub struct ValidAccount {
     /// What makes this bank account or card unique, e.g. routing number + account
     /// number. The Broker stores a keyed hash of it, to refuse duplicates.
     pub identity: Sensitive,
+    /// A US bank account at this Bank (its routing number): the identity a deposit
+    /// account with that number has (`bank:<number>`). The Broker stores its keyed hash,
+    /// and pays the payee by book into that deposit.
+    pub book_identity: Option<Sensitive>,
 }
 
 impl NewExternalAccount {
@@ -614,6 +635,7 @@ impl NewExternalAccount {
         };
         // The identity strings are the ones used before the account families, so an
         // account carried over from then is still recognized as a duplicate.
+        let mut book_identity = None;
         let (number, identity) = match self.details {
             NewAccountDetails::UsBank {
                 routing_number,
@@ -621,13 +643,12 @@ impl NewExternalAccount {
                 account_type,
             } => {
                 let routing = account_rules::routing_number(&routing_number)?;
-                if routing == bank.routing_number {
-                    return Err(
-                        "that's this Bank's routing number: open the account in Account Management"
-                            .into(),
-                    );
-                }
                 let number = account_rules::us_account_number(&account_number)?;
+                // Someone at this Bank: a payee like any other, paid by book once the
+                // Broker finds the deposit account with this number.
+                if routing == bank.routing_number {
+                    book_identity = Some(Sensitive::new(format!("bank:{}", number.expose())));
+                }
                 let identity = format!("us_bank:{routing}:{}", number.expose());
                 details.routing_number = Some(routing);
                 details.account_type = Some(account_type);
@@ -690,6 +711,7 @@ impl NewExternalAccount {
             details,
             number,
             identity: Sensitive::new(identity),
+            book_identity,
         })
     }
 }
@@ -697,16 +719,22 @@ impl NewExternalAccount {
 // ---- BIL-: billing accounts ----
 
 /// Body of `POST /v1/billing-accounts`: a biller the Bank's customers pay, in USD, by
-/// ACH to the biller's own US bank account (an EXT- account).
+/// One person's account with a biller from the directory (`billers`): paid by ACH or by
+/// check, whichever the biller is paid by at the time.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NewBillingAccount {
-    /// The biller, e.g. "City Power".
-    pub name: String,
-    /// The EXT- US bank account the money goes to.
-    pub linked_account: String,
-    /// The customer's account number with the biller: it goes in the ACH entry so the
-    /// biller knows whose bill is paid.
+    /// The biller, from `GET /v1/billers?q=`.
+    pub biller_id: i64,
+    /// The customer's account number with the biller: it goes in the ACH entry or on the
+    /// check's memo line, so the biller knows whose bill is paid.
     pub customer_number: Sensitive,
+    /// What to call it ("Electric", "My Visa"); the biller's name if absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nickname: Option<String>,
+    /// Who it's for: an Identity user name. Only an admin may name someone else; absent
+    /// means whoever is signed in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
 }
 
 /// The longest customer number: the NACHA individual ID field.
@@ -715,21 +743,24 @@ pub const MAX_CUSTOMER_NUMBER_LEN: usize = 15;
 /// A new billing account that passed every check.
 #[derive(Debug)]
 pub struct ValidBillingAccount {
-    pub name: String,
-    pub linked_account: String,
+    pub biller_id: i64,
+    /// The nickname, if one was given.
+    pub nickname: Option<String>,
     pub number: Sensitive,
     pub number_masked: String,
-    /// The biller's bank account and the customer's number: a keyed hash of it refuses
-    /// the same bill twice.
+    /// The biller and the customer's number: a keyed hash of it refuses the same bill
+    /// twice.
     pub identity: Sensitive,
 }
 
 impl NewBillingAccount {
     pub fn validate(self) -> Result<ValidBillingAccount, String> {
-        let name = clean_name(&self.name)?;
-        let linked_account = self.linked_account.trim().to_string();
-        if AccountFamily::of_ref(&linked_account) != Some(AccountFamily::External) {
-            return Err("the biller's bank account must be an EXT- account".into());
+        let nickname = match self.nickname.as_deref().map(str::trim) {
+            None | Some("") => None,
+            Some(n) => Some(clean_name(n)?),
+        };
+        if self.biller_id <= 0 {
+            return Err("biller_id must be a biller's id".into());
         }
         let number = Sensitive::new(
             self.customer_number
@@ -746,15 +777,22 @@ impl NewBillingAccount {
                 "the customer number must be 1 to {MAX_CUSTOMER_NUMBER_LEN} letters and digits"
             ));
         }
-        let identity = Sensitive::new(format!("biller:{linked_account}:{n}"));
+        let identity = Sensitive::new(format!("bill:{}:{n}", self.biller_id));
         Ok(ValidBillingAccount {
-            name,
-            linked_account,
+            biller_id: self.biller_id,
+            nickname,
             number_masked: number.masked(),
             number,
             identity,
         })
     }
+}
+
+/// Body of `PUT /v1/{family}/{id}/owner` (admins only).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccountOwnerChange {
+    /// The Identity user name it now belongs to.
+    pub owner: String,
 }
 
 /// Body of `PATCH /v1/{family}/{id}`.
@@ -777,6 +815,7 @@ mod tests {
 
     fn us() -> NewExternalAccount {
         NewExternalAccount {
+            owner: None,
             name: "  Jane   Doe ".into(),
             currency: "".into(),
             details: NewAccountDetails::UsBank {
@@ -829,20 +868,31 @@ mod tests {
     }
 
     #[test]
-    fn refuses_the_bank_s_own_routing_number_and_cards() {
+    fn someone_at_this_bank_is_a_payee_but_its_cards_are_refused() {
         let mut a = us();
         a.details = NewAccountDetails::UsBank {
             routing_number: bank_identity::DEFAULT_ROUTING_NUMBER.into(),
-            account_number: Sensitive::new("123456789"),
+            account_number: Sensitive::new("0123456789"),
             account_type: UsAccountType::Checking,
         };
+        let v = a.validate(today(), &bank()).unwrap();
+        assert_eq!(
+            v.book_identity
+                .as_ref()
+                .map(|i| i.expose().to_string())
+                .as_deref(),
+            Some("bank:0123456789"),
+            "the identity a deposit with that number has"
+        );
         assert!(
-            a.validate(today(), &bank())
-                .unwrap_err()
-                .contains("Account Management")
+            us().validate(today(), &bank())
+                .unwrap()
+                .book_identity
+                .is_none()
         );
         let pan = bank().card_number(7);
         let card = NewExternalAccount {
+            owner: None,
             name: "Jane".into(),
             currency: "USD".into(),
             details: NewAccountDetails::Card {
@@ -874,6 +924,7 @@ mod tests {
     #[test]
     fn validates_foreign_and_card_accounts() {
         let uk = NewExternalAccount {
+            owner: None,
             name: "Sam Smith".into(),
             currency: "GBP".into(),
             details: NewAccountDetails::UkBank {
@@ -890,6 +941,7 @@ mod tests {
         assert_eq!(uk.identity.expose(), "uk_bank:123456:31415926");
 
         let eu = NewExternalAccount {
+            owner: None,
             name: "Max Mustermann".into(),
             currency: String::new(),
             details: NewAccountDetails::EuBank {
@@ -905,6 +957,7 @@ mod tests {
         assert_eq!(eu.details.bic.as_deref(), Some("COBADEFFXXX"));
 
         let wire = || NewExternalAccount {
+            owner: None,
             name: "Tanaka Taro".into(),
             currency: "jpy".into(),
             details: NewAccountDetails::OtherBank {
@@ -941,6 +994,7 @@ mod tests {
         assert!(bad.validate(today(), &bank()).unwrap_err().contains("SEPA"));
 
         let card = NewExternalAccount {
+            owner: None,
             name: "Jane Doe".into(),
             currency: "jpy".into(),
             details: NewAccountDetails::Card {
@@ -983,6 +1037,7 @@ mod tests {
     #[test]
     fn validates_bank_and_billing_accounts() {
         let ok = NewBankAccount {
+            owner: None,
             name: " Jane  Doe".into(),
             details: NewBankAccountDetails::CreditCard {
                 credit_limit_minor: 500_000,
@@ -994,6 +1049,7 @@ mod tests {
         assert_eq!(ok.kind(), AccountKind::CreditCard);
         for limit in [0, -1, MAX_CREDIT_LIMIT_MINOR + 1] {
             let bad = NewBankAccount {
+                owner: None,
                 name: "Jane".into(),
                 details: NewBankAccountDetails::CreditCard {
                     credit_limit_minor: limit,
@@ -1004,27 +1060,25 @@ mod tests {
         assert_eq!(issued_card_expiry(today()), (11, 2030));
 
         let bill = NewBillingAccount {
-            name: "City Power".into(),
-            linked_account: " EXT-00001001 ".into(),
+            owner: None,
+            nickname: Some("  Electric  bill ".into()),
+            biller_id: 7,
             customer_number: Sensitive::new("98-7654 321"),
         }
         .validate()
         .unwrap();
-        assert_eq!(bill.linked_account, "EXT-00001001");
+        assert_eq!(bill.nickname.as_deref(), Some("Electric bill"));
         assert_eq!(bill.number.expose(), "987654321");
         assert_eq!(bill.number_masked, "XXXXX4321");
-        assert_eq!(bill.identity.expose(), "biller:EXT-00001001:987654321");
-        for (linked, number) in [
-            ("ACC-00001001", "123"),
-            ("EXT-00001001", ""),
-            ("EXT-00001001", "1234567890123456"),
-        ] {
+        assert_eq!(bill.identity.expose(), "bill:7:987654321");
+        for (biller_id, number) in [(0, "123"), (7, ""), (7, "1234567890123456")] {
             let bad = NewBillingAccount {
-                name: "City Power".into(),
-                linked_account: linked.into(),
+                owner: None,
+                nickname: None,
+                biller_id,
                 customer_number: Sensitive::new(number),
             };
-            assert!(bad.validate().is_err(), "{linked} {number}");
+            assert!(bad.validate().is_err(), "{biller_id} {number}");
         }
     }
 
@@ -1039,6 +1093,7 @@ mod tests {
             status: AccountStatus::Active,
             kind: v.kind,
             details: v.details,
+            owner: "alice".into(),
             created_at: Utc::now(),
             updated_at: Utc::now(),
         };

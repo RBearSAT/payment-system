@@ -153,19 +153,30 @@ pub enum Rail {
     /// To a bank account abroad, in its own currency: a cross-border pain.001 to the
     /// correspondent, who sends it on over SWIFT.
     Wire,
+    /// To a biller with no bank details yet: a check mailed to its address, from a check
+    /// file (CSV) a person prints and posts, then records the result of.
+    Check,
 }
 
 impl Rail {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Book,
         Self::Ach,
         Self::Bacs,
         Self::Sepa,
         Self::Card,
         Self::Wire,
+        Self::Check,
     ];
     /// The rails the Settlement app writes files for.
-    pub const FILED: [Self; 5] = [Self::Ach, Self::Bacs, Self::Sepa, Self::Card, Self::Wire];
+    pub const FILED: [Self; 6] = [
+        Self::Ach,
+        Self::Bacs,
+        Self::Sepa,
+        Self::Card,
+        Self::Wire,
+        Self::Check,
+    ];
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -175,6 +186,7 @@ impl Rail {
             Self::Sepa => "sepa",
             Self::Card => "card",
             Self::Wire => "wire",
+            Self::Check => "check",
         }
     }
 
@@ -186,6 +198,7 @@ impl Rail {
             Self::Sepa => "SEPA",
             Self::Card => "Card",
             Self::Wire => "Wire",
+            Self::Check => "Check",
         }
     }
 
@@ -198,6 +211,7 @@ impl Rail {
             Self::Sepa => "ISO 20022 pain.001",
             Self::Card => "Card batch (CSV)",
             Self::Wire => "ISO 20022 pain.001 (cross-border)",
+            Self::Check => "Check file (CSV)",
         }
     }
 
@@ -224,6 +238,8 @@ impl Rail {
             Self::Sepa => 99_999_999_999,
             // A wire's limit is set in US dollars (`WIRE_LIMIT_USD`) and checked by the
             // Broker against the quote; this is only the field's own limit.
+            // The largest check the Bank writes: $999,999.99.
+            Self::Check => 99_999_999,
             Self::Book | Self::Card | Self::Wire => MAX_AMOUNT_MINOR,
         }
     }
@@ -255,8 +271,59 @@ pub struct Instruction {
     /// Failed: why, when the bank said.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_reason: Option<String>,
+    /// Who submitted it: an Identity user name, from their identity token.
+    pub submitted_by: String,
+    /// Paid by book to someone at this Bank (the creditor is their EXT- payee entry):
+    /// the deposit account it went into. Shown only to that account's owner and admins.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paid_into: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+/// Where instructions of some kinds are created, listed and cancelled: one kind's own
+/// collection (`/v1/payments`), or `/v1/instructions`, payments and transfers together,
+/// where the Broker works out which one a new instruction is (a transfer between two
+/// accounts with the same owner, a payment otherwise).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Collection {
+    Of(InstructionKind),
+    Instructions,
+}
+
+impl Collection {
+    /// Every collection, each kind's own first.
+    pub const ALL: [Self; 5] = [
+        Self::Of(InstructionKind::Payment),
+        Self::Of(InstructionKind::Transfer),
+        Self::Of(InstructionKind::Disbursement),
+        Self::Of(InstructionKind::BillPayment),
+        Self::Instructions,
+    ];
+
+    /// Its path under `/v1/`: "payments", …, "instructions".
+    pub fn path(self) -> &'static str {
+        match self {
+            Self::Of(k) => k.plural(),
+            Self::Instructions => "instructions",
+        }
+    }
+
+    /// The kinds it holds.
+    pub fn kinds(self) -> &'static [InstructionKind] {
+        use InstructionKind::*;
+        match self {
+            Self::Of(Payment) => &[Payment],
+            Self::Of(Transfer) => &[Transfer],
+            Self::Of(Disbursement) => &[Disbursement],
+            Self::Of(BillPayment) => &[BillPayment],
+            Self::Instructions => &[Payment, Transfer],
+        }
+    }
+
+    pub fn holds(self, kind: InstructionKind) -> bool {
+        self.kinds().contains(&kind)
+    }
 }
 
 /// An instruction to create, kind included. It travels as a [`NewTransaction`] to its

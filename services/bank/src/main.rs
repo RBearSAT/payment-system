@@ -127,6 +127,16 @@ async fn route(State(s): State<AppState>, request: Request) -> Response {
         tracing::warn!(path, "refused: not a plain path");
         return PageError::BadPath.into_response();
     }
+    // An app that was replaced (Payments, Transfers): a GET for its old path goes to the
+    // one that took over, at its home page.
+    if let Some(f) = s.functions.renamed_from(path)
+        && matches!(
+            *request.method(),
+            axum::http::Method::GET | axum::http::Method::HEAD
+        )
+    {
+        return Redirect::permanent(&f.prefix).into_response();
+    }
     let Some(owner) = s.functions.owner(path) else {
         return PageError::NotFound.into_response();
     };

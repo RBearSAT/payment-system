@@ -41,7 +41,8 @@ static APP: AppInfo = AppInfo {
         href: "",
     }],
     broker_token: "SETTLEMENT_TOKEN",
-    admins_only: false,
+    // It sends files for the whole Bank and sees every instruction, so it's for admins.
+    admins_only: true,
 };
 
 #[tokio::main]

@@ -27,11 +27,12 @@ use axum::{
 use chrono::{DateTime, Utc};
 use common::{
     accounts::AccountKind,
+    billers::MailingAddress,
     instructions::Instruction,
     settlement::{
-        Batch, BatchReleased, BatchWritten, Claim, ClaimRequest, CurrencyTotal, MAX_BATCH,
-        Overview, RailCount, ResealItem, ResealList, Resealed, SettlementItem, SettlementParty,
-        Skipped,
+        Batch, BatchReleased, BatchWritten, CheckPayee, Claim, ClaimRequest, CurrencyTotal,
+        MAX_BATCH, Overview, RailCount, ResealItem, ResealList, Resealed, SettlementItem,
+        SettlementParty, Skipped,
     },
 };
 use sqlx::{AssertSqlSafe, PgConnection};
@@ -182,6 +183,12 @@ struct SealedRow {
     customer_number_sealed: Option<Vec<u8>>,
     payee_routing_number: Option<String>,
     payee_account_type: Option<String>,
+    payee_name: Option<String>,
+    payee_line1: Option<String>,
+    payee_line2: Option<String>,
+    payee_city: Option<String>,
+    payee_state: Option<String>,
+    payee_postal_code: Option<String>,
 }
 
 async fn claim(
@@ -238,6 +245,9 @@ async fn claim(
             amount_minor: i.amount_minor,
             debtor: &i.debtor_account,
             creditor: &i.creditor_account,
+            // Checked again for the Bank, not for whoever submitted it: an account given
+            // to someone else since doesn't stop its file.
+            only_owner: None,
         };
         match account_checks::evaluate(&parties, &accounts, today) {
             Ok(rail) if rail == req.rail => ok.push(i),
@@ -311,7 +321,8 @@ async fn claim(
     let mut parties: HashMap<String, SettlementParty> = HashMap::new();
     for row in sqlx::query_as::<_, SealedRow>(AssertSqlSafe(format!(
         "SELECT {PUBLIC_COLUMNS}, sealed_ref, number_sealed, customer_number_sealed,
-                payee_routing_number, payee_account_type
+                payee_routing_number, payee_account_type, payee_name, payee_line1,
+                payee_line2, payee_city, payee_state, payee_postal_code
          FROM account_directory JOIN account_seals USING (account_ref)
          WHERE account_ref = ANY($1)"
     )))
@@ -320,14 +331,34 @@ async fn claim(
     .await?
     {
         let mut account = row.account.into_account()?;
-        // A biller is paid into its own bank account: the file needs that account's
-        // routing number and type (its number is the sealed one).
+        // A bill is paid to its biller: by ACH into the biller's bank account (the file
+        // needs its routing number and type; its number is the sealed one), or by a check
+        // made out to its name and mailed to its address.
+        let mut payee = None;
         if account.kind == AccountKind::Biller {
             account.details.routing_number = row.payee_routing_number;
             account.details.account_type = row
                 .payee_account_type
                 .map(|t| t.parse().map_err(AppError::Internal))
                 .transpose()?;
+            if let (Some(name), Some(line1), Some(city), Some(state), Some(postal_code)) = (
+                row.payee_name,
+                row.payee_line1,
+                row.payee_city,
+                row.payee_state,
+                row.payee_postal_code,
+            ) {
+                payee = Some(CheckPayee {
+                    name,
+                    address: MailingAddress {
+                        line1,
+                        line2: row.payee_line2.unwrap_or_default(),
+                        city,
+                        state,
+                        postal_code,
+                    },
+                });
+            }
         }
         parties.insert(
             account.account_ref.clone(),
@@ -342,6 +373,7 @@ async fn claim(
                     .customer_number_sealed
                     .as_deref()
                     .map(sealing::to_base64),
+                payee,
             },
         );
     }

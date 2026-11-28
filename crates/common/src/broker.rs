@@ -11,12 +11,11 @@ use zeroize::Zeroizing;
 
 use crate::{
     accounts::{
-        Account, AccountFamily, AccountStatus, AccountStatusChange, NewBankAccount,
-        NewBillingAccount, NewExternalAccount,
+        Account, AccountFamily, AccountOwnerChange, AccountStatus, AccountStatusChange,
+        NewBankAccount, NewBillingAccount, NewExternalAccount,
     },
-    instructions::{
-        Instruction, InstructionKind, InstructionStatus, NewInstruction, NewTransaction,
-    },
+    billers::{Biller, BillerChange, BillerStatus, NewBiller},
+    instructions::{Collection, Instruction, InstructionKind, InstructionStatus, NewTransaction},
 };
 
 /// Response of the Broker's `GET /status`.
@@ -245,16 +244,16 @@ impl BrokerClient {
         self.send(self.http.get(self.url("/summary"))).await
     }
 
-    /// Newest first: one kind's own collection (`/v1/payments`), or with `None` every
-    /// kind (`/v1/transactions`). `None` status means any.
+    /// Newest first: one collection (`/v1/payments`, `/v1/instructions`), or with `None`
+    /// every kind (`/v1/transactions`). `None` status means any.
     pub async fn list_instructions(
         &self,
-        kind: Option<InstructionKind>,
+        collection: Option<Collection>,
         status: Option<InstructionStatus>,
         limit: i64,
     ) -> Result<Vec<Instruction>, BrokerError> {
         // The values are fixed lowercase names and a number, so no escaping is needed.
-        let collection = kind.map_or("transactions", InstructionKind::plural);
+        let collection = collection.map_or("transactions", Collection::path);
         let mut path = format!("/v1/{collection}?limit={limit}");
         if let Some(s) = status {
             path.push_str(&format!("&status={s}"));
@@ -262,28 +261,30 @@ impl BrokerClient {
         self.send(self.http.get(self.url(&path))).await
     }
 
-    /// One instruction of `kind`: one of another kind is [`BrokerError::NotFound`].
+    /// One instruction in `collection`: one of another kind is [`BrokerError::NotFound`].
     pub async fn get_instruction(
         &self,
-        kind: InstructionKind,
+        collection: Collection,
         id: i64,
     ) -> Result<Instruction, BrokerError> {
         self.send(
             self.http
-                .get(self.url(&format!("/v1/{}/{id}", kind.plural()))),
+                .get(self.url(&format!("/v1/{}/{id}", collection.path()))),
         )
         .await
     }
 
-    /// Send `new` to its kind's path (`POST /v1/payments`, …).
+    /// Create `new` in `collection` (`POST /v1/payments`, …): in `/v1/instructions` the
+    /// Broker works out whether it's a payment or a transfer.
     pub async fn create_instruction(
         &self,
-        new: &NewInstruction,
+        collection: Collection,
+        new: &NewTransaction,
     ) -> Result<Instruction, BrokerError> {
         self.send(
             self.http
-                .post(self.url(&format!("/v1/{}", new.kind.plural())))
-                .json(&NewTransaction::from(new)),
+                .post(self.url(&format!("/v1/{}", collection.path())))
+                .json(new),
         )
         .await
     }
@@ -297,15 +298,15 @@ impl BrokerClient {
             .await
     }
 
-    /// Cancel a pending instruction of `kind`.
+    /// Cancel a pending instruction in `collection`.
     pub async fn cancel_instruction(
         &self,
-        kind: InstructionKind,
+        collection: Collection,
         id: i64,
     ) -> Result<Instruction, BrokerError> {
         self.send(
             self.http
-                .post(self.url(&format!("/v1/{}/{id}/cancel", kind.plural()))),
+                .post(self.url(&format!("/v1/{}/{id}/cancel", collection.path()))),
         )
         .await
     }
@@ -377,6 +378,68 @@ impl BrokerClient {
             self.http
                 .patch(self.url(&format!("/v1/{}/{id}", family.path())))
                 .json(&body),
+        )
+        .await
+    }
+
+    /// Give an account to someone else (admins only; the Broker checks).
+    pub async fn change_account_owner(
+        &self,
+        family: AccountFamily,
+        id: i64,
+        owner: &str,
+    ) -> Result<Account, BrokerError> {
+        let body = AccountOwnerChange {
+            owner: owner.to_string(),
+        };
+        self.send(
+            self.http
+                .put(self.url(&format!("/v1/{}/{id}/owner", family.path())))
+                .json(&body),
+        )
+        .await
+    }
+
+    /// Billers whose name contains `q` (at least two characters), up to 20, active ones
+    /// first. Without `q`, every biller (admins only; the Broker checks).
+    pub async fn search_billers(
+        &self,
+        q: Option<&str>,
+        status: Option<BillerStatus>,
+    ) -> Result<Vec<Biller>, BrokerError> {
+        let mut query: Vec<(&str, String)> = Vec::new();
+        if let Some(q) = q {
+            query.push(("q", q.to_string()));
+        }
+        if let Some(s) = status {
+            query.push(("status", s.to_string()));
+        }
+        self.send(self.http.get(self.url("/v1/billers")).query(&query))
+            .await
+    }
+
+    pub async fn get_biller(&self, id: i64) -> Result<Biller, BrokerError> {
+        self.send(self.http.get(self.url(&format!("/v1/billers/{id}"))))
+            .await
+    }
+
+    /// Add a biller to the directory: anyone may (paid by check); only an admin with
+    /// bank details.
+    pub async fn create_biller(&self, new: &NewBiller) -> Result<Biller, BrokerError> {
+        self.send(self.http.post(self.url("/v1/billers")).json(new))
+            .await
+    }
+
+    /// Correct a biller, give it bank details or retire it (admins only).
+    pub async fn change_biller(
+        &self,
+        id: i64,
+        change: &BillerChange,
+    ) -> Result<Biller, BrokerError> {
+        self.send(
+            self.http
+                .patch(self.url(&format!("/v1/billers/{id}")))
+                .json(change),
         )
         .await
     }

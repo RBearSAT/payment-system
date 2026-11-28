@@ -14,6 +14,7 @@ mod account_checks;
 mod accounts;
 mod audit;
 mod auth;
+mod billers;
 mod database;
 mod error;
 mod fx;
@@ -122,6 +123,18 @@ async fn main() -> anyhow::Result<()> {
         let password = env::var("BROKER_DB_PASSWORD").map_err(|_| {
             anyhow::anyhow!("BROKER_DB_PASSWORD must be set: the password for the broker role")
         })?;
+        // Who owns the accounts and instructions from before owners (see the owners
+        // migration): only needed when there are some.
+        let options = match env::var("EXISTING_DATA_OWNER") {
+            Ok(owner) if !owner.trim().is_empty() => {
+                let owner = owner.trim();
+                if !common::users::valid_name(owner) {
+                    anyhow::bail!("EXISTING_DATA_OWNER isn't a valid user name");
+                }
+                options.options([("payments.existing_owner", owner)])
+            }
+            _ => options,
+        };
         let admin = PgPoolOptions::new()
             .max_connections(1)
             .connect_with(options)
@@ -168,6 +181,13 @@ async fn main() -> anyhow::Result<()> {
         db_target: db_target.into(),
     };
 
+    // Development only: mock billers in an empty directory (see billers.rs).
+    if env::var("SEED_BILLERS").is_ok_and(|v| v.trim() == "true") {
+        billers::seed(&state)
+            .await
+            .map_err(|e| anyhow::anyhow!("seeding the billers failed: {e}"))?;
+    }
+
     let router = Router::new()
         .route("/health", get(|| async { "ok" }))
         .route("/health/db", get(health_db))
@@ -179,6 +199,7 @@ async fn main() -> anyhow::Result<()> {
         .merge(instructions::routes(state.clone()))
         .merge(fx::routes(state.clone()))
         .merge(accounts::routes(state.clone()))
+        .merge(billers::routes(state.clone()))
         .merge(summary::routes(state.clone()))
         .merge(audit::routes(state.clone()))
         .merge(settlement::routes(state.clone()))

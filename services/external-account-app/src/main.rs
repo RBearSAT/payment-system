@@ -1,6 +1,6 @@
 //! External accounts, under Money: the EXT- funding accounts (other US banks, foreign
-//! banks, cards issued elsewhere) and BIL- billers that the Bank's own accounts pay and
-//! are paid by. It talks only to the Payment Broker, never to the database. Its pages
+//! banks, cards issued elsewhere) that the Bank's own accounts pay and are paid by, the
+//! BIL- bills they pay, and the directory of billers those bills are with. It talks only to the Payment Broker, never to the database. Its pages
 //! are in `pages.rs` and `templates/`; the header, connectivity and error pages come
 //! from the shared shell in `common::webapp`.
 
@@ -17,6 +17,10 @@ static APP: AppInfo = AppInfo {
         NavLink {
             label: "Funding",
             href: "",
+        },
+        NavLink {
+            label: "Bills",
+            href: "/bills",
         },
         NavLink {
             label: "Billers",

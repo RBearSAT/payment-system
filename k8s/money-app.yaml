@@ -51,10 +51,8 @@ spec:
               valueFrom: { secretKeyRef: { name: identity-keys, key: SESSION_CHECK_TOKEN } }
             # Where the hub checks each app is up (inside the cluster, over HTTPS,
             # checked against BROKER_CA).
-            - name: PAYMENTS_INTERNAL_URL
-              value: https://payment-app:3000
-            - name: TRANSFERS_INTERNAL_URL
-              value: https://transfer-app:3000
+            - name: INSTRUCTIONS_INTERNAL_URL
+              value: https://instruction-app:3000
             - name: DISBURSEMENTS_INTERNAL_URL
               value: https://disbursement-app:3000
             - name: BILL_PAYMENTS_INTERNAL_URL

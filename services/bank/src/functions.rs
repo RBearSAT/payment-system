@@ -15,6 +15,7 @@
 //! description = "Payments, transfers and settlement."
 //! links = [{ label = "Payments", href = "/money/payments" }]
 //! old_hosts = ["money.localhost"]      # where it used to be: sent here (see PUBLIC_URL)
+//! old_prefixes = ["/money/payments"]   # paths it had before: a GET for one comes to its home
 //! ```
 //!
 //! A request goes to the function with the longest prefix that matches it whole
@@ -54,6 +55,10 @@ pub struct Function {
     /// Host names it had before the Bank: a request for one goes to its path here.
     #[serde(default)]
     pub old_hosts: Vec<String>,
+    /// Paths it had before (the apps it replaced): a GET for one, or anything under it,
+    /// goes to this function's home page. The paths under them were different.
+    #[serde(default)]
+    pub old_prefixes: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -146,6 +151,26 @@ impl Functions {
         })
     }
 
+    /// The function `path` moved to: it's under one of that function's old prefixes,
+    /// and no function owns a prefix as long that covers it (`/money` doesn't count
+    /// against `/money/payments`; a function at `/money/payments` itself would).
+    pub fn renamed_from(&self, path: &str) -> Option<&Function> {
+        let under = |prefix: &str| {
+            path == prefix
+                || path
+                    .strip_prefix(prefix)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        };
+        let (f, old) = self.all.iter().find_map(|f| {
+            f.old_prefixes
+                .iter()
+                .find(|o| under(o))
+                .map(|o| (f, o.len()))
+        })?;
+        let owned = self.owner(path).is_some_and(|o| o.prefix.len() >= old);
+        (!owned).then_some(f)
+    }
+
     /// The function that used to live at `host` (without its port), if any.
     pub fn moved_from(&self, host: &str) -> Option<&Function> {
         let host = host.rsplit_once(':').map_or(host, |(h, _)| h);
@@ -218,6 +243,61 @@ prefix = "/loans"
 url = "http://loans:3000"
 role = "admin"
 "#;
+
+    #[test]
+    fn old_paths_go_to_the_app_that_replaced_them() {
+        let f = Functions::parse(
+            r#"
+[[function]]
+name = "Money"
+prefix = "/money"
+url = "http://money-app:3000"
+
+[[function]]
+name = "Instructions"
+prefix = "/money/instructions"
+url = "http://instruction-app:3000"
+old_prefixes = ["/money/payments", "/money/transfers"]
+
+[[function]]
+name = "Bill payments"
+prefix = "/money/bill-payments"
+url = "http://bill-payment-app:3000"
+"#,
+        )
+        .unwrap();
+        let moved = |p| f.renamed_from(p).map(|f| f.prefix.as_str());
+        assert_eq!(moved("/money/payments"), Some("/money/instructions"));
+        assert_eq!(
+            moved("/money/transfers/transfers/3/status"),
+            Some("/money/instructions")
+        );
+        assert_eq!(moved("/money/paymentsx"), None);
+        assert_eq!(moved("/money/bill-payments"), None);
+        assert_eq!(moved("/money"), None);
+        let still = Functions::parse(
+            r#"
+[[function]]
+name = "Payments"
+prefix = "/money/payments"
+url = "http://payment-app:3000"
+
+[[function]]
+name = "Instructions"
+prefix = "/money/instructions"
+url = "http://instruction-app:3000"
+old_prefixes = ["/money/payments"]
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            still
+                .renamed_from("/money/payments")
+                .map(|f| f.name.as_str()),
+            None,
+            "while the old app is still listed, it keeps its path"
+        );
+    }
 
     #[test]
     fn longest_prefix_wins() {
@@ -300,7 +380,18 @@ role = "admin"
             include_str!("../functions.compose.toml"),
         ] {
             let f = Functions::parse(text).unwrap();
-            assert_eq!(f.owner("/money/payments/x").unwrap().name, "Payments");
+            assert_eq!(
+                f.owner("/money/instructions/x").unwrap().name,
+                "Instructions"
+            );
+            assert_eq!(
+                f.renamed_from("/money/payments/x").unwrap().name,
+                "Instructions"
+            );
+            assert_eq!(
+                f.moved_from("transfers.localhost").unwrap().prefix,
+                "/money/instructions"
+            );
             assert_eq!(f.moved_from("users.localhost").unwrap().prefix, "/identity");
             assert_eq!(f.cards(Role::User).len(), 3);
         }

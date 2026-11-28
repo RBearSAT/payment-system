@@ -7,6 +7,7 @@
 //! | SEPA | ISO 20022 `pain.001.001.09` credit transfers (XML) | [`sepa`] |
 //! | Card | Card batch (CSV) | [`card`] |
 //! | Wire | ISO 20022 `pain.001.001.09`, cross-border (XML) | [`wire`] |
+//! | Check | Check file (CSV): checks to print and mail | [`check`] |
 //!
 //! The builders get each party's number already opened ([`OpenedItem`]) and write
 //! straight into one [`Zeroizing`] buffer, so the plain text only exists in the
@@ -20,6 +21,7 @@
 
 pub mod bacs;
 pub mod card;
+pub mod check;
 pub mod nacha;
 pub mod sepa;
 pub mod wire;
@@ -104,7 +106,7 @@ pub fn own_account(rail: Rail, o: &Originator, currency: &str) -> Option<OpenedP
             format!("{}-{currency}", o.nostro_id),
             format!("the Bank's {currency} nostro"),
         ),
-        Rail::Book | Rail::Ach | Rail::Card => return None,
+        Rail::Book | Rail::Ach | Rail::Card | Rail::Check => return None,
     };
     Some(OpenedParty {
         party: SettlementParty {
@@ -118,6 +120,7 @@ pub fn own_account(rail: Rail, o: &Originator, currency: &str) -> Option<OpenedP
             number_sealed: String::new(),
             sealed_ref: String::new(),
             customer_number_sealed: None,
+            payee: None,
         },
         number: Sensitive::new(number),
         customer_number: None,
@@ -154,6 +157,7 @@ pub fn build(
         Rail::Sepa => sepa::build(batch_id, items, originator, now)?,
         Rail::Card => card::build(batch_id, items)?,
         Rail::Wire => wire::build(batch_id, items, originator, now)?,
+        Rail::Check => check::build(batch_id, items, now)?,
     };
     let extension = match rail {
         Rail::Book => "",
@@ -162,6 +166,7 @@ pub fn build(
         Rail::Sepa => "xml",
         Rail::Card => "csv",
         Rail::Wire => "xml",
+        Rail::Check => "csv",
     };
     Ok(File {
         name: format!(
@@ -299,6 +304,7 @@ pub(crate) mod test_data {
                 number_sealed: String::new(),
                 sealed_ref: account_ref.into(),
                 customer_number_sealed: None,
+                payee: None,
             },
             number: Sensitive::new(number),
             customer_number: None,
@@ -392,6 +398,8 @@ pub(crate) mod test_data {
                 batch_id: Some(7),
                 fx: None,
                 failure_reason: None,
+                submitted_by: "alice".into(),
+                paid_into: None,
                 created_at: now(),
                 updated_at: now(),
             },

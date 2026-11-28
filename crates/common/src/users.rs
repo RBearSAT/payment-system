@@ -25,23 +25,38 @@ tokio::task_local! {
     static SIGNED_IN: Acting;
 }
 
-/// Who a request is being handled for: their name, and the identity token Identity
-/// signed for them (for the Broker).
+/// Who a request is being handled for: their name, their role, and the identity token
+/// Identity signed for them (for the Broker).
 #[derive(Clone)]
 struct Acting {
     user: Arc<str>,
+    role: Role,
     token: Arc<str>,
 }
 
-/// Run `f` as `user`, with the identity token Identity signed for them: Broker calls made
-/// inside it carry the token, and the Broker takes the name from it.
-pub async fn act_as_verified<F: Future>(user: Arc<str>, token: Arc<str>, f: F) -> F::Output {
-    SIGNED_IN.scope(Acting { user, token }, f).await
+/// Run `f` as `user` (with `role`), with the identity token Identity signed for them:
+/// Broker calls made inside it carry the token, and the Broker takes the name and role
+/// from it. The role here only decides what a page offers; the Broker decides what's
+/// allowed.
+pub async fn act_as_verified<F: Future>(
+    user: Arc<str>,
+    role: Role,
+    token: Arc<str>,
+    f: F,
+) -> F::Output {
+    SIGNED_IN.scope(Acting { user, role, token }, f).await
 }
 
 /// Who is signed in for the current request, if anyone.
 pub fn acting_user() -> Option<Arc<str>> {
     SIGNED_IN.try_with(|a| Arc::clone(&a.user)).ok()
+}
+
+/// Whether the person signed in for the current request is an admin (false if no one is).
+pub fn acting_is_admin() -> bool {
+    SIGNED_IN
+        .try_with(|a| a.role == Role::Admin)
+        .unwrap_or(false)
 }
 
 /// Add who is signed in (if anyone) to a Broker call, for its audit log: the identity

@@ -6,19 +6,27 @@
 //! | POST   | `/v1/{family}`         | Open one (starts `active`); 409 if it's already open   |
 //! | GET    | `/v1/{family}`         | List that family, newest first; `?status=&limit=`      |
 //! | GET    | `/v1/{family}/{id}`    | Fetch one                                              |
-//! | PATCH  | `/v1/{family}/{id}`    | Change status: `{"status": "frozen"}` etc.             |
+//! | PATCH  | `/v1/{family}/{id}`    | Change status: `{"status": "frozen"}` etc. (admins)    |
+//! | PUT    | `/v1/{family}/{id}/owner` | Give it to someone else: `{"owner": "alice"}` (admins) |
 //! | GET    | `/v1/accounts`         | Every family, newest first; `?family=bank,external&status=&limit=` |
 //!
-//! Only the components may use these (`APP_TOKEN`; see `auth.rs`). There's deliberately
-//! no DELETE: accounts are closed, never removed.
+//! Only the components may use these (`APP_TOKEN`; see `auth.rs`), always for a signed-in
+//! person. Every account has an owner. A user sees only their own (anyone else's is 404)
+//! and opens accounts for themselves; an admin sees them all, may open one for someone
+//! else (`"owner"` in the body), and alone may freeze, close or reassign one. There's
+//! deliberately no DELETE: accounts are closed, never removed.
+//!
+//! An outside account or a bill is open at most once per owner; two people may each have
+//! the same one, and neither learns that the other does.
 //!
 //! - **ACC-** (`bank_accounts`): the Broker issues the number, under the Bank's routing
 //!   number (deposits) or card BIN (credit cards), and seals it. Nobody sends one.
 //! - **EXT-** (`external_accounts`): the only time a full outside number reaches the
 //!   Broker. It's validated, sealed to the Settlement app's public key (the Broker can't
 //!   open it again), masked, and fingerprinted to spot duplicates.
-//! - **BIL-** (`billing_accounts`): a biller, paid into an active EXT- US bank account;
-//!   the customer's number with the biller is sealed like an account number.
+//! - **BIL-** (`billing_accounts`): a bill, with a biller from the directory
+//!   (`billers.rs`), paid by ACH or check as the biller is; the customer's number with
+//!   the biller is sealed like an account number, and `name` is its nickname.
 //!
 //! Responses, logs and error messages only ever contain references and masked numbers.
 
@@ -35,9 +43,9 @@ use axum::{
 use chrono::{DateTime, Utc};
 use common::{
     accounts::{
-        self, Account, AccountDetails, AccountFamily, AccountKind, AccountStatus,
-        AccountStatusChange, NewBankAccount, NewBankAccountDetails, NewBillingAccount,
-        NewExternalAccount,
+        self, Account, AccountDetails, AccountFamily, AccountKind, AccountOwnerChange,
+        AccountStatus, AccountStatusChange, NewBankAccount, NewBankAccountDetails,
+        NewBillingAccount, NewExternalAccount,
     },
     bank_identity::BankIdentity,
     sensitive::Sensitive,
@@ -47,7 +55,7 @@ use sqlx::{AssertSqlSafe, PgConnection};
 
 use crate::{
     AppState, audit,
-    auth::{self, Actor},
+    auth::{self, Actor, Scope},
     error::AppError,
 };
 
@@ -60,8 +68,8 @@ const MAX_LIMIT: i64 = 200;
 /// always bound.
 pub const PUBLIC_COLUMNS: &str = "family, id, account_ref, name, currency, status, kind, \
     scheme, routing_number, account_type, sort_code, bic, country, card_brand, \
-    card_exp_month, card_exp_year, credit_limit_minor, linked_account, number_masked, \
-    created_at, updated_at";
+    card_exp_month, card_exp_year, credit_limit_minor, number_masked, \
+    created_at, updated_at, owner, biller_id, biller_name, paid_by";
 
 /// Each family's own table (constants, so they're safe to splice into SQL).
 pub fn table(family: AccountFamily) -> &'static str {
@@ -89,6 +97,10 @@ pub fn routes(state: AppState) -> Router<AppState> {
             .route(
                 &format!("{base}/{{id}}"),
                 get(fetch).patch(change_status).layer(Extension(family)),
+            )
+            .route(
+                &format!("{base}/{{id}}/owner"),
+                axum::routing::put(change_owner).layer(Extension(family)),
             );
     }
     router.route_layer(middleware::from_fn_with_state(state, auth::apps_only))
@@ -114,10 +126,13 @@ pub struct Row {
     pub card_exp_month: Option<i16>,
     pub card_exp_year: Option<i16>,
     pub credit_limit_minor: Option<i64>,
-    pub linked_account: Option<String>,
     pub number_masked: String,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    pub owner: String,
+    pub biller_id: Option<i64>,
+    pub biller_name: Option<String>,
+    pub paid_by: Option<String>,
 }
 
 /// Parse an optional stored TEXT value into its enum.
@@ -162,9 +177,12 @@ impl Row {
                 card_exp_month: month,
                 card_exp_year: year,
                 credit_limit_minor: self.credit_limit_minor,
-                linked_account: self.linked_account,
+                biller_id: self.biller_id,
+                biller_name: self.biller_name,
+                paid_by: parse_opt(self.paid_by)?,
                 number_masked: self.number_masked,
             },
+            owner: self.owner,
             created_at: self.created_at,
             updated_at: self.updated_at,
         })
@@ -202,20 +220,43 @@ fn seal(s: &AppState, account_ref: &str, number: &Sensitive) -> Result<Vec<u8>, 
         .map_err(|e| AppError::Internal(e.to_string()))
 }
 
-/// One account, from the directory (inside the caller's transaction, if any).
+/// One account, from the directory (inside the caller's transaction, if any). Someone
+/// else's, for a user, is as missing as one that doesn't exist (404).
 async fn load(
     conn: &mut PgConnection,
     family: AccountFamily,
     id: i64,
+    scope: &Scope,
 ) -> Result<Account, AppError> {
     sqlx::query_as::<_, Row>(AssertSqlSafe(format!(
-        "SELECT {PUBLIC_COLUMNS} FROM account_directory WHERE family = $1 AND id = $2"
+        "SELECT {PUBLIC_COLUMNS} FROM account_directory
+         WHERE family = $1 AND id = $2 AND ($3::text IS NULL OR owner = $3)"
     )))
     .bind(family.as_str())
     .bind(id)
+    .bind(scope.owner())
     .fetch_one(conn)
     .await?
     .into_account()
+}
+
+/// Who a new account is for: the person signed in, or (admins only) whoever the body
+/// names.
+fn new_owner(actor: &Actor, requested: Option<&str>) -> Result<String, AppError> {
+    let me = actor.user()?;
+    match requested.map(str::trim).filter(|o| !o.is_empty()) {
+        None => Ok(me.to_string()),
+        Some(o) if o == me => Ok(me.to_string()),
+        Some(o) => {
+            actor.require_admin("open an account for someone else")?;
+            if !common::users::valid_name(o) {
+                return Err(AppError::BadRequest(format!(
+                    "{o:?} isn't a valid user name"
+                )));
+            }
+            Ok(o.to_string())
+        }
+    }
 }
 
 /// Record the opening and log it; then the caller commits.
@@ -240,13 +281,12 @@ async fn create_bank(
     Extension(actor): Extension<Actor>,
     payload: Result<Json<NewBankAccount>, JsonRejection>,
 ) -> Result<(StatusCode, Json<Account>), AppError> {
-    actor.user()?;
     let new = account_body(
         payload,
         r#"{"name", "details": {"kind": "deposit" | "credit_card", …}}"#,
-    )?
-    .validate()
-    .map_err(AppError::BadRequest)?;
+    )?;
+    let owner = new_owner(&actor, new.owner.as_deref())?;
+    let new = new.validate().map_err(AppError::BadRequest)?;
     let bank: &BankIdentity = &s.bank;
 
     let mut tx = s.db.begin().await?;
@@ -283,8 +323,8 @@ async fn create_bank(
         let id: Option<i64> = sqlx::query_scalar(
             "INSERT INTO bank_accounts (account_ref, name, kind, routing_number, account_type,
                  credit_limit_minor, card_exp_month, card_exp_year, number_sealed, number_masked,
-                 fingerprint)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+                 fingerprint, owner)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
              ON CONFLICT (fingerprint) DO NOTHING
              RETURNING id",
         )
@@ -299,6 +339,7 @@ async fn create_bank(
         .bind(&sealed)
         .bind(number.masked())
         .bind(&fingerprint)
+        .bind(&owner)
         .fetch_optional(&mut *tx)
         .await?;
         if id.is_some() {
@@ -313,7 +354,7 @@ async fn create_bank(
             new.kind().label()
         )));
     };
-    let account = load(&mut tx, AccountFamily::Bank, id).await?;
+    let account = load(&mut tx, AccountFamily::Bank, id, &Scope::All).await?;
     opened(&mut tx, &actor, &account).await?;
     tx.commit().await?;
     tracing::info!(id, account_ref = %account.account_ref, kind = %account.kind, "bank account opened");
@@ -327,12 +368,17 @@ async fn create_external(
     Extension(actor): Extension<Actor>,
     payload: Result<Json<NewExternalAccount>, JsonRejection>,
 ) -> Result<(StatusCode, Json<Account>), AppError> {
-    actor.user()?;
     let new = account_body(payload, r#"{"name", "currency", "details": {"kind", …}}"#)?;
+    let owner = new_owner(&actor, new.owner.as_deref())?;
     let valid = new
         .validate(Utc::now().date_naive(), &s.bank)
         .map_err(AppError::BadRequest)?;
     let fingerprint = s.keys.fingerprints.fingerprint(&valid.identity);
+    // Someone at this Bank: the fingerprint their deposit account has, to pay it by book.
+    let book_fingerprint = valid
+        .book_identity
+        .as_ref()
+        .map(|i| s.keys.fingerprints.fingerprint(i));
 
     let mut tx = s.db.begin().await?;
     let account_ref = new_ref(&mut tx, AccountFamily::External).await?;
@@ -348,8 +394,9 @@ async fn create_external(
         "INSERT INTO external_accounts (account_ref, name, currency, kind, scheme,
              routing_number, account_type, sort_code, bic, country, card_brand,
              card_exp_month, card_exp_year, number_sealed, number_masked, fingerprint,
-             sealed_ref)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $1)
+             sealed_ref, owner, book_fingerprint)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $1, $17,
+                 $18)
          RETURNING id",
     )
     .bind(&account_ref)
@@ -368,6 +415,8 @@ async fn create_external(
     .bind(&sealed)
     .bind(&d.number_masked)
     .bind(&fingerprint)
+    .bind(&owner)
+    .bind(&book_fingerprint)
     .fetch_one(&mut *tx)
     .await;
     let id = match id {
@@ -379,28 +428,33 @@ async fn create_external(
             } else {
                 "this bank account"
             };
-            return Err(already_open(&s, AccountFamily::External, &fingerprint, what).await);
+            return Err(
+                already_open(&s, AccountFamily::External, &owner, &fingerprint, what).await,
+            );
         }
         Err(e) => return Err(e.into()),
     };
-    let account = load(&mut tx, AccountFamily::External, id).await?;
+    let account = load(&mut tx, AccountFamily::External, id, &Scope::All).await?;
     opened(&mut tx, &actor, &account).await?;
     tx.commit().await?;
     tracing::info!(id, account_ref = %account.account_ref, kind = %account.kind, "external account opened");
     Ok((StatusCode::CREATED, Json(account)))
 }
 
-/// Same fingerprint as an open account: say which one, never the number.
+/// Same fingerprint as one of the owner's open accounts: say which one, never the number.
+/// (Only the owner's own: other people's are never mentioned.)
 async fn already_open(
     s: &AppState,
     family: AccountFamily,
+    owner: &str,
     fingerprint: &[u8],
     what: &str,
 ) -> AppError {
     let existing: Result<Option<String>, _> = sqlx::query_scalar(AssertSqlSafe(format!(
-        "SELECT account_ref FROM {} WHERE fingerprint = $1 AND status <> 'closed'",
+        "SELECT account_ref FROM {} WHERE owner = $1 AND fingerprint = $2 AND status <> 'closed'",
         table(family)
     )))
+    .bind(owner)
     .bind(fingerprint)
     .fetch_optional(&s.db)
     .await;
@@ -418,66 +472,60 @@ async fn create_billing(
     Extension(actor): Extension<Actor>,
     payload: Result<Json<NewBillingAccount>, JsonRejection>,
 ) -> Result<(StatusCode, Json<Account>), AppError> {
-    actor.user()?;
-    let new = account_body(payload, r#"{"name", "linked_account", "customer_number"}"#)?
-        .validate()
-        .map_err(AppError::BadRequest)?;
+    let new = account_body(payload, r#"{"biller_id", "customer_number", "nickname"}"#)?;
+    let owner = new_owner(&actor, new.owner.as_deref())?;
+    let new = new.validate().map_err(AppError::BadRequest)?;
     let fingerprint = s.keys.fingerprints.fingerprint(&new.identity);
 
     let mut tx = s.db.begin().await?;
-    // The biller's bank account: locked so it can't be frozen or closed meanwhile.
-    let linked: Option<(String, String)> = sqlx::query_as(
-        "SELECT kind, status FROM external_accounts WHERE account_ref = $1 FOR SHARE",
+    // The biller, from the directory: locked so it can't be retired meanwhile. A retired
+    // one is as missing as one that doesn't exist.
+    let biller: Option<String> = sqlx::query_scalar(
+        "SELECT name FROM billers WHERE id = $1 AND status = 'active' FOR SHARE",
     )
-    .bind(&new.linked_account)
+    .bind(new.biller_id)
     .fetch_optional(&mut *tx)
     .await?;
-    match linked {
-        None => {
-            return Err(AppError::BadRequest(format!(
-                "bank account {} doesn't exist",
-                new.linked_account
-            )));
-        }
-        Some((kind, _)) if kind != AccountKind::UsBank.as_str() => {
-            return Err(AppError::BadRequest(format!(
-                "a biller is paid by ACH: {} must be a US bank account",
-                new.linked_account
-            )));
-        }
-        Some((_, status)) if status != AccountStatus::Active.as_str() => {
-            return Err(AppError::BadRequest(format!(
-                "bank account {} is {status}",
-                new.linked_account
-            )));
-        }
-        Some(_) => {}
-    }
+    let Some(biller) = biller else {
+        return Err(AppError::BadRequest(format!(
+            "biller {} isn't in the directory: search for it, or add it",
+            new.biller_id
+        )));
+    };
+    let name = new.nickname.clone().unwrap_or(biller);
     let account_ref = new_ref(&mut tx, AccountFamily::Billing).await?;
     let sealed = seal(&s, &account_ref, &new.number)?;
     let id = sqlx::query_scalar::<_, i64>(
-        "INSERT INTO billing_accounts (account_ref, name, linked_account, number_sealed,
-             number_masked, fingerprint)
-         VALUES ($1, $2, $3, $4, $5, $6)
+        "INSERT INTO billing_accounts (account_ref, name, biller_id, number_sealed,
+             number_masked, fingerprint, owner)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)
          RETURNING id",
     )
     .bind(&account_ref)
-    .bind(&new.name)
-    .bind(&new.linked_account)
+    .bind(&name)
+    .bind(new.biller_id)
     .bind(&sealed)
     .bind(&new.number_masked)
     .bind(&fingerprint)
+    .bind(&owner)
     .fetch_one(&mut *tx)
     .await;
     let id = match id {
         Ok(id) => id,
         Err(sqlx::Error::Database(ref db)) if db.is_unique_violation() => {
             drop(tx);
-            return Err(already_open(&s, AccountFamily::Billing, &fingerprint, "this bill").await);
+            return Err(already_open(
+                &s,
+                AccountFamily::Billing,
+                &owner,
+                &fingerprint,
+                "this bill",
+            )
+            .await);
         }
         Err(e) => return Err(e.into()),
     };
-    let account = load(&mut tx, AccountFamily::Billing, id).await?;
+    let account = load(&mut tx, AccountFamily::Billing, id, &Scope::All).await?;
     opened(&mut tx, &actor, &account).await?;
     tx.commit().await?;
     tracing::info!(id, account_ref = %account.account_ref, "billing account added");
@@ -504,6 +552,7 @@ struct ListAllParams {
 
 async fn query_list(
     s: &AppState,
+    scope: &Scope,
     families: Option<Vec<&'static str>>,
     status: Option<AccountStatus>,
     limit: Option<i64>,
@@ -518,12 +567,14 @@ async fn query_list(
         "SELECT {PUBLIC_COLUMNS} FROM account_directory
          WHERE ($1::text[] IS NULL OR family = ANY($1))
            AND ($2::text IS NULL OR status = $2)
+           AND ($4::text IS NULL OR owner = $4)
          ORDER BY created_at DESC, account_ref DESC
          LIMIT $3"
     )))
     .bind(families)
     .bind(status.map(AccountStatus::as_str))
     .bind(limit)
+    .bind(scope.owner())
     .fetch_all(&s.db)
     .await?;
     let accounts = rows
@@ -536,16 +587,20 @@ async fn query_list(
 async fn list_family(
     State(s): State<AppState>,
     Extension(family): Extension<AccountFamily>,
+    Extension(actor): Extension<Actor>,
     params: Result<Query<ListParams>, QueryRejection>,
 ) -> Result<Json<Vec<Account>>, AppError> {
+    let scope = actor.scope()?;
     let Query(p) = params.map_err(|e| AppError::BadRequest(e.body_text()))?;
-    query_list(&s, Some(vec![family.as_str()]), p.status, p.limit).await
+    query_list(&s, &scope, Some(vec![family.as_str()]), p.status, p.limit).await
 }
 
 async fn list_all(
     State(s): State<AppState>,
+    Extension(actor): Extension<Actor>,
     params: Result<Query<ListAllParams>, QueryRejection>,
 ) -> Result<Json<Vec<Account>>, AppError> {
+    let scope = actor.scope()?;
     let Query(p) = params.map_err(|e| AppError::BadRequest(e.body_text()))?;
     let families = match p.family.as_deref() {
         None | Some("") => None,
@@ -556,16 +611,18 @@ async fn list_all(
                 .map_err(AppError::BadRequest)?,
         ),
     };
-    query_list(&s, families, p.status, p.limit).await
+    query_list(&s, &scope, families, p.status, p.limit).await
 }
 
 async fn fetch(
     State(s): State<AppState>,
     Extension(family): Extension<AccountFamily>,
+    Extension(actor): Extension<Actor>,
     Path(id): Path<i64>,
 ) -> Result<Json<Account>, AppError> {
+    let scope = actor.scope()?;
     let mut conn = s.db.acquire().await?;
-    Ok(Json(load(&mut conn, family, id).await?))
+    Ok(Json(load(&mut conn, family, id, &scope).await?))
 }
 
 /// Change an account's status if the lifecycle allows it. The update only applies when the
@@ -578,8 +635,8 @@ async fn change_status(
     Path(id): Path<i64>,
     payload: Result<Json<AccountStatusChange>, JsonRejection>,
 ) -> Result<Json<Account>, AppError> {
+    actor.require_admin("freeze, unfreeze or close accounts")?;
     let Json(change) = payload.map_err(|e| AppError::BadRequest(e.body_text()))?;
-    actor.user()?;
     let next = change.status;
     let from: Vec<&str> = AccountStatus::allowed_from(next)
         .into_iter()
@@ -611,7 +668,7 @@ async fn change_status(
                 &format!("now {next}"),
             )
             .await?;
-            let account = load(&mut tx, family, id).await?;
+            let account = load(&mut tx, family, id, &Scope::All).await?;
             tx.commit().await?;
             tracing::info!(id, account_ref = %account.account_ref, status = %next, "account status changed");
             Ok(Json(account))
@@ -631,4 +688,69 @@ async fn change_status(
             }))
         }
     }
+}
+
+/// `PUT /v1/{family}/{id}/owner`: an admin gives the account to someone else. It keeps
+/// its number, status and history; instructions already made keep who submitted them.
+/// 409 if the new owner already has the same outside account or bill open.
+async fn change_owner(
+    State(s): State<AppState>,
+    Extension(family): Extension<AccountFamily>,
+    Extension(actor): Extension<Actor>,
+    Path(id): Path<i64>,
+    payload: Result<Json<AccountOwnerChange>, JsonRejection>,
+) -> Result<Json<Account>, AppError> {
+    actor.require_admin("give an account to someone else")?;
+    let Json(change) = payload.map_err(|e| AppError::BadRequest(e.body_text()))?;
+    let owner = change.owner.trim();
+    if !common::users::valid_name(owner) {
+        return Err(AppError::BadRequest(format!(
+            "{owner:?} isn't a valid user name"
+        )));
+    }
+    let table = table(family);
+
+    let mut tx = s.db.begin().await?;
+    let before: Option<(String, String)> = sqlx::query_as(AssertSqlSafe(format!(
+        "SELECT account_ref, owner FROM {table} WHERE id = $1 FOR UPDATE"
+    )))
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((account_ref, previous)) = before else {
+        return Err(AppError::NotFound);
+    };
+    if previous == owner {
+        return Err(AppError::Conflict(format!(
+            "account {account_ref} already belongs to {owner}"
+        )));
+    }
+    let updated = sqlx::query(AssertSqlSafe(format!(
+        "UPDATE {table} SET owner = $1, updated_at = now() WHERE id = $2"
+    )))
+    .bind(owner)
+    .bind(id)
+    .execute(&mut *tx)
+    .await;
+    match updated {
+        Ok(_) => {}
+        Err(sqlx::Error::Database(ref db)) if db.is_unique_violation() => {
+            return Err(AppError::Conflict(format!(
+                "{owner} already has this account open, and can't have it twice"
+            )));
+        }
+        Err(e) => return Err(e.into()),
+    }
+    audit::record(
+        &mut tx,
+        &actor,
+        "account.owner",
+        &format!("account {account_ref}"),
+        &format!("from {previous} to {owner}"),
+    )
+    .await?;
+    let account = load(&mut tx, family, id, &Scope::All).await?;
+    tx.commit().await?;
+    tracing::info!(id, account_ref = %account.account_ref, owner, "account given to someone else");
+    Ok(Json(account))
 }

@@ -1,10 +1,12 @@
 //! `GET /summary`: headline numbers for the Money hub, counted in the database rather
-//! than by fetching every record. Web apps only (`APP_TOKEN`).
+//! than by fetching every record. Web apps only (`APP_TOKEN`). A user's numbers count
+//! only their own accounts and the instructions they may see; an admin's, everything.
 
-use axum::{Json, Router, extract::State, middleware, routing::get};
+use axum::{Extension, Json, Router, extract::State, middleware, routing::get};
 use common::broker::{AccountCount, CompletedVolume, InstructionCount, Summary};
+use sqlx::AssertSqlSafe;
 
-use crate::{AppState, auth, error::AppError};
+use crate::{AppState, auth, auth::Actor, error::AppError, instructions::visible_to};
 
 pub fn routes(state: AppState) -> Router<AppState> {
     Router::new()
@@ -12,10 +14,18 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route_layer(middleware::from_fn_with_state(state, auth::apps_only))
 }
 
-async fn summary(State(s): State<AppState>) -> Result<Json<Summary>, AppError> {
-    let instructions = sqlx::query_as::<_, (String, String, i64)>(
-        "SELECT kind, status, COUNT(*) FROM payment_instructions GROUP BY kind, status",
-    )
+async fn summary(
+    State(s): State<AppState>,
+    Extension(actor): Extension<Actor>,
+) -> Result<Json<Summary>, AppError> {
+    let scope = actor.scope()?;
+    let owner = scope.owner();
+    let instructions = sqlx::query_as::<_, (String, String, i64)>(AssertSqlSafe(format!(
+        "SELECT kind, status, COUNT(*) FROM payment_instructions WHERE {}
+         GROUP BY kind, status",
+        visible_to(1)
+    )))
+    .bind(owner)
     .fetch_all(&s.db)
     .await?
     .into_iter()
@@ -29,11 +39,13 @@ async fn summary(State(s): State<AppState>) -> Result<Json<Summary>, AppError> {
     .collect::<Result<_, AppError>>()?;
 
     // SUM of BIGINT is NUMERIC in Postgres; cast back (amounts are capped well below the limit).
-    let completed_volumes = sqlx::query_as::<_, (String, String, i64)>(
+    let completed_volumes = sqlx::query_as::<_, (String, String, i64)>(AssertSqlSafe(format!(
         "SELECT kind, currency, SUM(amount_minor)::bigint FROM payment_instructions
-         WHERE status = 'completed'
+         WHERE status = 'completed' AND {}
          GROUP BY kind, currency",
-    )
+        visible_to(1)
+    )))
+    .bind(owner)
     .fetch_all(&s.db)
     .await?
     .into_iter()
@@ -47,8 +59,11 @@ async fn summary(State(s): State<AppState>) -> Result<Json<Summary>, AppError> {
     .collect::<Result<_, AppError>>()?;
 
     let accounts = sqlx::query_as::<_, (String, String, i64)>(
-        "SELECT family, status, COUNT(*) FROM account_directory GROUP BY family, status",
+        "SELECT family, status, COUNT(*) FROM account_directory
+         WHERE $1::text IS NULL OR owner = $1
+         GROUP BY family, status",
     )
+    .bind(owner)
     .fetch_all(&s.db)
     .await?
     .into_iter()

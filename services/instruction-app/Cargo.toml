@@ -1,6 +1,6 @@
 [package]
-name = "transfer-app"
-description = "Transfers web app."
+name = "instruction-app"
+description = "Instructions web app: payments and transfers."
 version.workspace = true
 edition.workspace = true
 publish.workspace = true

@@ -3,6 +3,7 @@
 //! - [`server`]: logging, ports, security headers and graceful shutdown for every service.
 //! - [`accounts`]: accounts (US, UK and EU bank accounts and cards) and their rules.
 //! - [`account_rules`]: checks for routing numbers, sort codes, IBANs, BICs and cards.
+//! - [`billers`]: the biller directory, and how each biller is paid (check or ACH).
 //! - [`broker`]: the types the Broker returns and a typed client the web apps use to call it.
 //! - [`instructions`]: payment instructions (payments, transfers, disbursements) and their rules.
 //! - [`instruction_pages`]: ready-made list / create / status pages for one instruction kind.
@@ -49,6 +50,7 @@ macro_rules! string_enum {
 pub mod account_rules;
 pub mod accounts;
 pub mod bank_identity;
+pub mod billers;
 pub mod broker;
 pub mod correspondent;
 pub mod fx;

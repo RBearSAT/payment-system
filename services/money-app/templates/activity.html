@@ -5,9 +5,9 @@
 {% block content %}
 <h1>Activity</h1>
 <p class="muted">
-  Every change, who made it and when, newest first ({{ rows.len() }} shown). Entries can be
+  {% if admin %}Every change{% else %}Every change you made{% endif %}, who made it and when, newest first ({{ rows.len() }} shown). Entries can be
   added but never changed or removed.
-  {% if let Some(a) = actor %}Only <strong>{{ a }}</strong>'s changes: <a href="{{ app.base }}/activity">show everyone's</a>.{% endif %}
+  {% if admin %}{% if let Some(a) = actor %}Only <strong>{{ a }}</strong>'s changes: <a href="{{ app.base }}/activity">show everyone's</a>.{% endif %}{% endif %}
 </p>
 
 <section class="card flush">

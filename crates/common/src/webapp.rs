@@ -267,6 +267,7 @@ async fn require_session(State(ctx): State<AppContext>, request: Request, next: 
     let span = tracing::info_span!("signed_in", user = %who.user);
     users::act_as_verified(
         who.user.into(),
+        who.role,
         who.token.into(),
         next.run(request).instrument(span),
     )

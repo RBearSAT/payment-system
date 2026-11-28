@@ -4,7 +4,7 @@
 
 use common::{
     instruction_pages::{self, InstructionPages},
-    instructions::InstructionKind,
+    instructions::{Collection, InstructionKind},
     webapp::{self, AppInfo, NavLink},
 };
 
@@ -22,7 +22,7 @@ static APP: AppInfo = AppInfo {
 };
 
 static PAGES: InstructionPages = InstructionPages {
-    kind: InstructionKind::Disbursement,
+    collection: Collection::Of(InstructionKind::Disbursement),
     slug: "disbursements",
     noun: "Disbursement",
     plural: "Disbursements",

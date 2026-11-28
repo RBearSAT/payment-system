@@ -15,6 +15,12 @@
 //! token, so a component can't act for anyone but who is signed in to it, and Identity has
 //! already checked they're active. Nothing else names a person: the Broker keeps no users
 //! of its own, and the old `X-Acting-User` header is refused (400).
+//!
+//! The token also carries the person's role, which decides what they see ([`Scope`]): an
+//! admin sees and may act on everything; a user only their own accounts, and the
+//! instructions they submitted or that touch their accounts. A web app must name a person
+//! for every account and instruction call, reads included. The Settlement app works for
+//! the Bank as a whole and sees everything.
 
 use std::sync::Arc;
 
@@ -26,6 +32,7 @@ use axum::{
 use common::{
     identity_token,
     server::{bearer_token, secrets_match},
+    users::Role,
 };
 
 use crate::{AppState, Keys, error::AppError};
@@ -90,6 +97,28 @@ impl Caller {
 pub struct Actor {
     pub caller: Caller,
     user: Option<Arc<str>>,
+    /// The person's role, from Identity's token (None for a service).
+    role: Option<Role>,
+}
+
+/// What a request may see and act on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Scope {
+    /// Everything: an admin, or the Settlement app.
+    All,
+    /// Only what belongs to this person: their own accounts, and the instructions they
+    /// submitted or that touch their accounts.
+    Own(Arc<str>),
+}
+
+impl Scope {
+    /// The person to filter by, as a bound SQL parameter: NULL means everything.
+    pub fn owner(&self) -> Option<&str> {
+        match self {
+            Self::All => None,
+            Self::Own(user) => Some(user),
+        }
+    }
 }
 
 impl Actor {
@@ -100,6 +129,39 @@ impl Actor {
         Self {
             caller,
             user: Some(name.into()),
+            role: None,
+        }
+    }
+
+    /// Whether the person is an admin.
+    pub fn is_admin(&self) -> bool {
+        self.role == Some(Role::Admin)
+    }
+
+    /// What this request may see: the Settlement app and admins everything, a user their
+    /// own. A web app must name the person (400 without one), even to read.
+    pub fn scope(&self) -> Result<Scope, AppError> {
+        match self.caller {
+            Caller::Settlement => Ok(Scope::All),
+            Caller::App => {
+                let user = self.user()?;
+                Ok(if self.is_admin() {
+                    Scope::All
+                } else {
+                    Scope::Own(user.into())
+                })
+            }
+        }
+    }
+
+    /// 403 unless the person is an admin; `what` finishes "only admins may ...".
+    pub fn require_admin(&self, what: &str) -> Result<(), AppError> {
+        self.user()?;
+        if self.is_admin() {
+            Ok(())
+        } else {
+            tracing::warn!("refused: only admins may {what}");
+            Err(AppError::Forbidden(format!("only admins may {what}")))
         }
     }
 
@@ -166,8 +228,8 @@ async fn with_actor(
         )));
     }
     // Only Identity's word names a person.
-    let user = match request.headers().get(identity_token::HEADER) {
-        None => None,
+    let (user, role) = match request.headers().get(identity_token::HEADER) {
+        None => (None, None),
         Some(token) => {
             let who = token
                 .to_str()
@@ -177,10 +239,10 @@ async fn with_actor(
                     tracing::warn!(path = %request.uri().path(), "identity token refused: {e}");
                     AppError::Unauthorized
                 })?;
-            Some(Arc::from(who.user.as_str()))
+            (Some(Arc::from(who.user.as_str())), Some(who.role))
         }
     };
-    let actor = Actor { caller, user };
+    let actor = Actor { caller, user, role };
     request.extensions_mut().insert(caller);
     let span = tracing::info_span!("actor", user = actor.user.as_deref().unwrap_or("-"));
     request.extensions_mut().insert(actor);
@@ -232,13 +294,38 @@ mod tests {
         let nobody = Actor {
             caller: Caller::App,
             user: None,
+            role: None,
         };
         assert!(matches!(nobody.user(), Err(AppError::BadRequest(_))));
+        assert!(matches!(nobody.scope(), Err(AppError::BadRequest(_))));
         let alice = Actor {
             caller: Caller::App,
             user: Some("alice".into()),
+            role: Some(Role::User),
         };
         assert!(matches!(alice.user(), Ok("alice")));
+    }
+
+    #[test]
+    fn scopes() {
+        let person = |role| Actor {
+            caller: Caller::App,
+            user: Some("alice".into()),
+            role: Some(role),
+        };
+        assert!(matches!(person(Role::User).scope(), Ok(Scope::Own(u)) if &*u == "alice"));
+        assert!(matches!(person(Role::Admin).scope(), Ok(Scope::All)));
+        assert!(person(Role::Admin).require_admin("x").is_ok());
+        assert!(matches!(
+            person(Role::User).require_admin("x"),
+            Err(AppError::Forbidden(_))
+        ));
+        let settlement = Actor {
+            caller: Caller::Settlement,
+            user: None,
+            role: None,
+        };
+        assert!(matches!(settlement.scope(), Ok(Scope::All)));
     }
 
     #[test]
