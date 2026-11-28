@@ -106,6 +106,15 @@ impl SettlementClient {
         .await
     }
 
+    /// One batch and its entries (numbers masked).
+    pub async fn batch(&self, id: i64) -> Result<common::settlement::BatchDetail, BrokerError> {
+        self.send(
+            self.http
+                .get(self.url(&format!("/settlement/batches/{id}"))),
+        )
+        .await
+    }
+
     pub async fn submitted(&self) -> Result<Vec<Instruction>, BrokerError> {
         self.send(
             self.http

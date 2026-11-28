@@ -2695,6 +2695,53 @@ def settlement_file_tests(R, I, outbox):
     check("... recorded there as cashed: completed", s == 303 and ins.get("status") == "completed",
           f"{s} {loc} {ins.get('status')}")
 
+    start("Settlement app: a batch's page")
+    s, js, text, _ = broker("GET", f"/settlement/batches/{ach_batch}", auth=True, user=None)
+    ids = [e["instruction"]["id"] for e in js.get("entries", [])] if s == 200 else []
+    check("the Broker gives the Settlement app one batch with its entries, by id",
+          s == 200 and js["batch"]["id"] == ach_batch and js["batch"]["file_name"] and ids == sorted(ids)
+          and len(ids) == js["batch"]["instruction_count"], f"{s} {text[:200]}")
+    check("... each party named and masked, nothing sealed", s == 200 and all(
+        e["debtor"].startswith(e["instruction"]["debtor_account"]) and " · " in e["creditor"]
+        for e in js["entries"]) and "sealed" not in text and not any(n in text for n in PLAIN), text[:200])
+    s, _, _, _ = broker("GET", f"/settlement/batches/{ach_batch}")
+    check("... and only to it: a web app's token is refused", s in (401, 403), str(s))
+    s, _, _, _ = broker("GET", "/settlement/batches/999999", auth=True, user=None)
+    check("... a batch that isn't there is 404", s == 404, str(s))
+    s, _, page, _ = req(P["settlement"], "GET", "/")
+    check("the overview links each batch to its page",
+          f'href="/money/settlement/batches/{ach_batch}"' in page, str(s))
+    s, _, page, _ = req(P["settlement"], "GET", f"/batches/{ach_batch}")
+    check("the batch page: its rail, file and hash, and every entry, masked",
+          s == 200 and f"Batch #{ach_batch}" in page and js["batch"]["file_name"] in page
+          and js["batch"]["file_sha256"] in page and all(f">{i}</td>" in page for i in ids)
+          and not any(n in page for n in PLAIN), str(s))
+    s, _, page, _ = req(P["instructions"], "GET", "/")
+    check("an admin's Funds Transfer list links each filed one to its batch",
+          s == 200 and re.search(r'href="/money/settlement/batches/\d+">batch #\d+</a>', page), str(s))
+    s, _, page, _ = req(P["instructions"], "GET", "/", headers={"authorization": BOB_AUTH})
+    check("... a user's doesn't", s == 200 and "/money/settlement/batches/" not in page, str(s))
+    s, _, _, _ = req(P["settlement"], "GET", "/batches/999999")
+    check("... one that isn't there is 404", s == 404, str(s))
+    s, chk2, text, _ = instr("bill_payment", 2_025, "USD", R["Jane Doe"], chk["creditor_account"], "batch page")
+    s, q = write_file("check")
+    cb = int(q["written"]) if "written" in q else 0
+    s, _, page, _ = req(P["settlement"], "GET", f"/batches/{cb}")
+    check("a check batch's page offers to record each check's result there",
+          s == 200 and f'action="/money/settlement/results/{chk2["id"]}"' in page
+          and f'name="batch" value="{cb}"' in page, str(s))
+    s, _, _, loc = req(P["settlement"], "POST", f"/results/{chk2['id']}", form={"status": "failed", "batch": str(cb)})
+    check("... recording one goes back to the batch page", s == 303
+          and f"/money/settlement/batches/{cb}?recorded={chk2['id']}&to=failed" in loc, f"{s} {loc}")
+    s, _, page, _ = req(P["settlement"], "GET", f"/batches/{cb}?recorded={chk2['id']}&to=failed")
+    check("... which says so, and shows it failed", s == 200 and f"Instruction #{chk2['id']} is now failed." in page
+          and "status-failed" in page, str(s))
+    s, _, page, _ = req(P["settlement"], "GET", f"/batches/{cb}?recorded={chk2['id']}&to=completed")
+    check("... and doesn't repeat a status from the URL that isn't so", "is now completed" not in page)
+    s, _, page, _ = req(P["settlement"], "POST", f"/results/{chk2['id']}", form={"status": "completed", "batch": str(cb)})
+    check("... a second result is refused on the batch page (400)", s == 400 and f"Batch #{cb}" in page
+          and "notice error" in page, str(s))
+
     start("Settlement app: CSV formula injection")
     # The check file is the CSV one: a biller's name (anyone may add one) and the payer's
     # reference are free text in it.

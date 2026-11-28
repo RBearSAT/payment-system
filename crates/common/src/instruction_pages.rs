@@ -210,6 +210,8 @@ struct Row {
     can_cancel: bool,
     /// Submitted: the bank's answer is recorded in the Settlement app.
     awaiting_bank: bool,
+    /// Admins: the settlement batch it went in, for a link to its page.
+    batch: Option<i64>,
     /// Paid abroad: what it cost, at what rate ("for 100.84 USD at 148.7475").
     fx_note: Option<String>,
     /// Failed: why, when the bank said.
@@ -260,6 +262,7 @@ impl Row {
                     || crate::users::acting_user().is_some_and(|me| *me == *i.submitted_by)),
             submitted_by: i.submitted_by,
             awaiting_bank: i.status == InstructionStatus::Submitted,
+            batch: i.batch_id.filter(|_| crate::users::acting_is_admin()),
             fx_note: i.fx.as_ref().map(|f| {
                 let fee = if f.fee_minor > 0 {
                     format!(

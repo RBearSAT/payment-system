@@ -1,0 +1,71 @@
+{% extends "base.html" %}
+
+{% block title %}Batch #{{ batch.id }}{% endblock %}
+
+{% block content %}
+<p class="muted"><a href="{{ app.base }}">← Settlement</a></p>
+<h1>Batch #{{ batch.id }} <span class="status batch-{{ batch.status }}">{{ batch.status }}</span></h1>
+
+{% if let Some(n) = notice %}
+  <p class="notice{% if n.is_error %} error{% endif %}" role="status">{{ n.text }}</p>
+{% endif %}
+
+<section class="card">
+  <dl class="quote">
+    <dt>Rail</dt><dd>{{ batch.rail }}</dd>
+    <dt>Created (UTC)</dt><dd>{{ batch.created }}</dd>
+    <dt>Instructions</dt><dd>{{ batch.count }}</dd>
+    <dt>Total</dt><dd>{{ batch.totals }}</dd>
+    {% if !batch.file_name.is_empty() %}
+      <dt>File</dt><dd><code>{{ batch.file_name }}</code></dd>
+      <dt>SHA-256</dt><dd><code class="wrap">{{ batch.sha }}</code></dd>
+    {% endif %}
+    {% if !correspondent_file_id.is_empty() %}<dt>At the correspondent</dt><dd><code>{{ correspondent_file_id }}</code></dd>{% endif %}
+    {% if !batch.error.is_empty() %}<dt>Why it wasn't written</dt><dd class="error">{{ batch.error }}</dd>{% endif %}
+  </dl>
+  <p class="muted">The entries below are what the file holds, from the Bank's records: accounts are shown masked, as everywhere else, and the file itself is never opened here.</p>
+</section>
+
+<h2 class="hub-section">Entries</h2>
+<section class="card flush">
+  {% if entries.is_empty() %}
+    <p class="empty muted">{% if batch.error.is_empty() %}No entries.{% else %}None: the batch was released, and its instructions went back to pending.{% endif %}</p>
+  {% else %}
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>#</th><th>Kind</th><th>Reference</th><th>From</th><th>To</th><th class="num">Amount</th><th>Status</th><th><span class="sr-only">Bank result</span></th></tr>
+        </thead>
+        <tbody>
+          {% for e in entries %}
+            <tr>
+              <td class="muted">{{ e.id }}</td>
+              <td>{{ e.kind }}</td>
+              <td>{{ e.reference }}</td>
+              <td>{{ e.from }}</td>
+              <td>{{ e.to }}</td>
+              <td class="num nowrap"><strong>{{ e.amount }}</strong> {{ e.currency }}{% if !e.fx_note.is_empty() %}<br><span class="muted">{{ e.fx_note }}</span>{% endif %}</td>
+              <td><span class="status status-{{ e.status }}">{{ e.status }}</span>{% if !e.failure_reason.is_empty() %}<br><span class="muted">{{ e.failure_reason }}</span>{% endif %}</td>
+              <td class="row-actions">
+                {% if e.awaiting %}
+                  {% if can_record %}
+                    <form method="post" action="{{ app.base }}/results/{{ e.id }}">
+                      <input type="hidden" name="batch" value="{{ batch.id }}">
+                      <button name="status" value="completed" class="small" title="The bank confirmed it">Complete</button>
+                      <button name="status" value="failed" class="small secondary" title="The bank rejected it">Fail</button>
+                    </form>
+                  {% else if abroad %}
+                    <span class="muted">Reported by the correspondent</span>
+                  {% else %}
+                    <span class="muted">File not written yet</span>
+                  {% endif %}
+                {% endif %}
+              </td>
+            </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  {% endif %}
+</section>
+{% endblock %}
