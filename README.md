@@ -455,8 +455,10 @@ change or delete one. Each ACC- account comes back with `balance_minor` and `hel
   so two at once can't both spend the same money.
 - **Cards.** A card's balance is negative while something is owed on it. An admin posts
   its purchases, up to its credit limit; a bill payment can't pay more than is owed.
-- **Opening balances.** When the ledger arrived, each deposit that wasn't closed opened
-  with 10,000.00 USD (logged as `ledger.opening`). A new deposit opens at 0.00: it's
+- **Opening balances are demo money.** When the ledger arrived, each deposit that wasn't
+  closed was given 10,000.00 USD, invented so the demo had something to spend (logged as
+  `ledger.opening`, against `GL:opening`). Statements show it as "Demo opening balance
+  (not real money)", and the Bank's home page says so. A new deposit opens at 0.00: it's
   funded by incoming payments or an admin's cash deposit.
 - **Payments abroad** are booked at the correspondent's rate when they complete: the
   deposit pays the quoted dollars, `GL:fx-conversion` buys the currency (dollars in, the

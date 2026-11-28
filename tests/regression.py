@@ -3931,6 +3931,8 @@ def bank_tests():
     check("... each one up", page.count("hub-health ok") == 5, str(page.count("hub-health ok")))
     check("... with Money's numbers, from Money itself", "Awaiting a file" in page and "At the bank" in page)
     check("... and Account Management's", re.search(r"Active</dt><dd>\d+<", page) is not None)
+    check("... and it says the Bank is a mock, and where the opening 10,000.00 USD came from",
+          "This Bank is a mock: no real money moves" in page and "10,000.00 USD of demo money" in page)
     for path, owner in (("/money", "Money"), ("/money/transfers", "Funds Transfer"),
                         ("/money/disbursements", "Disbursements"), ("/money/bill-payments", "Bill Payment"),
                         ("/money/bill-payments/bills", "Bill Payment"), ("/money/bill-payments/billers", "Bill Payment"),

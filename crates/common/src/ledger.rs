@@ -50,12 +50,50 @@ impl StatementLine {
     /// What moved the money, in words.
     pub fn describe(&self) -> String {
         match (self.kind.as_str(), self.instruction_id) {
-            ("opening", _) => "Opening balance".into(),
+            // Made up when the ledger began, so the demo had money to spend.
+            ("opening", _) => "Demo opening balance (not real money)".into(),
             ("cash_deposit", _) if self.memo.is_empty() => "Cash deposit".into(),
             ("cash_deposit", _) => format!("Cash deposit: {}", self.memo),
             ("card_charge", _) => format!("Purchase: {}", self.memo),
             (_, Some(id)) => format!("Instruction #{id}"),
             (k, None) => k.to_string(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn line(kind: &str, memo: &str, instruction_id: Option<i64>) -> StatementLine {
+        StatementLine {
+            entry_id: 1,
+            at: chrono::Utc::now(),
+            kind: kind.into(),
+            instruction_id,
+            memo: memo.into(),
+            currency: "USD".into(),
+            amount_minor: 1,
+            balance_after_minor: 1,
+        }
+    }
+
+    #[test]
+    fn describes_each_kind() {
+        // The opening balances were invented for the demo, and say so.
+        assert_eq!(
+            line("opening", "opening balance for ACC-00000001", None).describe(),
+            "Demo opening balance (not real money)"
+        );
+        assert_eq!(line("cash_deposit", "", None).describe(), "Cash deposit");
+        assert_eq!(
+            line("cash_deposit", "till", None).describe(),
+            "Cash deposit: till"
+        );
+        assert_eq!(
+            line("card_charge", "Shop", None).describe(),
+            "Purchase: Shop"
+        );
+        assert_eq!(line("settled", "", Some(7)).describe(), "Instruction #7");
     }
 }
