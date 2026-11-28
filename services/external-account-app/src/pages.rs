@@ -41,11 +41,11 @@ use common::{
         Account, AccountFamily, AccountKind, AccountStatus, ForeignScheme, NewAccountDetails,
         NewBillingAccount, NewExternalAccount, UsAccountType, WIRE_CURRENCIES,
     },
+    bank_identity::BankIdentity,
     billers::{
         Biller, BillerCategory, BillerChange, BillerStatus, MailingAddress, NewBiller,
         NewBillerBank, PaidBy,
     },
-    bank_identity::BankIdentity,
     broker::BrokerError,
     sensitive::Sensitive,
     webapp::{AppContext, AppInfo, Notice, PageError, Tab, capitalize, render},
@@ -361,7 +361,12 @@ struct ListQuery {
 }
 
 fn done_from(q: &ListQuery) -> Option<Done> {
-    match (q.opened, q.changed, q.to.as_deref().map(str::parse), q.given) {
+    match (
+        q.opened,
+        q.changed,
+        q.to.as_deref().map(str::parse),
+        q.given,
+    ) {
         (Some(id), _, _, _) => Some(Done::Opened(id)),
         (_, Some(id), Some(Ok(status)), _) => Some(Done::Changed(id, status)),
         (_, _, _, Some(id)) => Some(Done::GivenTo(id)),
@@ -838,7 +843,14 @@ async fn list_bills(
                 Ok(r) => (r, None),
                 Err(why) => (Vec::new(), Some(why)),
             };
-            (AddBill::Search { q: text.to_string(), results, error }, true)
+            (
+                AddBill::Search {
+                    q: text.to_string(),
+                    results,
+                    error,
+                },
+                true,
+            )
         }
         _ => (
             AddBill::Search {
@@ -849,7 +861,17 @@ async fn list_bills(
             false,
         ),
     };
-    bills_page(&ctx, filter, done, None, add, BillValues::default(), None, open).await
+    bills_page(
+        &ctx,
+        filter,
+        done,
+        None,
+        add,
+        BillValues::default(),
+        None,
+        open,
+    )
+    .await
 }
 
 async fn create_bill(
@@ -893,7 +915,17 @@ async fn bill_again(
             error: None,
         },
     };
-    bills_page(ctx, None, None, None, add, values, Some(capitalize(&msg)), true).await
+    bills_page(
+        ctx,
+        None,
+        None,
+        None,
+        add,
+        values,
+        Some(capitalize(&msg)),
+        true,
+    )
+    .await
 }
 
 async fn change_bill_status(
@@ -1104,7 +1136,8 @@ async fn directory_page(
         ),
         None => (Vec::new(), None),
     };
-    let error = form_error.is_some() || search_error.is_some()
+    let error = form_error.is_some()
+        || search_error.is_some()
         || notice.as_ref().is_some_and(|n| n.is_error);
     let page = render(DirectoryPage {
         app: ctx.app,
@@ -1121,7 +1154,11 @@ async fn directory_page(
         account_types: &UsAccountType::ALL,
         admin,
     })?;
-    let code = if error { StatusCode::BAD_REQUEST } else { StatusCode::OK };
+    let code = if error {
+        StatusCode::BAD_REQUEST
+    } else {
+        StatusCode::OK
+    };
     Ok((code, page).into_response())
 }
 
@@ -1148,13 +1185,26 @@ async fn directory(
                 "{} saved: paid {}{}.",
                 b.name,
                 b.paid_by.label(),
-                if b.status == BillerStatus::Retired { ", retired" } else { "" }
+                if b.status == BillerStatus::Retired {
+                    ", retired"
+                } else {
+                    ""
+                }
             ))),
             Err(_) => None,
         },
         _ => None,
     };
-    directory_page(&ctx, q.q.as_deref(), status, notice, BillerValues::default(), None, false).await
+    directory_page(
+        &ctx,
+        q.q.as_deref(),
+        status,
+        notice,
+        BillerValues::default(),
+        None,
+        false,
+    )
+    .await
 }
 
 async fn create_directory_biller(
@@ -1164,9 +1214,7 @@ async fn create_directory_biller(
     let values = BillerValues::from(&form);
     let again = |msg: String| {
         let ctx = ctx.clone();
-        async move {
-            directory_page(&ctx, None, None, None, values, Some(capitalize(&msg)), true).await
-        }
+        async move { directory_page(&ctx, None, None, None, values, Some(capitalize(&msg)), true).await }
     };
     let category = match form.category.parse() {
         Ok(c) => c,
@@ -1201,7 +1249,16 @@ async fn change_directory_biller(
         let ctx = ctx.clone();
         async move {
             let notice = Some(Notice::error(format!("Biller {id}: {}", capitalize(&msg))));
-            directory_page(&ctx, None, None, notice, BillerValues::default(), None, false).await
+            directory_page(
+                &ctx,
+                None,
+                None,
+                notice,
+                BillerValues::default(),
+                None,
+                false,
+            )
+            .await
         }
     };
     let category = match form.category.parse() {

@@ -48,8 +48,7 @@ use crate::{
     broker::BrokerError,
     fx::{NewQuote, Quote},
     instructions::{
-        Collection, Instruction, InstructionKind, InstructionStatus, NewInstruction,
-        NewTransaction,
+        Collection, Instruction, InstructionKind, InstructionStatus, NewInstruction, NewTransaction,
     },
     money,
     webapp::{AppContext, AppInfo, Notice, PageError, Tab, capitalize, render},

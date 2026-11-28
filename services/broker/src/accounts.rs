@@ -43,9 +43,9 @@ use axum::{
 use chrono::{DateTime, Utc};
 use common::{
     accounts::{
-        self, Account, AccountDetails, AccountFamily, AccountKind, AccountStatus,
-        AccountOwnerChange, AccountStatusChange, NewBankAccount, NewBankAccountDetails, NewBillingAccount,
-        NewExternalAccount,
+        self, Account, AccountDetails, AccountFamily, AccountKind, AccountOwnerChange,
+        AccountStatus, AccountStatusChange, NewBankAccount, NewBankAccountDetails,
+        NewBillingAccount, NewExternalAccount,
     },
     bank_identity::BankIdentity,
     sensitive::Sensitive,
@@ -250,7 +250,9 @@ fn new_owner(actor: &Actor, requested: Option<&str>) -> Result<String, AppError>
         Some(o) => {
             actor.require_admin("open an account for someone else")?;
             if !common::users::valid_name(o) {
-                return Err(AppError::BadRequest(format!("{o:?} isn't a valid user name")));
+                return Err(AppError::BadRequest(format!(
+                    "{o:?} isn't a valid user name"
+                )));
             }
             Ok(o.to_string())
         }
@@ -512,9 +514,14 @@ async fn create_billing(
         Ok(id) => id,
         Err(sqlx::Error::Database(ref db)) if db.is_unique_violation() => {
             drop(tx);
-            return Err(
-                already_open(&s, AccountFamily::Billing, &owner, &fingerprint, "this bill").await,
-            );
+            return Err(already_open(
+                &s,
+                AccountFamily::Billing,
+                &owner,
+                &fingerprint,
+                "this bill",
+            )
+            .await);
         }
         Err(e) => return Err(e.into()),
     };

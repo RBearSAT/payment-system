@@ -877,11 +877,19 @@ mod tests {
         };
         let v = a.validate(today(), &bank()).unwrap();
         assert_eq!(
-            v.book_identity.as_ref().map(|i| i.expose().to_string()).as_deref(),
+            v.book_identity
+                .as_ref()
+                .map(|i| i.expose().to_string())
+                .as_deref(),
             Some("bank:0123456789"),
             "the identity a deposit with that number has"
         );
-        assert!(us().validate(today(), &bank()).unwrap().book_identity.is_none());
+        assert!(
+            us().validate(today(), &bank())
+                .unwrap()
+                .book_identity
+                .is_none()
+        );
         let pan = bank().card_number(7);
         let card = NewExternalAccount {
             owner: None,

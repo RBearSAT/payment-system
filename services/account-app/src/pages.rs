@@ -301,7 +301,12 @@ async fn list(
         None | Some("") => (AccountKind::Deposit, false),
         Some(k) => (parse_kind(k)?, true),
     };
-    let done = match (q.opened, q.changed, q.to.as_deref().map(str::parse), q.given) {
+    let done = match (
+        q.opened,
+        q.changed,
+        q.to.as_deref().map(str::parse),
+        q.given,
+    ) {
         (Some(id), _, _, _) => Some(Done::Opened(id)),
         (_, Some(id), Some(Ok(status)), _) => Some(Done::Changed(id, status)),
         (_, _, _, Some(id)) => Some(Done::GivenTo(id)),

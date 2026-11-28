@@ -193,7 +193,9 @@ pub async fn load(
 
     let mut out = HashMap::new();
     // Only the Bank accounts asked for: a matched deposit is reached through its payee.
-    let asked = bank.into_iter().filter(|r| refs.contains(&r.account_ref.as_str()));
+    let asked = bank
+        .into_iter()
+        .filter(|r| refs.contains(&r.account_ref.as_str()));
     for r in asked {
         let (account_ref, account) = party(r, None)?;
         out.insert(account_ref, account);
@@ -211,9 +213,10 @@ pub async fn load(
         let biller = r.biller_id.and_then(|id| billers.get(&id));
         let (problem, paid_by) = match biller {
             None => (Some("its biller isn't in the directory".to_string()), None),
-            Some(b) if b.status != "active" => {
-                (Some(format!("its biller (biller {}) is retired", b.id)), None)
-            }
+            Some(b) if b.status != "active" => (
+                Some(format!("its biller (biller {}) is retired", b.id)),
+                None,
+            ),
             Some(b) if b.electronic => (None, Some(PaidBy::Ach)),
             Some(_) => (None, Some(PaidBy::Check)),
         };
@@ -345,7 +348,11 @@ pub fn evaluate(
             p.debtor
         ));
     }
-    if creditor.book.as_ref().is_some_and(|b| b.account_ref == p.debtor) {
+    if creditor
+        .book
+        .as_ref()
+        .is_some_and(|b| b.account_ref == p.debtor)
+    {
         return Err(format!(
             "{} is the account it's paid from: choose another payee",
             p.creditor
@@ -571,22 +578,46 @@ mod tests {
             ..account(Biller, "USD", Active)
         };
         assert_eq!(
-            run_kind(InstructionKind::BillPayment, deposit(), bill(PaidBy::Ach), "USD", 100),
+            run_kind(
+                InstructionKind::BillPayment,
+                deposit(),
+                bill(PaidBy::Ach),
+                "USD",
+                100
+            ),
             Ok(Rail::Ach)
         );
         assert_eq!(
-            run_kind(InstructionKind::BillPayment, deposit(), bill(PaidBy::Check), "USD", 100),
+            run_kind(
+                InstructionKind::BillPayment,
+                deposit(),
+                bill(PaidBy::Check),
+                "USD",
+                100
+            ),
             Ok(Rail::Check),
             "a biller with only an address is paid by check"
         );
         assert!(
-            run_kind(InstructionKind::BillPayment, deposit(), bill(PaidBy::Check), "USD", 100_000_000)
-                .unwrap_err()
-                .contains("Check payments can be at most"),
+            run_kind(
+                InstructionKind::BillPayment,
+                deposit(),
+                bill(PaidBy::Check),
+                "USD",
+                100_000_000
+            )
+            .unwrap_err()
+            .contains("Check payments can be at most"),
         );
         assert!(
-            run_kind(InstructionKind::BillPayment, deposit(), bill(PaidBy::Check), "EUR", 100)
-                .is_err(),
+            run_kind(
+                InstructionKind::BillPayment,
+                deposit(),
+                bill(PaidBy::Check),
+                "EUR",
+                100
+            )
+            .is_err(),
             "checks are in dollars"
         );
     }
@@ -815,10 +846,17 @@ mod book_payees {
     #[test]
     fn someone_here_is_paid_by_book_into_their_open_deposit() {
         assert_eq!(
-            eval(acct(Deposit, "bob"), payee("bob", Some(("ACC-9", "carol", Active)))),
+            eval(
+                acct(Deposit, "bob"),
+                payee("bob", Some(("ACC-9", "carol", Active)))
+            ),
             Ok(Rail::Book)
         );
-        for gone in [None, Some(("ACC-9", "carol", Frozen)), Some(("ACC-9", "carol", Closed))] {
+        for gone in [
+            None,
+            Some(("ACC-9", "carol", Frozen)),
+            Some(("ACC-9", "carol", Closed)),
+        ] {
             let err = eval(acct(Deposit, "bob"), payee("bob", gone)).unwrap_err();
             assert!(err.contains("no open account here"), "{err}");
             assert!(!err.contains("ACC-9"), "never names the deposit: {err}");
@@ -827,8 +865,11 @@ mod book_payees {
 
     #[test]
     fn a_payee_here_is_never_paid_from() {
-        let err = eval(payee("bob", Some(("ACC-9", "carol", Active))), acct(Deposit, "bob"))
-            .unwrap_err();
+        let err = eval(
+            payee("bob", Some(("ACC-9", "carol", Active))),
+            acct(Deposit, "bob"),
+        )
+        .unwrap_err();
         assert!(err.contains("never paid from"), "{err}");
     }
 
@@ -836,7 +877,10 @@ mod book_payees {
     fn nor_paid_from_the_account_it_matches() {
         let accounts = HashMap::from([
             ("ACC-9".to_string(), acct(Deposit, "bob")),
-            ("C".to_string(), payee("bob", Some(("ACC-9", "bob", Active)))),
+            (
+                "C".to_string(),
+                payee("bob", Some(("ACC-9", "bob", Active))),
+            ),
         ]);
         let p = Parties {
             kind: InstructionKind::Transfer,
@@ -846,7 +890,11 @@ mod book_payees {
             creditor: "C",
             only_owner: Some("bob"),
         };
-        assert!(evaluate(&p, &accounts, today()).unwrap_err().contains("paid from"));
+        assert!(
+            evaluate(&p, &accounts, today())
+                .unwrap_err()
+                .contains("paid from")
+        );
     }
 
     #[test]
@@ -854,11 +902,20 @@ mod book_payees {
         let to = |owner: &str| {
             HashMap::from([
                 ("D".to_string(), acct(Deposit, "bob")),
-                ("C".to_string(), payee("bob", Some(("ACC-9", owner, Active)))),
+                (
+                    "C".to_string(),
+                    payee("bob", Some(("ACC-9", owner, Active))),
+                ),
             ])
         };
-        assert_eq!(derived_kind(&to("bob"), "D", "C"), InstructionKind::Transfer);
-        assert_eq!(derived_kind(&to("carol"), "D", "C"), InstructionKind::Payment);
+        assert_eq!(
+            derived_kind(&to("bob"), "D", "C"),
+            InstructionKind::Transfer
+        );
+        assert_eq!(
+            derived_kind(&to("carol"), "D", "C"),
+            InstructionKind::Payment
+        );
         let own = HashMap::from([
             ("D".to_string(), acct(Deposit, "bob")),
             ("C".to_string(), acct(Deposit, "bob")),

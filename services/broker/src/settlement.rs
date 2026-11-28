@@ -30,9 +30,9 @@ use common::{
     billers::MailingAddress,
     instructions::Instruction,
     settlement::{
-        Batch, BatchReleased, CheckPayee, BatchWritten, Claim, ClaimRequest, CurrencyTotal, MAX_BATCH,
-        Overview, RailCount, ResealItem, ResealList, Resealed, SettlementItem, SettlementParty,
-        Skipped,
+        Batch, BatchReleased, BatchWritten, CheckPayee, Claim, ClaimRequest, CurrencyTotal,
+        MAX_BATCH, Overview, RailCount, ResealItem, ResealList, Resealed, SettlementItem,
+        SettlementParty, Skipped,
     },
 };
 use sqlx::{AssertSqlSafe, PgConnection};

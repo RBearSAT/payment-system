@@ -12,13 +12,10 @@ use zeroize::Zeroizing;
 use crate::{
     accounts::{
         Account, AccountFamily, AccountOwnerChange, AccountStatus, AccountStatusChange,
-        NewBankAccount,
-        NewBillingAccount, NewExternalAccount,
+        NewBankAccount, NewBillingAccount, NewExternalAccount,
     },
     billers::{Biller, BillerChange, BillerStatus, NewBiller},
-    instructions::{
-        Collection, Instruction, InstructionKind, InstructionStatus, NewTransaction,
-    },
+    instructions::{Collection, Instruction, InstructionKind, InstructionStatus, NewTransaction},
 };
 
 /// Response of the Broker's `GET /status`.
@@ -434,7 +431,11 @@ impl BrokerClient {
     }
 
     /// Correct a biller, give it bank details or retire it (admins only).
-    pub async fn change_biller(&self, id: i64, change: &BillerChange) -> Result<Biller, BrokerError> {
+    pub async fn change_biller(
+        &self,
+        id: i64,
+        change: &BillerChange,
+    ) -> Result<Biller, BrokerError> {
         self.send(
             self.http
                 .patch(self.url(&format!("/v1/billers/{id}")))

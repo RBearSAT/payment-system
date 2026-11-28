@@ -95,7 +95,11 @@ impl Row {
                 state: self.state,
                 postal_code: self.postal_code,
             },
-            paid_by: if bank.is_some() { PaidBy::Ach } else { PaidBy::Check },
+            paid_by: if bank.is_some() {
+                PaidBy::Ach
+            } else {
+                PaidBy::Check
+            },
             status: self.status.parse().map_err(bad)?,
             bank: bank.filter(|_| admin),
             added_by: admin.then_some(self.added_by),
@@ -142,7 +146,9 @@ async fn list(
         (true, s) => s,
         (false, None | Some(BillerStatus::Active)) => Some(BillerStatus::Active),
         (false, Some(_)) => {
-            return Err(AppError::Forbidden("only admins may list retired billers".into()));
+            return Err(AppError::Forbidden(
+                "only admins may list retired billers".into(),
+            ));
         }
     };
     let rows = match p.q.as_deref().map(str::trim) {
@@ -153,7 +159,9 @@ async fn list(
                 )));
             }
             if q.chars().count() > 60 {
-                return Err(AppError::BadRequest("that's longer than any biller's name".into()));
+                return Err(AppError::BadRequest(
+                    "that's longer than any biller's name".into(),
+                ));
             }
             let like = like_escaped(q);
             // Names that start with it first, then the others, each by name.
@@ -250,7 +258,11 @@ fn already_listed(name: &str, postal_code: &str, id: Option<i64>) -> AppError {
 }
 
 /// The active biller with this name and ZIP code, if there is one.
-async fn listed(conn: &mut PgConnection, name: &str, postal_code: &str) -> Result<Option<i64>, AppError> {
+async fn listed(
+    conn: &mut PgConnection,
+    name: &str,
+    postal_code: &str,
+) -> Result<Option<i64>, AppError> {
     Ok(sqlx::query_scalar(
         "SELECT id FROM billers
          WHERE lower(name) = lower($1) AND postal_code = $2 AND status = 'active'",
@@ -269,7 +281,11 @@ async fn insert(
     added_by: &str,
 ) -> Result<i64, AppError> {
     if let Some(existing) = listed(conn, &new.name, &new.address.postal_code).await? {
-        return Err(already_listed(&new.name, &new.address.postal_code, Some(existing)));
+        return Err(already_listed(
+            &new.name,
+            &new.address.postal_code,
+            Some(existing),
+        ));
     }
     let id: i64 = sqlx::query_scalar("SELECT nextval('billers_id_seq')")
         .fetch_one(&mut *conn)
@@ -324,7 +340,11 @@ async fn create(
     let new = new.normalized().map_err(AppError::BadRequest)?;
     let (name, paid_by) = (
         new.name.clone(),
-        if new.bank.is_some() { PaidBy::Ach } else { PaidBy::Check },
+        if new.bank.is_some() {
+            PaidBy::Ach
+        } else {
+            PaidBy::Check
+        },
     );
 
     let mut tx = s.db.begin().await?;
@@ -356,14 +376,24 @@ async fn change(
         r#"a change: any of "name", "category", "address", "bank", "status""#,
     )?;
     actor.require_admin("change a biller")?;
-    let name = c.name.as_deref().map(biller_name).transpose().map_err(AppError::BadRequest)?;
+    let name = c
+        .name
+        .as_deref()
+        .map(biller_name)
+        .transpose()
+        .map_err(AppError::BadRequest)?;
     let address = c
         .address
         .map(MailingAddress::normalized)
         .transpose()
         .map_err(AppError::BadRequest)?;
     let bank = c.bank.map(|b| seal_bank(&s, id, b)).transpose()?;
-    if name.is_none() && c.category.is_none() && address.is_none() && bank.is_none() && c.status.is_none() {
+    if name.is_none()
+        && c.category.is_none()
+        && address.is_none()
+        && bank.is_none()
+        && c.status.is_none()
+    {
         return Err(AppError::BadRequest("nothing to change".into()));
     }
 
@@ -456,8 +486,19 @@ async fn change(
     if let Some(st) = c.status.filter(|st| *st != before.status) {
         what.push(format!("now {st}"));
     }
-    let detail = if what.is_empty() { "no change".to_string() } else { what.join("; ") };
-    audit::record(&mut tx, &actor, "biller.change", &format!("biller {id}"), &detail).await?;
+    let detail = if what.is_empty() {
+        "no change".to_string()
+    } else {
+        what.join("; ")
+    };
+    audit::record(
+        &mut tx,
+        &actor,
+        "biller.change",
+        &format!("biller {id}"),
+        &detail,
+    )
+    .await?;
     let biller = load(&mut tx, id, true).await?;
     tx.commit().await?;
     tracing::info!(id, %detail, "biller changed");
@@ -497,23 +538,59 @@ pub async fn seed(s: &AppState) -> Result<(), AppError> {
     };
     use BillerCategory::*;
     let billers = [
-        ("Prairie Power & Light", Utility, address("100 Grid Way", "Springfield", "IL", "62701"),
-         bank("021000021", "4400100001")),
-        ("Clearwater Utilities", Utility, address("8 Reservoir Rd", "Lakeview", "OR", "97630"), None),
-        ("Summit Gas Co", Utility, address("45 Pipeline Ave", "Denver", "CO", "80202"),
-         bank("011000015", "4400100002")),
-        ("Meridian Card Services", CardIssuer, address("PO Box 2200", "Wilmington", "DE", "19801"),
-         bank("021000021", "4400100003")),
-        ("Harbor Credit Card", CardIssuer, address("PO Box 515", "Portland", "ME", "04101"), None),
-        ("Beacon Mobile", Telecom, address("1 Tower Plaza", "Austin", "TX", "78701"),
-         bank("011000015", "4400100004")),
-        ("Oakridge County Treasurer", Government, address("200 Courthouse Sq", "Oakridge", "TN", "37830"), None),
+        (
+            "Prairie Power & Light",
+            Utility,
+            address("100 Grid Way", "Springfield", "IL", "62701"),
+            bank("021000021", "4400100001"),
+        ),
+        (
+            "Clearwater Utilities",
+            Utility,
+            address("8 Reservoir Rd", "Lakeview", "OR", "97630"),
+            None,
+        ),
+        (
+            "Summit Gas Co",
+            Utility,
+            address("45 Pipeline Ave", "Denver", "CO", "80202"),
+            bank("011000015", "4400100002"),
+        ),
+        (
+            "Meridian Card Services",
+            CardIssuer,
+            address("PO Box 2200", "Wilmington", "DE", "19801"),
+            bank("021000021", "4400100003"),
+        ),
+        (
+            "Harbor Credit Card",
+            CardIssuer,
+            address("PO Box 515", "Portland", "ME", "04101"),
+            None,
+        ),
+        (
+            "Beacon Mobile",
+            Telecom,
+            address("1 Tower Plaza", "Austin", "TX", "78701"),
+            bank("011000015", "4400100004"),
+        ),
+        (
+            "Oakridge County Treasurer",
+            Government,
+            address("200 Courthouse Sq", "Oakridge", "TN", "37830"),
+            None,
+        ),
     ];
     let n = billers.len();
     for (name, category, address, bank) in billers {
-        let new = NewBiller { name: name.into(), category, address, bank }
-            .normalized()
-            .map_err(AppError::Internal)?;
+        let new = NewBiller {
+            name: name.into(),
+            category,
+            address,
+            bank,
+        }
+        .normalized()
+        .map_err(AppError::Internal)?;
         insert(s, &mut tx, new, "seed").await?;
     }
     tx.commit().await?;

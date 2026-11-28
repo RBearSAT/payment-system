@@ -130,7 +130,10 @@ async fn route(State(s): State<AppState>, request: Request) -> Response {
     // An app that was replaced (Payments, Transfers): a GET for its old path goes to the
     // one that took over, at its home page.
     if let Some(f) = s.functions.renamed_from(path)
-        && matches!(*request.method(), axum::http::Method::GET | axum::http::Method::HEAD)
+        && matches!(
+            *request.method(),
+            axum::http::Method::GET | axum::http::Method::HEAD
+        )
     {
         return Redirect::permanent(&f.prefix).into_response();
     }

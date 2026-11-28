@@ -44,13 +44,22 @@ pub fn build(
     for item in items {
         let i = &item.instruction;
         if i.currency != "USD" {
-            return Err(format!("instruction {}: checks are in USD, not {}", i.id, i.currency));
+            return Err(format!(
+                "instruction {}: checks are in USD, not {}",
+                i.id, i.currency
+            ));
         }
         let Some(payee) = &item.creditor.party.payee else {
-            return Err(format!("instruction {} has no mailing address to send a check to", i.id));
+            return Err(format!(
+                "instruction {} has no mailing address to send a check to",
+                i.id
+            ));
         };
         let Some(memo) = &item.creditor.customer_number else {
-            return Err(format!("instruction {} has no account number for the memo", i.id));
+            return Err(format!(
+                "instruction {} has no account number for the memo",
+                i.id
+            ));
         };
         let a = &payee.address;
         out.push_str(&batch_id.to_string());
@@ -62,7 +71,14 @@ pub fn build(
         out.push_str(&decimal_2(i.amount_minor));
         out.push(',');
         out.push_str(&i.currency);
-        for text in [&payee.name, &a.line1, &a.line2, &a.city, &a.state, &a.postal_code] {
+        for text in [
+            &payee.name,
+            &a.line1,
+            &a.line2,
+            &a.city,
+            &a.state,
+            &a.postal_code,
+        ] {
             out.push(',');
             field(&mut out, text);
         }
@@ -91,7 +107,13 @@ mod tests {
     };
 
     fn bill(name: &str) -> crate::files::OpenedParty {
-        let mut p = party("BIL-00000001", "Water", AccountKind::Biller, AccountDetails::default(), "");
+        let mut p = party(
+            "BIL-00000001",
+            "Water",
+            AccountKind::Biller,
+            AccountDetails::default(),
+            "",
+        );
         p.party.payee = Some(CheckPayee {
             name: name.into(),
             address: MailingAddress {
@@ -107,12 +129,26 @@ mod tests {
     }
 
     fn deposit() -> crate::files::OpenedParty {
-        party("ACC-00001001", "Jane", AccountKind::Deposit, AccountDetails::default(), "0123456789")
+        party(
+            "ACC-00001001",
+            "Jane",
+            AccountKind::Deposit,
+            AccountDetails::default(),
+            "0123456789",
+        )
     }
 
     #[test]
     fn a_row_per_check_with_address_and_memo() {
-        let i = item(1, Rail::Check, 12_345, "USD", "=HYPERLINK(1)", deposit(), bill("Clearwater, Inc"));
+        let i = item(
+            1,
+            Rail::Check,
+            12_345,
+            "USD",
+            "=HYPERLINK(1)",
+            deposit(),
+            bill("Clearwater, Inc"),
+        );
         let f = build(9, &[i], now()).unwrap();
         let lines: Vec<&str> = f.lines().collect();
         assert_eq!(lines[0], COLUMNS.join(","));
@@ -124,7 +160,10 @@ mod tests {
                 now().format("%Y-%m-%d")
             )
         );
-        assert!(!f.contains("0123456789"), "the payer's own number isn't on a check");
+        assert!(
+            !f.contains("0123456789"),
+            "the payer's own number isn't on a check"
+        );
     }
 
     #[test]

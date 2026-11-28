@@ -14,10 +14,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    account_rules,
-    accounts::UsAccountType,
-    bank_identity::BankIdentity,
-    sensitive::Sensitive,
+    account_rules, accounts::UsAccountType, bank_identity::BankIdentity, sensitive::Sensitive,
 };
 
 /// What kind of company a biller is: for the search results, and so card issuers can be
@@ -123,10 +120,10 @@ string_enum!(PaidBy, "paid_by");
 
 /// The US states, DC and the territories with ZIP codes: a mailing address's `state`.
 pub const US_STATES: [&str; 56] = [
-    "AL", "AK", "AZ", "AR", "CA", "CO", "CT", "DE", "DC", "FL", "GA", "HI", "ID", "IL", "IN",
-    "IA", "KS", "KY", "LA", "ME", "MD", "MA", "MI", "MN", "MS", "MO", "MT", "NE", "NV", "NH",
-    "NJ", "NM", "NY", "NC", "ND", "OH", "OK", "OR", "PA", "RI", "SC", "SD", "TN", "TX", "UT",
-    "VT", "VA", "WA", "WV", "WI", "WY", "PR", "GU", "VI", "AS", "MP",
+    "AL", "AK", "AZ", "AR", "CA", "CO", "CT", "DE", "DC", "FL", "GA", "HI", "ID", "IL", "IN", "IA",
+    "KS", "KY", "LA", "ME", "MD", "MA", "MI", "MN", "MS", "MO", "MT", "NE", "NV", "NH", "NJ", "NM",
+    "NY", "NC", "ND", "OH", "OK", "OR", "PA", "RI", "SC", "SD", "TN", "TX", "UT", "VT", "VA", "WA",
+    "WV", "WI", "WY", "PR", "GU", "VI", "AS", "MP",
 ];
 
 /// A US mailing address: where a check is sent.
@@ -169,7 +166,9 @@ impl MailingAddress {
         let zip = |s: &str| s.len() == 5 && s.bytes().all(|b| b.is_ascii_digit());
         let ok = match postal_code.split_once('-') {
             None => zip(&postal_code),
-            Some((five, four)) => zip(five) && four.len() == 4 && four.bytes().all(|b| b.is_ascii_digit()),
+            Some((five, four)) => {
+                zip(five) && four.len() == 4 && four.bytes().all(|b| b.is_ascii_digit())
+            }
         };
         if !ok {
             return Err("the ZIP code must be 5 digits, or 5+4 (94105-1234)".into());
@@ -338,16 +337,41 @@ mod tests {
         assert_eq!(a.state, "IL");
         assert_eq!(a.one_line(), "1 Main St, Springfield, IL 62701");
         for bad in [
-            MailingAddress { state: "XX".into(), ..addr() },
-            MailingAddress { postal_code: "6270".into(), ..addr() },
-            MailingAddress { postal_code: "62701-12".into(), ..addr() },
-            MailingAddress { line1: " ".into(), ..addr() },
-            MailingAddress { city: "x".repeat(41), ..addr() },
-            MailingAddress { line1: "1 Main\u{7}".into(), ..addr() },
+            MailingAddress {
+                state: "XX".into(),
+                ..addr()
+            },
+            MailingAddress {
+                postal_code: "6270".into(),
+                ..addr()
+            },
+            MailingAddress {
+                postal_code: "62701-12".into(),
+                ..addr()
+            },
+            MailingAddress {
+                line1: " ".into(),
+                ..addr()
+            },
+            MailingAddress {
+                city: "x".repeat(41),
+                ..addr()
+            },
+            MailingAddress {
+                line1: "1 Main\u{7}".into(),
+                ..addr()
+            },
         ] {
             assert!(bad.clone().normalized().is_err(), "{bad:?}");
         }
-        assert!(MailingAddress { postal_code: "62701-1234".into(), ..addr() }.normalized().is_ok());
+        assert!(
+            MailingAddress {
+                postal_code: "62701-1234".into(),
+                ..addr()
+            }
+            .normalized()
+            .is_ok()
+        );
     }
 
     #[test]

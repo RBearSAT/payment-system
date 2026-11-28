@@ -54,7 +54,9 @@ pub fn acting_user() -> Option<Arc<str>> {
 
 /// Whether the person signed in for the current request is an admin (false if no one is).
 pub fn acting_is_admin() -> bool {
-    SIGNED_IN.try_with(|a| a.role == Role::Admin).unwrap_or(false)
+    SIGNED_IN
+        .try_with(|a| a.role == Role::Admin)
+        .unwrap_or(false)
 }
 
 /// Add who is signed in (if anyone) to a Broker call, for its audit log: the identity

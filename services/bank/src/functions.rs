@@ -268,7 +268,10 @@ url = "http://bill-payment-app:3000"
         .unwrap();
         let moved = |p| f.renamed_from(p).map(|f| f.prefix.as_str());
         assert_eq!(moved("/money/payments"), Some("/money/instructions"));
-        assert_eq!(moved("/money/transfers/transfers/3/status"), Some("/money/instructions"));
+        assert_eq!(
+            moved("/money/transfers/transfers/3/status"),
+            Some("/money/instructions")
+        );
         assert_eq!(moved("/money/paymentsx"), None);
         assert_eq!(moved("/money/bill-payments"), None);
         assert_eq!(moved("/money"), None);
@@ -288,7 +291,9 @@ old_prefixes = ["/money/payments"]
         )
         .unwrap();
         assert_eq!(
-            still.renamed_from("/money/payments").map(|f| f.name.as_str()),
+            still
+                .renamed_from("/money/payments")
+                .map(|f| f.name.as_str()),
             None,
             "while the old app is still listed, it keeps its path"
         );
@@ -375,7 +380,10 @@ old_prefixes = ["/money/payments"]
             include_str!("../functions.compose.toml"),
         ] {
             let f = Functions::parse(text).unwrap();
-            assert_eq!(f.owner("/money/instructions/x").unwrap().name, "Instructions");
+            assert_eq!(
+                f.owner("/money/instructions/x").unwrap().name,
+                "Instructions"
+            );
             assert_eq!(
                 f.renamed_from("/money/payments/x").unwrap().name,
                 "Instructions"
