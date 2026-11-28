@@ -154,7 +154,12 @@ pub async fn poll(s: &Settlement, c: &CorrespondentClient) -> Result<usize, Stri
             };
             match s
                 .client
-                .record_result(r.instruction_id, status, r.reason.as_deref())
+                .record_result(
+                    r.instruction_id,
+                    status,
+                    r.reason.as_deref(),
+                    r.conversion.clone(),
+                )
                 .await
             {
                 Ok(_) => {}
@@ -180,10 +185,17 @@ pub async fn run(s: Arc<Settlement>, every: Duration) {
     };
     let mut ticks = tokio::time::interval(every);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // The nostro check's differences last time, to log only when they change.
+    let mut last = None;
     loop {
         ticks.tick().await;
         if let Err(e) = poll(&s, &c).await {
             tracing::warn!("couldn't collect the correspondent's results: {e}");
+            continue;
+        }
+        match crate::reconcile::run_check(&s, &c).await {
+            Ok(r) => crate::reconcile::report(&r, &mut last),
+            Err(e) => tracing::warn!("couldn't check the nostro accounts: {e}"),
         }
     }
 }

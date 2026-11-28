@@ -214,3 +214,29 @@ pub struct ResealList {
 pub struct Resealed {
     pub count: usize,
 }
+
+/// `GET /settlement/nostro?since=`: what the ledger moved through the Bank's nostro
+/// accounts at the correspondent since then, to check against its statement.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NostroLedger {
+    /// Oldest first.
+    pub lines: Vec<NostroLine>,
+    /// More than [`MAX_NOSTRO_LINES`]: the rest are left out.
+    pub truncated: bool,
+    /// Every payment abroad's quote less what its currency cost, in USD cents, since the
+    /// ledger began: positive, a gain.
+    pub fx_gain_loss_minor: i64,
+}
+
+/// One payment abroad's movement through a nostro account, signed as the correspondent's
+/// statement signs it: negative, money out.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NostroLine {
+    pub at: DateTime<Utc>,
+    pub instruction_id: i64,
+    pub currency: String,
+    pub amount_minor: i64,
+}
+
+/// The most lines `GET /settlement/nostro` returns.
+pub const MAX_NOSTRO_LINES: i64 = 10_000;

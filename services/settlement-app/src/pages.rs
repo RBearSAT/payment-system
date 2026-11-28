@@ -93,6 +93,78 @@ struct OverviewPage {
     awaiting: Vec<AwaitingRow>,
     batches: Vec<BatchRow>,
     outbox: String,
+    /// The nostro check, with a correspondent; why it couldn't be made, if it couldn't.
+    nostro: Option<NostroView>,
+    nostro_error: Option<String>,
+}
+
+/// The nostro accounts at the correspondent, checked against the ledger.
+struct NostroView {
+    rows: Vec<NostroRow>,
+    differences: usize,
+    /// The ledger's exchange gain or loss so far, e.g. "+12.34" (USD).
+    fx_gain_loss: String,
+    truncated: bool,
+}
+
+struct NostroRow {
+    currency: String,
+    balance: String,
+    since: String,
+    correspondent_moved: String,
+    ledger_moved: String,
+    waiting: usize,
+    /// In words, the first 20.
+    differences: Vec<String>,
+    more: usize,
+}
+
+impl From<crate::reconcile::Reconciliation> for NostroView {
+    fn from(r: crate::reconcile::Reconciliation) -> Self {
+        const SHOWN: usize = 20;
+        let differences = r.differences();
+        let gl = r.fx_gain_loss_minor;
+        Self {
+            differences,
+            fx_gain_loss: format!(
+                "{}{}",
+                if gl > 0 { "+" } else { "" },
+                money::format_amount(gl, "USD")
+            ),
+            truncated: r.truncated,
+            rows: r
+                .currencies
+                .into_iter()
+                .map(|c| {
+                    let cur = c.currency.clone();
+                    NostroRow {
+                        balance: c
+                            .balance_minor
+                            .map(|b| money::format_amount(b, &cur))
+                            .unwrap_or_else(|| "not held".into()),
+                        since: c
+                            .opened_at
+                            .map(|t| t.format("%Y-%m-%d %H:%M UTC").to_string())
+                            .unwrap_or_default(),
+                        correspondent_moved: money::format_amount(
+                            c.correspondent_moved_minor,
+                            &cur,
+                        ),
+                        ledger_moved: money::format_amount(c.ledger_moved_minor, &cur),
+                        waiting: c.waiting,
+                        more: c.differences.len().saturating_sub(SHOWN),
+                        differences: c
+                            .differences
+                            .iter()
+                            .take(SHOWN)
+                            .map(|d| d.describe(&cur))
+                            .collect(),
+                        currency: cur,
+                    }
+                })
+                .collect(),
+        }
+    }
 }
 
 struct AwaitingRow {
@@ -285,7 +357,16 @@ async fn page(
             pending: overview.pending_on(rail),
         })
         .collect();
+    let (nostro, nostro_error) = match &s.correspondent {
+        None => (None, None),
+        Some(c) => match crate::reconcile::run_check(s, c).await {
+            Ok(r) => (Some(NostroView::from(r)), None),
+            Err(e) => (None, Some(e)),
+        },
+    };
     render(OverviewPage {
+        nostro,
+        nostro_error,
         app: ctx.app,
         notice,
         key_mismatch,
@@ -319,7 +400,7 @@ async fn record_result(
             "A bank result is either completed or failed.".into(),
         ));
     }
-    match s.client.record_result(id, status, None).await {
+    match s.client.record_result(id, status, None, None).await {
         Ok(_) => {
             tracing::info!(instruction_id = id, %status, "bank result recorded");
             Ok(Redirect::to(&format!(

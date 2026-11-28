@@ -50,6 +50,10 @@ use crate::{
 /// The Bank's own books (the other side of every customer posting).
 pub const GL_CASH: &str = "GL:cash";
 pub const GL_CARD_PURCHASES: &str = "GL:card-purchases";
+/// The currencies bought for payments abroad: dollars in, the currency out.
+pub const GL_FX_CONVERSION: &str = "GL:fx-conversion";
+/// What payments abroad were quoted at, less what their currency cost: positive, a gain.
+pub const GL_FX_GAIN_LOSS: &str = "GL:fx-gain-loss";
 
 /// Money on its way out or in through `rail`.
 pub fn clearing(rail: Rail) -> String {
@@ -57,6 +61,8 @@ pub fn clearing(rail: Rail) -> String {
 }
 
 const USD: &str = "USD";
+/// The most a payment abroad's currency may be said to cost: $10,000,000,000.00.
+pub const MAX_CONVERSION_MINOR: i64 = 1_000_000_000_000;
 const DEFAULT_LIMIT: i64 = 50;
 const MAX_LIMIT: i64 = 200;
 
@@ -148,7 +154,25 @@ pub async fn post_entry(
     currency: &str,
     lines: &[(&str, i64)],
 ) -> Result<i64, AppError> {
-    if lines.iter().map(|(_, a)| a).sum::<i64>() != 0 {
+    let lines: Vec<(&str, &str, i64)> = lines.iter().map(|(a, m)| (*a, currency, *m)).collect();
+    post_lines(conn, kind, instruction_id, actor, memo, &lines).await
+}
+
+/// Add an entry with `lines` (account, currency, amount) in one or more currencies: each
+/// currency's lines must sum to zero.
+pub async fn post_lines(
+    conn: &mut PgConnection,
+    kind: &str,
+    instruction_id: Option<i64>,
+    actor: &str,
+    memo: &str,
+    lines: &[(&str, &str, i64)],
+) -> Result<i64, AppError> {
+    let mut sums: std::collections::BTreeMap<&str, i64> = Default::default();
+    for (_, currency, amount) in lines {
+        *sums.entry(currency).or_default() += amount;
+    }
+    if sums.values().any(|s| *s != 0) {
         return Err(AppError::Internal(format!(
             "a ledger entry ({kind}) doesn't balance"
         )));
@@ -163,7 +187,7 @@ pub async fn post_entry(
     .bind(memo)
     .fetch_one(&mut *conn)
     .await?;
-    for (account, amount) in lines.iter().filter(|(_, a)| *a != 0) {
+    for (account, currency, amount) in lines.iter().filter(|(_, _, a)| *a != 0) {
         sqlx::query(
             "INSERT INTO ledger_lines (entry_id, account, currency, amount_minor)
              VALUES ($1, $2, $3, $4)",
@@ -216,6 +240,9 @@ pub async fn post_settled(
     i: &Instruction,
     actor: &str,
 ) -> Result<(), AppError> {
+    if i.rail.via_correspondent() {
+        return post_abroad(conn, i, actor).await;
+    }
     let clearing = clearing(i.rail);
     let mut lines: Vec<(&str, i64)> = Vec::new();
     // Out of a deposit: what it cost in dollars.
@@ -239,6 +266,57 @@ pub async fn post_settled(
         actor,
         &format!("instruction {}", i.id),
         USD,
+        &lines,
+    )
+    .await?;
+    Ok(())
+}
+
+/// The nostro account (the Bank's money at the correspondent) in `currency`.
+pub fn nostro(currency: &str) -> String {
+    format!("GL:nostro:{}", currency.to_ascii_lowercase())
+}
+
+/// A payment abroad that completed, booked at what its currency cost (the correspondent's
+/// rate, `i.settled`): the deposit pays what the customer was quoted, the currency bought
+/// goes through `GL:fx-conversion` and out of the nostro, and the difference between the
+/// quote and the cost is the Bank's exchange gain (positive) or loss.
+///
+/// | Currency | Lines |
+/// |---|---|
+/// | USD | deposit −quoted · GL:fx-conversion +cost · GL:fx-gain-loss +(quoted − cost) |
+/// | the payment's | GL:fx-conversion −amount · GL:nostro:<currency> +amount |
+async fn post_abroad(
+    conn: &mut PgConnection,
+    i: &Instruction,
+    actor: &str,
+) -> Result<(), AppError> {
+    let settled = i.settled.as_ref().ok_or_else(|| {
+        AppError::Internal(format!(
+            "instruction {} completed abroad without what its currency cost",
+            i.id
+        ))
+    })?;
+    let quoted = cost(i);
+    let nostro = nostro(&i.currency);
+    let mut lines: Vec<(&str, &str, i64)> = vec![
+        (&i.debtor_account, USD, -quoted),
+        (GL_FX_CONVERSION, USD, settled.usd_minor),
+        (GL_FX_GAIN_LOSS, USD, quoted - settled.usd_minor),
+    ];
+    if i.currency == USD {
+        // Dollars sent abroad: nothing to convert.
+        lines = vec![(&i.debtor_account, USD, -quoted), (&nostro, USD, quoted)];
+    } else {
+        lines.push((GL_FX_CONVERSION, &i.currency, -i.amount_minor));
+        lines.push((&nostro, &i.currency, i.amount_minor));
+    }
+    post_lines(
+        conn,
+        "settled",
+        Some(i.id),
+        actor,
+        &format!("instruction {} at {}", i.id, settled.rate),
         &lines,
     )
     .await?;

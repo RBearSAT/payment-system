@@ -17,6 +17,7 @@ mod auth;
 mod billers;
 mod database;
 mod error;
+mod expiry;
 mod fx;
 mod instructions;
 mod ledger;
@@ -187,6 +188,47 @@ async fn main() -> anyhow::Result<()> {
         billers::seed(&state)
             .await
             .map_err(|e| anyhow::anyhow!("seeding the billers failed: {e}"))?;
+    }
+
+    // Payments abroad left pending too long are cancelled (see expiry.rs).
+    let pending_hours: u32 = match env::var("FX_PENDING_HOURS") {
+        Ok(v) if !v.trim().is_empty() => v
+            .trim()
+            .parse()
+            .ok()
+            .filter(|h| *h <= expiry::MAX_PENDING_HOURS)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "FX_PENDING_HOURS must be a whole number of hours, 0-{} (0: never)",
+                    expiry::MAX_PENDING_HOURS
+                )
+            })?,
+        _ => expiry::DEFAULT_PENDING_HOURS,
+    };
+    let expiry_every: u64 = match env::var("FX_EXPIRY_SECONDS") {
+        Ok(v) if !v.trim().is_empty() => {
+            v.trim()
+                .parse()
+                .ok()
+                .filter(|n| (1..=3600).contains(n))
+                .ok_or_else(|| anyhow::anyhow!("FX_EXPIRY_SECONDS must be 1-3600"))?
+        }
+        _ => expiry::DEFAULT_EVERY_SECONDS,
+    };
+    if pending_hours > 0 {
+        tracing::info!(
+            hours = pending_hours,
+            "payments abroad still pending after this are cancelled"
+        );
+        tokio::spawn(expiry::run(
+            state.db.clone(),
+            pending_hours,
+            Duration::from_secs(expiry_every),
+        ));
+    } else {
+        tracing::warn!(
+            "FX_PENDING_HOURS=0: payments abroad never expire, however far the rate moves"
+        );
     }
 
     let router = Router::new()

@@ -567,7 +567,7 @@ def boot():
                                     APP_TOKEN=APP_TOKEN,
                                     IDENTITY_PUBLIC_KEY=IKEYS["IDENTITY_PUBLIC_KEY"],
                                     CORRESPONDENT_URL=f"https://127.0.0.1:{P['correspondent']}",
-                                    CORRESPONDENT_TOKEN=CORRESPONDENT_TOKEN, **ca))
+                                    CORRESPONDENT_TOKEN=CORRESPONDENT_TOKEN, FX_EXPIRY_SECONDS="1", **ca))
     check("Broker starts as the broker role", wait_up(P["broker"]))
     # Identity: its own database (an older Broker's users copied in). Everyone signs in there.
     identity_setup(alice_pw)
@@ -1693,6 +1693,72 @@ def correspondent_tests(R, I, outbox):
     s, _, page, _ = req(P["correspondent"], "GET", "/")
     check("the mock's page says it's a MOCK, with the balances", s == 200 and "MOCK" in page and "JPY" in page)
 
+    start("Correspondent: booked at its rate, and reconciled")
+    ok = got_ok = None
+    if wires.get("ok"):
+        ok = wires["ok"]
+        got_ok = broker("GET", f"/v1/transactions/{ok['id']}")[1]
+        check("a completed wire says what its yen cost: at the correspondent's 150.25, $99.83",
+              got_ok.get("settled") == {"rate": "150.25", "usd_minor": 9_983}, str(got_ok.get("settled")))
+        lines = psql("SELECT account || ' ' || currency || ' ' || amount_minor FROM ledger_lines l "
+                     f"JOIN ledger_entries e ON e.id = l.entry_id WHERE e.instruction_id = {ok['id']} ORDER BY l.id")
+        check("... booked so: Jane pays the $100.84 quoted, the yen cost $99.83, the $1.01 between is the "
+              "Bank's exchange gain, and the yen leave the JPY nostro",
+              lines.splitlines() == [f"{R['Jane Doe']} USD -10084", "GL:fx-conversion USD 9983",
+                                     "GL:fx-gain-loss USD 101", "GL:fx-conversion JPY -15000",
+                                     "GL:nostro:jpy JPY 15000"], lines)
+        n = psql("SELECT count(*) FROM audit_log WHERE target = 'instruction " + str(ok["id"]) + "' AND detail = "
+                 "'submitted → completed, at the correspondent''s rate 150.25: cost 99.83 USD, quoted 100.84 USD'")
+        check("... and logged with the rate and both amounts", n == "1", n)
+    s, _, text, _ = broker("POST", f"/v1/transactions/{ids[0]}/result", {"status": "completed"}, auth=True,
+                           user=None)
+    check("a payment abroad's result without what its currency cost is refused (400)",
+          s == 400 and "conversion" in text, f"{s} {text[:160]}")
+    ach_id = I["ach"][0]["id"] if I.get("ach") else ids[0]
+    s, _, text, _ = broker("POST", f"/v1/transactions/{ach_id}/result",
+                           {"status": "completed", "conversion": {"rate": "1", "usd_minor": 5}}, auth=True, user=None)
+    check("... and one at home with a conversion (400)", s == 400 and "only a completed payment abroad" in text,
+          f"{s} {text[:160]}")
+    s, _, text, _ = broker("POST", f"/v1/transactions/{ids[0]}/result",
+                           {"status": "completed", "conversion": {"rate": "-1", "usd_minor": 5}}, auth=True, user=None)
+    check("... or a rate that isn't one (400)", s == 400 and "rate" in text, f"{s} {text[:160]}")
+    s, nl, text, _ = broker("GET", "/settlement/nostro?since=2000-01-01T00:00:00Z", auth=True)
+    check("the Broker lists the ledger's nostro movements (Settlement token), signed as the statement",
+          s == 200 and ok and {"instruction_id": ok["id"], "currency": "JPY", "amount_minor": -15_000}.items()
+          <= next((x for x in nl["lines"] if x["instruction_id"] == ok["id"]), {}).items(), f"{s} {text[:300]}")
+    check("... with the exchange gain so far", s == 200 and nl["fx_gain_loss_minor"] > 0, str(nl.get("fx_gain_loss_minor")))
+    check("... and only to the Settlement app (403)", broker("GET", "/settlement/nostro?since=2000-01-01T00:00:00Z")[0] == 403)
+    s, _, page, _ = req(P["settlement"], "GET", "/")
+    check("the Settlement page: the nostro accounts match the ledger, payment for payment",
+          s == 200 and "match the ledger, payment for payment" in page and "Exchange gain or loss" in page,
+          re.sub(r"\s+", " ", page[page.find("Nostro"):][:400]))
+    # A booking the correspondent never made: the failed CAD wire, as if it had been paid.
+    closed = wires.get("closed") or {}
+    if closed:
+        psql("BEGIN; INSERT INTO ledger_entries (kind, instruction_id, actor, memo) VALUES "
+             f"('settled', {closed['id']}, 'regression', 'a booking the correspondent never made'); "
+             "INSERT INTO ledger_lines (entry_id, account, currency, amount_minor) VALUES "
+             "(currval('ledger_entries_id_seq'), 'GL:nostro:cad', 'CAD', 500), "
+             "(currval('ledger_entries_id_seq'), 'GL:fx-conversion', 'CAD', -500); COMMIT;")
+        s, _, page, _ = req(P["settlement"], "GET", "/")
+        flat = html.unescape(re.sub(r"\s+", " ", page))
+        check("a ledger booking the correspondent's statement doesn't have is flagged on the page",
+              "1 difference between the correspondent" in flat
+              and f"#{closed['id']}: the ledger moved -5.00 CAD, the correspondent's statement nothing" in flat,
+              flat[flat.find("Nostro"):][:500])
+        logged = False
+        for _ in range(20):
+            log = open(os.path.join(WORK, "settlement.log"), encoding="utf-8", errors="replace").read()
+            if "don't match the correspondent's statement" in log:
+                logged = True
+                break
+            time.sleep(0.5)
+        check("... and logged by the poller (payments abroad keep going)", logged)
+        psql(f"DELETE FROM ledger_lines WHERE entry_id IN (SELECT id FROM ledger_entries "
+             f"WHERE instruction_id = {closed['id']}); DELETE FROM ledger_entries WHERE instruction_id = {closed['id']}")
+        s, _, page, _ = req(P["settlement"], "GET", "/")
+        check("... and the page is clean again once it's gone", "match the ledger, payment for payment" in page)
+
     start("Correspondent: refused files")
     s, _, text, _ = req(P["correspondent"], "POST", "/files", headers=corr,
                         body={"rail": "sepa", "file_name": "bad.xml", "contents": "<Document/>"})
@@ -2107,6 +2173,38 @@ def ledger_tests(R):
         check("an entry that doesn't balance is refused at commit", "does not balance" in str(err), str(err)[:160])
     a = acct(d1)
     check("... and the balance is untouched", a["balance_minor"] == 6_000, json.dumps(a)[:200])
+
+
+def fx_expiry_tests(R):
+    start("Payments abroad: expire when left pending")
+    s, old, text, _ = fx_instr("payment", 3_100, "EUR", R["Jane Doe"], R["Belgique SA"], "expires")
+    s2, fresh, _, _ = fx_instr("payment", 3_200, "EUR", R["Jane Doe"], R["Belgique SA"], "does not expire")
+    check("(two SEPA payments, pending)", s == 201 and s2 == 201, f"{s} {text[:160]}")
+    if s != 201 or s2 != 201:
+        return
+    jane = next(a for a in broker("GET", "/v1/bank-accounts?limit=200", user="alice")[1]
+                if a["account_ref"] == R["Jane Doe"])
+    held = jane["held_minor"]
+    psql(f"UPDATE payment_instructions SET created_at = now() - interval '25 hours' WHERE id = {old['id']}")
+    got = None
+    for _ in range(30):
+        got = broker("GET", f"/v1/transactions/{old['id']}")[1]
+        if got["status"] != "pending":
+            break
+        time.sleep(0.5)
+    check("one pending over 24 hours is cancelled by the Broker, saying why",
+          got["status"] == "cancelled" and got.get("failure_reason", "").startswith(
+              "expired: still pending after 24 h, so its quoted rate is too old"), str(got)[:300])
+    jane = next(a for a in broker("GET", "/v1/bank-accounts?limit=200", user="alice")[1]
+                if a["account_ref"] == R["Jane Doe"])
+    check("... its hold is released", jane["held_minor"] == held - old["fx"]["source_amount_minor"],
+          f"{held} -> {jane['held_minor']}")
+    check("... one made just now is left pending",
+          broker("GET", f"/v1/transactions/{fresh['id']}")[1]["status"] == "pending")
+    n = psql(f"SELECT actor || '|' || via || '|' || detail FROM audit_log WHERE target = 'instruction {old['id']}' "
+             "AND action = 'instruction.status'")
+    check("... logged as the Broker's own", n.startswith("broker|broker|pending → cancelled: expired"), n)
+    set_status(fresh["id"], "cancelled")
 
 
 def settlement_api_tests(R):
@@ -2856,7 +2954,8 @@ def access_tests(R):
                                                    "creditor_account": R["Acme Supplies"],
                                                    "reference": "as-settlement"}, auth=True)
     check("the Settlement token can't create instructions (403)", s == 403)
-    s, pend, _, _ = instr("payment", 77, "USD", R["Jane Doe"], R["Acme Supplies"], "access-cancel")
+    s, pend, text, _ = instr("payment", 77, "USD", R["Jane Doe"], R["Acme Supplies"], "access-cancel")
+    check("(a pending payment)", s == 201, f"{s} {text[:200]}")
     s, _, _, _ = broker("POST", f"/v1/payments/{pend['id']}/cancel", auth=True)
     check("the Settlement token can't cancel (403)", s == 403)
     s, js, _, _ = broker("GET", f"/v1/transactions/{pend['id']}", auth=True)
@@ -4090,6 +4189,7 @@ def main():
         ledger_migration_tests()
         settlement_api_tests(R)
         ledger_tests(R)
+        fx_expiry_tests(R)
         access_tests(R)
         tls_tests()
         database_tests(keys)

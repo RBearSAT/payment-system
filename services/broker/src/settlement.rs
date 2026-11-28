@@ -59,6 +59,7 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/settlement/batches/{id}/written", post(written))
         .route("/settlement/batches/{id}/release", post(release))
         .route("/settlement/reseal", get(reseal_list).post(reseal))
+        .route("/settlement/nostro", get(nostro))
         // The web apps share the Broker's network but don't have this token, so they
         // can't claim batches or receive sealed numbers.
         .route_layer(middleware::from_fn_with_state(state, auth::settlement_only))
@@ -742,4 +743,53 @@ async fn reseal(
     tx.commit().await?;
     tracing::info!(count, "account numbers re-sealed");
     Ok(Json(Resealed { count }))
+}
+
+// ---- GET /settlement/nostro ----
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NostroParams {
+    /// Lines posted at or after this (the correspondent statement's start).
+    since: DateTime<Utc>,
+}
+
+/// What the ledger moved through the nostro accounts since `since`, for the Settlement
+/// app to check against the correspondent's statement.
+async fn nostro(
+    State(s): State<AppState>,
+    params: Result<axum::extract::Query<NostroParams>, axum::extract::rejection::QueryRejection>,
+) -> Result<Json<common::settlement::NostroLedger>, AppError> {
+    use common::settlement::{MAX_NOSTRO_LINES, NostroLedger, NostroLine};
+    let axum::extract::Query(p) = params.map_err(|e| AppError::BadRequest(e.body_text()))?;
+    let mut conn = s.db.acquire().await?;
+    let rows = sqlx::query_as::<_, (DateTime<Utc>, i64, String, i64)>(
+        "SELECT e.at, e.instruction_id, l.currency, -l.amount_minor
+         FROM ledger_lines l JOIN ledger_entries e ON e.id = l.entry_id
+         WHERE l.account LIKE 'GL:nostro:%' AND e.at >= $1 AND e.instruction_id IS NOT NULL
+         ORDER BY l.id
+         LIMIT $2",
+    )
+    .bind(p.since)
+    .bind(MAX_NOSTRO_LINES + 1)
+    .fetch_all(&mut *conn)
+    .await?;
+    let truncated = rows.len() as i64 > MAX_NOSTRO_LINES;
+    let lines = rows
+        .into_iter()
+        .take(MAX_NOSTRO_LINES as usize)
+        .map(|(at, instruction_id, currency, amount_minor)| NostroLine {
+            at,
+            instruction_id,
+            currency,
+            amount_minor,
+        })
+        .collect();
+    let fx_gain_loss_minor =
+        crate::ledger::posted(&mut conn, crate::ledger::GL_FX_GAIN_LOSS).await?;
+    Ok(Json(NostroLedger {
+        lines,
+        truncated,
+        fx_gain_loss_minor,
+    }))
 }

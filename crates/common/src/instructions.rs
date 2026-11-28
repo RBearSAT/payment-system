@@ -265,9 +265,14 @@ pub struct Instruction {
     /// and the quote that fixed the rate. `amount_minor` is what the payee receives.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fx: Option<crate::fx::FxDetails>,
-    /// Failed: why, when the bank said.
+    /// Failed: why, when the bank said; cancelled by the Bank itself (a payment abroad
+    /// left pending too long): why.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_reason: Option<String>,
+    /// A payment abroad that completed: what its currency cost the Bank, at the
+    /// correspondent's rate (see `correspondent::Conversion`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settled: Option<crate::correspondent::Conversion>,
     /// Who submitted it: an Identity user name, from their identity token.
     pub submitted_by: String,
     /// Paid by book to someone at this Bank (the creditor is their EXT- payee entry):
@@ -486,6 +491,10 @@ pub struct StatusChange {
     /// Why it failed, in the bank's words ("account closed"). Only with `failed`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// A payment abroad that completed: what the correspondent charged for its currency.
+    /// Required then, and only then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversion: Option<crate::correspondent::Conversion>,
 }
 
 /// The longest failure reason kept.

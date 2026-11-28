@@ -92,6 +92,20 @@ impl SettlementClient {
     }
 
     /// Instructions waiting for the bank's answer (newest first, up to 200).
+    /// What the ledger moved through the nostro accounts since `since`.
+    pub async fn nostro(
+        &self,
+        since: chrono::DateTime<chrono::Utc>,
+    ) -> Result<common::settlement::NostroLedger, BrokerError> {
+        let since = since.to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+        self.send(
+            self.http
+                .get(self.url("/settlement/nostro"))
+                .query(&[("since", since)]),
+        )
+        .await
+    }
+
     pub async fn submitted(&self) -> Result<Vec<Instruction>, BrokerError> {
         self.send(
             self.http
@@ -106,6 +120,7 @@ impl SettlementClient {
         id: i64,
         status: InstructionStatus,
         reason: Option<&str>,
+        conversion: Option<common::correspondent::Conversion>,
     ) -> Result<Instruction, BrokerError> {
         self.send(
             self.http
@@ -113,6 +128,7 @@ impl SettlementClient {
                 .json(&StatusChange {
                     status,
                     reason: reason.map(str::to_string),
+                    conversion,
                 }),
         )
         .await

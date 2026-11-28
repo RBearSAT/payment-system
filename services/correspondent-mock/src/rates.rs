@@ -76,6 +76,13 @@ impl Rates {
         })
     }
 
+    /// Units of `currency` one US dollar buys now (after letting the rates drift): the
+    /// rate it deals at when it pays.
+    pub fn usd_to(&mut self, currency: &str) -> Option<Decimal> {
+        self.drift();
+        self.usd.get(currency).copied()
+    }
+
     fn drift(&mut self) {
         if self.fixed {
             return;
