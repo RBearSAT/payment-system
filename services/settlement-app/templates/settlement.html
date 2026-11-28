@@ -46,7 +46,7 @@
               <td>{{ a.reference }}</td>
               <td class="nowrap">{{ a.rail }}</td>
               <td class="num nowrap"><strong>{{ a.amount }}</strong> {{ a.currency }}</td>
-              <td class="muted">#{{ a.batch_id }}</td>
+              <td><a href="{{ app.base }}/batches/{{ a.batch_id }}">#{{ a.batch_id }}</a></td>
               <td class="row-actions">
                 {% if a.from_correspondent %}
                   <span class="muted" title="The correspondent bank answers; this app records it by itself">Reported by the correspondent</span>
@@ -119,7 +119,7 @@
         <tbody>
           {% for b in batches %}
             <tr>
-              <td class="muted">{{ b.id }}</td>
+              <td><a href="{{ app.base }}/batches/{{ b.id }}">#{{ b.id }}</a></td>
               <td class="nowrap">{{ b.created }}</td>
               <td>{{ b.rail }}</td>
               <td class="num">{{ b.count }}</td>

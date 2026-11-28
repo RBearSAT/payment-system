@@ -5,6 +5,7 @@
 //! | GET    | `/`       | Pending instructions per rail, and the latest batches       |
 //! | POST   | `/files`  | Write the transaction file for one rail, then back to `/`   |
 //! | POST   | `/results/{id}` | Record the bank's answer: `completed` or `failed`     |
+//! | GET    | `/batches/{id}` | One batch: its file, totals and every entry in it (masked) |
 //!
 //! Writing a file:
 //!
@@ -37,7 +38,7 @@ use common::{
     broker::BrokerError,
     instructions::{Instruction, InstructionStatus, Rail},
     money,
-    settlement::{Batch, BatchStatus, Claim, SettlementItem},
+    settlement::{Batch, BatchDetail, BatchStatus, Claim, SettlementItem},
     webapp::{AppContext, AppInfo, Notice, PageError, capitalize, render},
 };
 use sealing::OpeningKey;
@@ -67,6 +68,10 @@ pub fn routes(settlement: Arc<Settlement>) -> Router<AppContext> {
             "/",
             get(move |State(ctx), Query(q)| overview(s1.clone(), ctx, q)),
         )
+        .route("/batches/{id}", {
+            let s = settlement.clone();
+            get(move |State(ctx), Path(id), Query(q)| batch_page(s.clone(), ctx, id, q))
+        })
         .route("/files", {
             let s = settlement.clone();
             post(move |Form(form)| write_file(s.clone(), form))
@@ -382,6 +387,9 @@ async fn page(
 #[derive(Deserialize)]
 struct ResultForm {
     status: String,
+    /// Sent from a batch page: go back there.
+    #[serde(default)]
+    batch: String,
 }
 
 /// Record the bank's answer for one submitted instruction.
@@ -400,16 +408,26 @@ async fn record_result(
             "A bank result is either completed or failed.".into(),
         ));
     }
+    let from_batch = form.batch.trim().parse::<i64>().ok();
     match s.client.record_result(id, status, None, None).await {
         Ok(_) => {
             tracing::info!(instruction_id = id, %status, "bank result recorded");
-            Ok(Redirect::to(&format!(
-                "{}?recorded={id}&to={status}",
-                common::webapp::base()
-            ))
-            .into_response())
+            let back = match from_batch {
+                Some(b) => format!("{}/batches/{b}", common::webapp::base()),
+                None => common::webapp::base().to_string(),
+            };
+            Ok(Redirect::to(&format!("{back}?recorded={id}&to={status}")).into_response())
         }
         // E.g. it was already recorded, or its file isn't written yet: show why.
+        Err(BrokerError::Rejected(msg)) if from_batch.is_some() => {
+            let b = from_batch.unwrap_or_default();
+            let detail = s.client.batch(b).await?;
+            Ok(render_batch(
+                &ctx,
+                detail,
+                Some(Notice::error(capitalize(&msg))),
+            )?)
+        }
         Err(BrokerError::Rejected(msg)) => {
             let overview = s.client.overview().await?;
             let notice = Notice::error(capitalize(&msg));
@@ -614,4 +632,135 @@ fn produce(
         .map_err(|e| format!("writing {} failed: {e}", file.name))?;
     let contents = rail.via_correspondent().then_some(file.contents);
     Ok((file.name, sha, contents))
+}
+
+// ---- GET /batches/{id} ----
+
+#[derive(Template)]
+#[template(path = "batch.html")]
+struct BatchPage {
+    app: &'static AppInfo,
+    notice: Option<Notice>,
+    batch: BatchRow,
+    /// Sent to the correspondent: its id for the file.
+    correspondent_file_id: String,
+    entries: Vec<EntryRow>,
+    /// Each entry's result can be recorded here (its file is written, and it isn't
+    /// abroad, where the correspondent reports).
+    can_record: bool,
+    /// Bacs, SEPA or wire: the correspondent reports each result.
+    abroad: bool,
+}
+
+struct EntryRow {
+    id: i64,
+    kind: &'static str,
+    reference: String,
+    from: String,
+    to: String,
+    amount: String,
+    currency: String,
+    /// Abroad: "for 100.00 USD + 5.00 USD fee at 0.7821".
+    fx_note: String,
+    status: InstructionStatus,
+    failure_reason: String,
+    awaiting: bool,
+}
+
+#[derive(Deserialize)]
+struct BatchQuery {
+    recorded: Option<i64>,
+    to: Option<String>,
+}
+
+async fn batch_page(
+    s: Arc<Settlement>,
+    ctx: AppContext,
+    id: i64,
+    q: BatchQuery,
+) -> Result<Response, PageError> {
+    let detail = match s.client.batch(id).await {
+        Ok(d) => d,
+        Err(BrokerError::NotFound) => {
+            return Err(PageError::NotFound);
+        }
+        Err(e) => return Err(e.into()),
+    };
+    // Named from the batch, not echoed from the URL.
+    let notice = q.recorded.and_then(|r| {
+        let e = detail.entries.iter().find(|e| e.instruction.id == r)?;
+        let to = q.to.as_deref().unwrap_or_default();
+        (e.instruction.status.as_str() == to)
+            .then(|| Notice::info(format!("Instruction #{r} is now {to}.")))
+    });
+    render_batch(&ctx, detail, notice)
+}
+
+fn render_batch(
+    ctx: &AppContext,
+    detail: BatchDetail,
+    notice: Option<Notice>,
+) -> Result<Response, PageError> {
+    let written = detail.batch.status == BatchStatus::Written;
+    let abroad = detail.batch.rail.via_correspondent();
+    let correspondent_file_id = detail
+        .batch
+        .correspondent_file_id
+        .clone()
+        .unwrap_or_default();
+    let entries = detail
+        .entries
+        .into_iter()
+        .map(|e| {
+            let i = e.instruction;
+            EntryRow {
+                id: i.id,
+                kind: i.kind.as_str(),
+                fx_note: i
+                    .fx
+                    .as_ref()
+                    .map(|f| {
+                        format!(
+                            "for {} {}{} at {}",
+                            money::format_amount(f.source_amount_minor, &f.source_currency),
+                            f.source_currency,
+                            if f.fee_minor > 0 {
+                                format!(
+                                    " + {} {} fee",
+                                    money::format_amount(f.fee_minor, &f.source_currency),
+                                    f.source_currency
+                                )
+                            } else {
+                                String::new()
+                            },
+                            f.rate
+                        )
+                    })
+                    .unwrap_or_default(),
+                amount: money::format_amount(i.amount_minor, &i.currency),
+                currency: i.currency,
+                reference: i.reference,
+                from: e.debtor,
+                to: e.creditor,
+                awaiting: i.status == InstructionStatus::Submitted,
+                failure_reason: i.failure_reason.unwrap_or_default(),
+                status: i.status,
+            }
+        })
+        .collect();
+    let status = if notice.as_ref().is_some_and(|n| n.is_error) {
+        axum::http::StatusCode::BAD_REQUEST
+    } else {
+        axum::http::StatusCode::OK
+    };
+    let page = render(BatchPage {
+        app: ctx.app,
+        notice,
+        batch: BatchRow::from(detail.batch),
+        correspondent_file_id,
+        entries,
+        can_record: written && !abroad,
+        abroad,
+    })?;
+    Ok((status, page).into_response())
 }

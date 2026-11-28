@@ -5,6 +5,7 @@
 //! |--------|------------------------------------|-----------------------------------------|
 //! | GET    | `/settlement`                      | Pending counts per rail + latest batches |
 //! | POST   | `/settlement/batches`              | Claim pending instructions on one rail  |
+//! | GET    | `/settlement/batches/{id}`         | One batch and its entries (numbers masked, never sealed) |
 //! | POST   | `/settlement/batches/{id}/written` | The file is in the outbox               |
 //! | POST   | `/settlement/batches/{id}/release` | It couldn't be written: back to pending |
 //! | GET    | `/settlement/reseal`               | Numbers still sealed under an old reference |
@@ -30,9 +31,9 @@ use common::{
     billers::MailingAddress,
     instructions::{Instruction, Rail},
     settlement::{
-        Batch, BatchReleased, BatchWritten, CheckPayee, Claim, ClaimRequest, CurrencyTotal,
-        MAX_BATCH, Overview, RailCount, ResealItem, ResealList, Resealed, SettlementItem,
-        SettlementParty, Skipped,
+        Batch, BatchDetail, BatchEntry, BatchReleased, BatchWritten, CheckPayee, Claim,
+        ClaimRequest, CurrencyTotal, MAX_BATCH, Overview, RailCount, ResealItem, ResealList,
+        Resealed, SettlementItem, SettlementParty, Skipped,
     },
 };
 use sqlx::{AssertSqlSafe, PgConnection};
@@ -56,6 +57,7 @@ pub fn routes(state: AppState) -> Router<AppState> {
     Router::new()
         .route("/settlement", get(overview))
         .route("/settlement/batches", post(claim))
+        .route("/settlement/batches/{id}", get(batch_detail))
         .route("/settlement/batches/{id}/written", post(written))
         .route("/settlement/batches/{id}/release", post(release))
         .route("/settlement/reseal", get(reseal_list).post(reseal))
@@ -177,6 +179,58 @@ async fn overview(State(s): State<AppState>) -> Result<Json<Overview>, AppError>
         batches,
         claimed,
     }))
+}
+
+// ---- GET /settlement/batches/{id} ----
+
+/// One batch with its entries, each party named and masked as everywhere else: what the
+/// file held, without opening anything.
+async fn batch_detail(
+    State(s): State<AppState>,
+    Path(id): Path<i64>,
+) -> Result<Json<BatchDetail>, AppError> {
+    let mut conn = s.db.acquire().await?;
+    let batch = load_batches(&mut conn, Some(id), false, 1)
+        .await?
+        .pop()
+        .ok_or(AppError::NotFound)?;
+    let instructions = sqlx::query_as::<_, instructions::Row>(
+        "SELECT * FROM payment_instructions WHERE batch_id = $1 ORDER BY id",
+    )
+    .bind(id)
+    .fetch_all(&mut *conn)
+    .await?
+    .into_iter()
+    .map(instructions::Row::into_instruction)
+    .collect::<Result<Vec<Instruction>, _>>()?;
+    let refs: Vec<&str> = instructions
+        .iter()
+        .flat_map(|i| [i.debtor_account.as_str(), i.creditor_account.as_str()])
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let labels: HashMap<String, String> = sqlx::query_as::<_, accounts::Row>(AssertSqlSafe(
+        format!("SELECT {PUBLIC_COLUMNS} FROM account_directory WHERE account_ref = ANY($1)"),
+    ))
+    .bind(&refs)
+    .fetch_all(&mut *conn)
+    .await?
+    .into_iter()
+    .map(|r| {
+        let a = r.into_account()?;
+        Ok((a.account_ref.clone(), a.short_label()))
+    })
+    .collect::<Result<_, AppError>>()?;
+    let label = |r: &str| labels.get(r).cloned().unwrap_or_else(|| r.to_string());
+    let entries = instructions
+        .into_iter()
+        .map(|i| BatchEntry {
+            debtor: label(&i.debtor_account),
+            creditor: label(&i.creditor_account),
+            instruction: i,
+        })
+        .collect();
+    Ok(Json(BatchDetail { batch, entries }))
 }
 
 // ---- POST /settlement/batches ----

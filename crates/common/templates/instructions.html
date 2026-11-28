@@ -74,7 +74,7 @@
                 <div>→ <code>{{ p.to.account_ref }}</code>{% if !p.to.detail.is_empty() %} <span class="muted">{{ p.to.detail }}</span>{% endif %}</div>
               </td>
               <td>{{ p.reference }}</td>
-              <td class="nowrap">{{ p.rail }}</td>
+              <td class="nowrap">{{ p.rail }}{% if let Some(b) = p.batch %}<div class="muted"><a href="/money/settlement/batches/{{ b }}">batch #{{ b }}</a></div>{% endif %}</td>
               <td class="num nowrap"><strong>{{ p.amount }}</strong> {{ p.currency }}{% if let Some(n) = p.fx_note %}<div class="muted fx-note">{{ n }}</div>{% endif %}</td>
               <td><span class="status status-{{ p.status }}">{{ p.status }}</span>{% if let Some(r) = p.failure_reason %}<div class="muted failure-reason">{{ r }}</div>{% endif %}</td>
               <td class="row-actions">

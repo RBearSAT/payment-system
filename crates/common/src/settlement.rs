@@ -162,6 +162,25 @@ pub struct BatchReleased {
     pub error: String,
 }
 
+/// `GET /settlement/batches/{id}`: one batch and what's in it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BatchDetail {
+    pub batch: Batch,
+    /// Its entries, by instruction id. Empty once released: they went back to pending.
+    pub entries: Vec<BatchEntry>,
+}
+
+/// One instruction in a batch, as the batch page shows it: no sealed numbers, only
+/// what's already masked.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BatchEntry {
+    pub instruction: crate::instructions::Instruction,
+    /// e.g. "ACC-00000001 · Jane Doe · Checking XXXXXX0001 · USD"; the reference alone if
+    /// the account is gone.
+    pub debtor: String,
+    pub creditor: String,
+}
+
 /// Response of `GET /settlement`: what's waiting, and the latest batches.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Overview {

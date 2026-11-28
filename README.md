@@ -1075,6 +1075,7 @@ Without the right one: 401 (none or unknown) or 403 (the other token).
 | GET | `/summary` | app | Counts of instructions (by kind and status) and accounts (by family and status), completed volume per kind and currency, and files written; a user's count only what they may see; used by the hub |
 | GET | `/settlement` | settlement | Pending per rail and the latest batches |
 | POST | `/settlement/batches` | settlement | `{"rail": "ach"}`: claim pending instructions; returns them with sealed numbers |
+| GET | `/settlement/batches/{id}` | settlement | One batch and its entries, by id: each instruction with its parties' masked labels, no sealed numbers; 404 if there's none |
 | POST | `/settlement/batches/{id}/written` | settlement | `{"file_name", "file_sha256"}` |
 | POST | `/settlement/batches/{id}/release` | settlement | `{"error"}`: its instructions go back to pending |
 | GET | `/settlement/reseal` | settlement | Numbers still sealed under an old reference (accounts from before the families) |
@@ -1178,7 +1179,8 @@ Kubernetes.
 |---|---|---|
 | GET | `/` | Pending per rail, write buttons, instructions awaiting the bank, and the latest batches |
 | POST | `/files` | `rail=ach` etc.: write that rail's file, then redirect |
-| POST | `/results/{id}` | `status=completed` or `failed`: record the bank's answer, then redirect |
+| POST | `/results/{id}` | `status=completed` or `failed`: record the bank's answer, then redirect (to the batch page, with `batch=`) |
+| GET | `/batches/{id}` | One batch: rail, status, file name and SHA-256, totals, and every entry (parties masked, from the Bank's records, never the file), with Complete / Fail for each check or ACH entry awaiting the bank |
 
 **Every component** (port 3000 in the container). Every page above needs a session, and
 every `POST` must come from the Bank's own pages; `/health` and the stylesheet are the
