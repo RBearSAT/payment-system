@@ -3,6 +3,7 @@
     python tests/regression.py            # build, run, clean up
     python tests/regression.py --keep     # keep the logs, keys and outbox files afterwards
     python tests/regression.py --no-build # use the debug binaries already built
+    python tests/regression.py --only billers,web  # just those areas (and what they need)
 
 It starts a throwaway stack: its own Postgres (a Docker container), the Broker, Identity,
 the Bank, the Payment, Transfer, Disbursement, Bill payment, Account, External account,
@@ -2829,9 +2830,6 @@ def settlement_file_tests(R, I, outbox):
 
 MIGRATIONS = os.path.join(REPO, "services", "broker", "migrations")
 FAMILIES_MIGRATION = "20261128000000_account_families.sql"
-BILLERS_MIGRATION = "20261204000000_billers.sql"
-CARDS_MIGRATION = "20261205000000_cards_are_bills.sql"
-LEDGER_MIGRATION = "20261207000000_ledger.sql"
 
 
 def lpsql(sql, db="legacy"):
@@ -2848,149 +2846,36 @@ def psql_in(db, sql=None, stdin=None):
     return out.stdout.strip()
 
 
-def bills_migration_tests():
-    """A database from before the biller directory, with a bill that names a bank account
-    instead of a biller: the migration closes it (a biller needs an address it never had),
-    keeping its history."""
-    import hashlib
-    start("Migration: bills from before the directory")
-    psql("CREATE DATABASE prebillers")
-    files = sorted(f for f in os.listdir(MIGRATIONS) if f.endswith(".sql"))
-    older = files[:files.index(BILLERS_MIGRATION)]
-    psql_in("prebillers", stdin="""CREATE TABLE _sqlx_migrations (
-        version BIGINT PRIMARY KEY, description TEXT NOT NULL,
-        installed_on TIMESTAMPTZ NOT NULL DEFAULT now(), success BOOLEAN NOT NULL,
-        checksum BYTEA NOT NULL, execution_time BIGINT NOT NULL);""")
-    for name in older:
-        sql = open(os.path.join(MIGRATIONS, name), "rb").read()
-        psql_in("prebillers", stdin=sql.decode("utf-8"))
-        version, desc = name[:-4].split("_", 1)
-        lpsql(f"INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) "
-              f"VALUES ({version}, '{desc.replace('_', ' ')}', true, "
-              f"'\\x{hashlib.sha384(sql).hexdigest()}', 1)", db="prebillers")
-    seal = "00" * 60
-    fp = lambda n: f"decode(repeat('{n:02x}', 32), 'hex')"
-    lpsql("INSERT INTO account_refs (account_ref, family) VALUES ('EXT-00000001', 'external'), "
-          "('BIL-00000002', 'billing')", db="prebillers")
-    lpsql("INSERT INTO external_accounts (account_ref, name, currency, kind, routing_number, account_type, number_sealed, "
-          f"number_masked, fingerprint, sealed_ref, owner) VALUES ('EXT-00000001', 'Old Power Bank', 'USD', 'us_bank', "
-          f"'021000021', 'checking', decode('{seal}', 'hex'), 'XXXX1234', {fp(1)}, 'EXT-00000001', 'rbeartest')",
-          db="prebillers")
-    lpsql("INSERT INTO billing_accounts (account_ref, name, linked_account, number_sealed, number_masked, "
-          f"fingerprint, owner) VALUES ('BIL-00000002', 'Old Power', 'EXT-00000001', decode('{seal}', 'hex'), "
-          f"'XX99', {fp(2)}, 'rbeartest')", db="prebillers")
-    out = broker_migrate(BROKER_DB_PASSWORD, url=ADMIN_URL.replace("/payments?", "/prebillers?"))
-    check("broker migrate runs over a database that has bills", out.returncode == 0, out.stderr[-300:])
-    row = lpsql("SELECT status || '|' || coalesce(biller_id::text, 'none') || '|' || name FROM billing_accounts",
-                db="prebillers")
-    check("... and closes them, with no biller, keeping their name", row == "closed|none|Old Power", row)
-    row = lpsql("SELECT kind || '|' || status || '|' || coalesce(biller_name, 'none') FROM account_directory "
-                "WHERE account_ref = 'BIL-00000002'", db="prebillers")
-    check("... still listed as a closed bill", row == "biller|closed|none", row)
-
-
-def cards_migration_tests():
-    """A database from before cards became bills, with an open and a frozen external card
-    and an instruction still waiting on the card rail: the migration closes the cards and
-    cancels the instruction (it could never be filed now), logging both."""
-    import hashlib
-    start("Migration: cards become bills")
-    db = "precards"
-    psql(f"CREATE DATABASE {db}")
-    files = sorted(f for f in os.listdir(MIGRATIONS) if f.endswith(".sql"))
-    older = files[:files.index(CARDS_MIGRATION)]
-    psql_in(db, stdin="""CREATE TABLE _sqlx_migrations (
-        version BIGINT PRIMARY KEY, description TEXT NOT NULL,
-        installed_on TIMESTAMPTZ NOT NULL DEFAULT now(), success BOOLEAN NOT NULL,
-        checksum BYTEA NOT NULL, execution_time BIGINT NOT NULL);""")
-    for name in older:
-        sql = open(os.path.join(MIGRATIONS, name), "rb").read()
-        psql_in(db, stdin=sql.decode("utf-8"))
-        version, desc = name[:-4].split("_", 1)
-        lpsql(f"INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) "
-              f"VALUES ({version}, '{desc.replace('_', ' ')}', true, "
-              f"'\\x{hashlib.sha384(sql).hexdigest()}', 1)", db=db)
-    seal = "00" * 60
-    fp = lambda n: f"decode(repeat('{n:02x}', 32), 'hex')"
-    lpsql("INSERT INTO account_refs (account_ref, family) VALUES ('EXT-00000001', 'external'), "
-          "('EXT-00000002', 'external'), ('EXT-00000003', 'external')", db=db)
-    for n, status in ((1, "active"), (2, "frozen")):
-        lpsql("INSERT INTO external_accounts (account_ref, name, currency, kind, card_brand, card_exp_month, "
-              "card_exp_year, number_sealed, number_masked, fingerprint, sealed_ref, owner, status) VALUES "
-              f"('EXT-0000000{n}', 'Old Card {n}', 'USD', 'card', 'visa', 12, 2030, decode('{seal}', 'hex'), "
-              f"'XXXX4242', {fp(n)}, 'EXT-0000000{n}', 'rbeartest', '{status}')", db=db)
-    lpsql("INSERT INTO external_accounts (account_ref, name, currency, kind, routing_number, account_type, "
-          "number_sealed, number_masked, fingerprint, sealed_ref, owner) VALUES ('EXT-00000003', 'Old Bank', "
-          f"'USD', 'us_bank', '021000021', 'checking', decode('{seal}', 'hex'), 'XXXX1234', {fp(3)}, "
-          "'EXT-00000003', 'rbeartest')", db=db)
-    for status in ("pending", "cancelled"):
-        lpsql("INSERT INTO payment_instructions (kind, amount_minor, currency, debtor_account, creditor_account, "
-              f"reference, rail, status, submitted_by) VALUES ('payment', 5000, 'USD', 'EXT-00000003', "
-              f"'EXT-00000001', 'old card {status}', 'card', '{status}', 'rbeartest')", db=db)
-    out = broker_migrate(BROKER_DB_PASSWORD, url=ADMIN_URL.replace("/payments?", f"/{db}?"))
-    check("broker migrate runs over a database with open external cards", out.returncode == 0, out.stderr[-300:])
-    rows = lpsql("SELECT string_agg(account_ref || ':' || status, ',' ORDER BY account_ref) FROM external_accounts",
-                 db=db)
-    check("... closes them, open or frozen, and leaves bank accounts as they were",
-          rows == "EXT-00000001:closed,EXT-00000002:closed,EXT-00000003:active", rows)
-    rows = lpsql("SELECT string_agg(reference || ':' || status, ',' ORDER BY id) FROM payment_instructions", db=db)
-    check("... cancels what was waiting on the card rail, and keeps the rest of its history",
-          rows == "old card pending:cancelled,old card cancelled:cancelled", rows)
-    rows = lpsql("SELECT string_agg(action || ' ' || target, ',' ORDER BY id) FROM audit_log "
-                 "WHERE actor = 'migration'", db=db)
-    check("... logging each change",
-          rows == "instruction.status instruction 1,account.status account EXT-00000001,"
-                  "account.status account EXT-00000002", rows)
+def past_migration_tests():
+    """What the one-off data migrations left behind, checked on the database the suite
+    ran on. (They converted bills from before the biller directory, closed external cards
+    when cards became bills, and opened the ledger with balances; the cluster has run
+    them, and a new database has nothing for them to convert, so their rules are what's
+    left to keep.)"""
+    start("Migration: what past migrations leave in force")
+    want = {
+        "billing_accounts_open_has_biller": "an open bill always has a biller",
+        "external_accounts_cards_closed": "an external card is never open",
+        "billers_private_until_electronic": "a biller is private exactly while it has no bank details",
+        "fx_fee_with_fx": "a payment abroad always records its fee",
+        "entry_instruction": "a ledger entry for a payment names it",
+    }
+    have = set(psql("SELECT conname FROM pg_constraint").split())
+    for name, rule in want.items():
+        check(f"{rule} ({name})", name in have)
+    trig = psql("SELECT count(*) FROM pg_trigger WHERE tgname = 'ledger_lines_balance'")
+    check("every ledger entry must balance (ledger_lines_balance)", trig == "1", trig)
+    off = psql("SELECT count(*) FROM (SELECT entry_id, currency FROM ledger_lines GROUP BY entry_id, currency "
+               "HAVING sum(amount_minor) <> 0) x")
+    check("... and every entry the suite posted does", off == "0", off)
     try:
-        lpsql("UPDATE external_accounts SET status = 'active' WHERE account_ref = 'EXT-00000001'", db=db)
-        reopened = True
-    except RuntimeError:
-        reopened = False
-    check("... and an external card can't be open again, even in the database", not reopened)
-
-
-def ledger_migration_tests():
-    """A database from before the ledger, with deposits active, frozen and closed and a
-    payment out still pending: each deposit that isn't closed opens with $10,000.00."""
-    import hashlib
-    start("Migration: the ledger's opening balances")
-    db = "preledger"
-    psql(f"CREATE DATABASE {db}")
-    files = sorted(f for f in os.listdir(MIGRATIONS) if f.endswith(".sql"))
-    older = files[:files.index(LEDGER_MIGRATION)]
-    psql_in(db, stdin="""CREATE TABLE _sqlx_migrations (
-        version BIGINT PRIMARY KEY, description TEXT NOT NULL,
-        installed_on TIMESTAMPTZ NOT NULL DEFAULT now(), success BOOLEAN NOT NULL,
-        checksum BYTEA NOT NULL, execution_time BIGINT NOT NULL);""")
-    for name in older:
-        sql = open(os.path.join(MIGRATIONS, name), "rb").read()
-        psql_in(db, stdin=sql.decode("utf-8"))
-        version, desc = name[:-4].split("_", 1)
-        lpsql(f"INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) "
-              f"VALUES ({version}, '{desc.replace('_', ' ')}', true, "
-              f"'\\x{hashlib.sha384(sql).hexdigest()}', 1)", db=db)
-    seal = "00" * 60
-    for n, status in ((1, "active"), (2, "frozen"), (3, "closed")):
-        ref = f"ACC-0000000{n}"
-        lpsql(f"INSERT INTO account_refs (account_ref, family) VALUES ('{ref}', 'bank')", db=db)
-        lpsql("INSERT INTO bank_accounts (account_ref, name, kind, routing_number, account_type, number_sealed, "
-              f"number_masked, fingerprint, owner, status) VALUES ('{ref}', 'Old Deposit {n}', 'deposit', "
-              f"'021000021', 'checking', decode('{seal}', 'hex'), 'XXXX000{n}', "
-              f"decode(repeat('{n:02x}', 32), 'hex'), 'rbeartest', '{status}')", db=db)
-    out = broker_migrate(BROKER_DB_PASSWORD, url=ADMIN_URL.replace("/payments?", f"/{db}?"))
-    check("broker migrate adds the ledger to a database with deposits", out.returncode == 0, out.stderr[-300:])
-    rows = lpsql("SELECT string_agg(account_ref || ':' || coalesce(balance_minor::text, '-'), ',' "
-                 "ORDER BY account_ref) FROM account_directory", db=db)
-    check("... each deposit that isn't closed opens with 10,000.00 (a closed one with nothing)",
-          rows == "ACC-00000001:1000000,ACC-00000002:1000000,ACC-00000003:0", rows)
-    rows = lpsql("SELECT account || ' ' || sum(amount_minor) FROM ledger_lines GROUP BY account ORDER BY account",
-                 db=db)
-    check("... against the opening account, so the books balance",
-          rows.splitlines() == ["ACC-00000001 1000000", "ACC-00000002 1000000", "GL:opening -2000000"], rows)
-    rows = lpsql("SELECT string_agg(target || ': ' || detail, ',' ORDER BY id) FROM audit_log "
-                 "WHERE action = 'ledger.opening'", db=db)
-    check("... logging each", rows == "ACC-00000001: opening balance of 10,000.00 USD: the ledger began,"
-                                      "ACC-00000002: opening balance of 10,000.00 USD: the ledger began", rows)
+        psql("UPDATE external_accounts SET status = 'active' WHERE kind = 'card'")
+        n = psql("SELECT count(*) FROM external_accounts WHERE kind = 'card' AND status <> 'closed'")
+        check("... the rules hold on the data too: no open external card", n == "0", n)
+    except RuntimeError as e:
+        check("... the rules hold on the data too: reopening a card is refused", "cards_closed" in str(e), str(e)[:160])
+    n = psql("SELECT count(*) FROM billing_accounts WHERE biller_id IS NULL AND status <> 'closed'")
+    check("... and no open bill without a biller", n == "0", n)
 
 
 def migration_tests(keys, R):
@@ -4446,12 +4331,54 @@ def start_db():
     raise RuntimeError("Postgres didn't start")
 
 
+# The areas after the accounts and instructions every one needs: (name, run, what it
+# needs first). In this order; a full run runs them all.
+STEPS = [
+    ("owners", lambda c: owner_tests(), ()),
+    ("fx", lambda c: fx_tests(c["R"]), ()),
+    ("settlement", lambda c: settlement_file_tests(c["R"], c["I"], c["outbox"]), ()),
+    ("book", lambda c: book_payee_tests(c["R"]), ("settlement",)),
+    ("billers", lambda c: biller_switch_tests(c["R"]), ("owners",)),
+    ("correspondent", lambda c: correspondent_tests(c["R"], c["I"], c["outbox"]), ("fx", "settlement")),
+    ("recovery", lambda c: recovery_tests(c["R"], c["outbox"]), ("settlement",)),
+    ("idempotency", lambda c: idempotency_tests(c["R"]), ()),
+    ("migration", lambda c: (migration_tests(c["keys"], c["R"]), past_migration_tests()), ("settlement",)),
+    ("settlement-api", lambda c: settlement_api_tests(c["R"]), ("settlement",)),
+    ("ledger", lambda c: ledger_tests(c["R"]), ("settlement",)),
+    ("fx-expiry", lambda c: fx_expiry_tests(c["R"]), ("fx",)),
+    ("access", lambda c: access_tests(c["R"]), ()),
+    ("tls", lambda c: tls_tests(), ()),
+    ("database", lambda c: database_tests(c["keys"]), ()),
+    ("audit", lambda c: audit_tests(c["R"]), ("settlement",)),
+    ("web", lambda c: web_tests(c["R"]), ("owners", "billers", "settlement")),
+    ("web-fx", lambda c: web_fx_tests(c["R"]), ("fx", "correspondent")),
+    ("bank", lambda c: bank_tests(), ()),
+    ("identity", lambda c: identity_tests(), ()),
+    ("leak", lambda c: leak_tests(c["outbox"]), ("settlement", "migration")),
+]
+
+
 def main():
     global WORK, CERTS, ADMIN_URL
     ap = argparse.ArgumentParser(description="End-to-end regression test for the payment system.")
     ap.add_argument("--keep", action="store_true", help="keep logs, keys and outbox files")
     ap.add_argument("--no-build", action="store_true", help="don't run cargo build first")
+    ap.add_argument("--only", metavar="AREAS",
+                    help="comma-separated areas to run (with what they need), e.g. billers,web; "
+                         f"one of: {', '.join(n for n, _, _ in STEPS)}. The full run is what counts: "
+                         "a PR runs it all")
     args = ap.parse_args()
+    only = None
+    if args.only:
+        only = {a.strip() for a in args.only.split(",") if a.strip()}
+        unknown = only - {n for n, _, _ in STEPS}
+        if unknown:
+            ap.error(f"unknown areas: {', '.join(sorted(unknown))}")
+        # What they need, run first (in the usual order).
+        # (Later areas need earlier ones; one pass from the end catches what those need.)
+        for n, _, needs in reversed(STEPS):
+            if n in only:
+                only |= set(needs)
     if not args.no_build:
         print("building...", flush=True)
         subprocess.run(["cargo", "build", "--workspace", "--locked", "--quiet"], cwd=REPO, check=True)
@@ -4466,32 +4393,13 @@ def main():
     start_db()
     try:
         outbox, keys = boot()
+        # Every area needs the accounts and instructions these make.
         A = accounts_tests()
         R, I = instruction_tests(A)
-        owner_tests()
-        fx_tests(R)
-        settlement_file_tests(R, I, outbox)
-        book_payee_tests(R)
-        biller_switch_tests(R)
-        correspondent_tests(R, I, outbox)
-        recovery_tests(R, outbox)
-        idempotency_tests(R)
-        migration_tests(keys, R)
-        bills_migration_tests()
-        cards_migration_tests()
-        ledger_migration_tests()
-        settlement_api_tests(R)
-        ledger_tests(R)
-        fx_expiry_tests(R)
-        access_tests(R)
-        tls_tests()
-        database_tests(keys)
-        audit_tests(R)
-        web_tests(R)
-        web_fx_tests(R)
-        bank_tests()
-        identity_tests()
-        leak_tests(outbox)
+        ctx = {"R": R, "I": I, "outbox": outbox, "keys": keys}
+        for name, run, _ in STEPS:
+            if only is None or name in only:
+                run(ctx)
     except Exception as e:  # report and stop, don't hang
         import traceback
         traceback.print_exc()
