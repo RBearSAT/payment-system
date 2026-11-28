@@ -29,8 +29,8 @@ static PAGES: InstructionPages = InstructionPages {
     from_label: "Paid from",
     to_label: "Paid to",
     reference_placeholder: "e.g. Refund for order 1001",
-    from_families: instruction_pages::BANK_AND_EXTERNAL,
-    to_families: instruction_pages::BANK_AND_EXTERNAL,
+    from: instruction_pages::bank_or_external,
+    to: instruction_pages::bank_or_external,
 };
 
 #[tokio::main]

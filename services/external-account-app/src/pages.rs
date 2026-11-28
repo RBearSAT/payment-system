@@ -2,7 +2,7 @@
 //!
 //! | Method | Path                     | What                                                |
 //! |--------|--------------------------|-----------------------------------------------------|
-//! | GET    | `/`                      | Funding tab: EXT- accounts (`?status=` tabs) + open-account form (`?new=card` etc. picks the kind) |
+//! | GET    | `/`                      | Funding tab: EXT- accounts (`?status=` tabs) + open-account form (`?new=uk_bank` etc. picks the kind; `?new=card` goes to Bills) |
 //! | POST   | `/accounts`              | Open an external account, then back to the list     |
 //! | POST   | `/accounts/{id}/status`  | Freeze / unfreeze / close, then back to the list (admins) |
 //! | POST   | `/accounts/{id}/owner`   | Give it to someone else (admins)                    |
@@ -23,7 +23,7 @@
 //!
 //! Every write ends in a redirect (Post/Redirect/Get), so refreshing never resubmits a
 //! form. A rejected form is re-shown with the user's input and the reason, **except**
-//! the account number, IBAN, card number or customer number: those are never echoed
+//! the account number, IBAN or customer number: those are never echoed
 //! back into a page. Accounts are shown by reference with masked numbers; this app
 //! never sees a full number again after sending it to the Broker.
 
@@ -35,7 +35,6 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
 };
-use chrono::Utc;
 use common::{
     accounts::{
         Account, AccountFamily, AccountKind, AccountStatus, ForeignScheme, NewAccountDetails,
@@ -70,23 +69,18 @@ pub fn routes() -> Router<AppContext> {
 
 /// The kinds the open-account form offers. UK, EU and other foreign accounts are all
 /// `foreign_bank` once opened; the form needs different fields for each.
+// Named like the API kinds they post (us_bank, uk_bank, ...), so all end in "Bank".
+#[allow(clippy::enum_variant_names)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FormKind {
     UsBank,
     UkBank,
     EuBank,
     OtherBank,
-    Card,
 }
 
 impl FormKind {
-    const ALL: [Self; 5] = [
-        Self::UsBank,
-        Self::UkBank,
-        Self::EuBank,
-        Self::OtherBank,
-        Self::Card,
-    ];
+    const ALL: [Self; 4] = [Self::UsBank, Self::UkBank, Self::EuBank, Self::OtherBank];
 
     fn as_str(self) -> &'static str {
         match self {
@@ -94,7 +88,6 @@ impl FormKind {
             Self::UkBank => "uk_bank",
             Self::EuBank => "eu_bank",
             Self::OtherBank => "other_bank",
-            Self::Card => "card",
         }
     }
 
@@ -104,7 +97,6 @@ impl FormKind {
             Self::UkBank => "UK bank",
             Self::EuBank => "EU bank (SEPA)",
             Self::OtherBank => "Other country",
-            Self::Card => "Card",
         }
     }
 
@@ -113,7 +105,7 @@ impl FormKind {
             Self::UsBank => Some("USD"),
             Self::UkBank => Some("GBP"),
             Self::EuBank => Some("EUR"),
-            Self::OtherBank | Self::Card => None,
+            Self::OtherBank => None,
         }
     }
 
@@ -121,7 +113,6 @@ impl FormKind {
         match self {
             Self::UsBank | Self::UkBank | Self::OtherBank => "Account number",
             Self::EuBank => "IBAN",
-            Self::Card => "Card number",
         }
     }
 }
@@ -170,7 +161,7 @@ struct Row {
     account_ref: String,
     name: String,
     kind: String,
-    /// Routing number, sort code or BIC, in full ("" for cards and billers).
+    /// Routing number, sort code or BIC, in full ("" for cards).
     bank_code: String,
     bank_code_label: &'static str,
     /// Always masked, e.g. "XXXXX6789".
@@ -381,6 +372,12 @@ async fn list(
     let filter = parse_filter(q.status.as_deref())?;
     let (kind, form_open) = match q.new.as_deref() {
         None | Some("") => (FormKind::UsBank, false),
+        // Cards used to be added here (old links): a card is a bill now.
+        Some("card") => {
+            return Ok(
+                Redirect::to(&format!("{}/bills#open", common::webapp::base())).into_response(),
+            );
+        }
         Some(k) => (k.parse().map_err(PageError::BadRequest)?, true),
     };
     let done = done_from(&q);
@@ -420,21 +417,15 @@ pub struct OpenForm {
     #[serde(default)]
     country: String,
     #[serde(default)]
-    exp_month: String,
-    #[serde(default)]
-    exp_year: String,
-    #[serde(default)]
     account_number: Sensitive,
     #[serde(default)]
     iban: Sensitive,
-    #[serde(default)]
-    card_number: Sensitive,
     /// Admins only: whose account it is (blank: the admin's own).
     #[serde(default)]
     owner: String,
 }
 
-/// What the form shows: never the account number, IBAN or card number.
+/// What the form shows: never the account number or IBAN.
 pub struct FormValues {
     kind: FormKind,
     name: String,
@@ -444,8 +435,6 @@ pub struct FormValues {
     sort_code: String,
     bic: String,
     country: String,
-    exp_month: String,
-    exp_year: String,
     owner: String,
 }
 
@@ -467,8 +456,6 @@ impl FormValues {
             sort_code: String::new(),
             bic: String::new(),
             country: String::new(),
-            exp_month: String::new(),
-            exp_year: String::new(),
             owner: String::new(),
         }
     }
@@ -497,8 +484,6 @@ impl OpenForm {
             sort_code: self.sort_code.clone(),
             bic: self.bic.clone(),
             country: self.country.clone(),
-            exp_month: self.exp_month.clone(),
-            exp_year: self.exp_year.clone(),
             owner: self.owner.clone(),
         }
     }
@@ -522,19 +507,6 @@ impl OpenForm {
                 country: self.country.clone(),
                 bic: self.bic.clone(),
                 account_number: self.account_number.clone(),
-            },
-            FormKind::Card => NewAccountDetails::Card {
-                card_number: self.card_number.clone(),
-                exp_month: self
-                    .exp_month
-                    .trim()
-                    .parse()
-                    .map_err(|_| "expiry month must be a number from 1 to 12")?,
-                exp_year: self
-                    .exp_year
-                    .trim()
-                    .parse()
-                    .map_err(|_| "expiry year must have 4 digits, e.g. 2030")?,
             },
         };
         Ok(NewExternalAccount {
@@ -564,7 +536,7 @@ async fn create(
     // Same rules as the Broker, so most mistakes are caught before anything is sent.
     // (The Broker has the last word on the Bank's own routing number and BIN.)
     let bank = BankIdentity::from_env().unwrap_or_default();
-    if let Err(msg) = new.clone().validate(Utc::now().date_naive(), &bank) {
+    if let Err(msg) = new.clone().validate(&bank) {
         return rejected(msg).await;
     }
     match ctx.broker.create_external_account(&new).await {

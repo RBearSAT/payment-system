@@ -5,7 +5,8 @@
 //! - **payment**: paying someone, e.g. a customer paying a merchant.
 //! - **transfer**: moving money between two accounts.
 //! - **disbursement**: paying money out, e.g. a refund, payroll or loan payout.
-//! - **bill payment**: a Bank account (ACC-) paying a biller (BIL-).
+//! - **bill payment**: a Bank deposit (ACC-) paying a bill (BIL-), or one of the Bank's own
+//!   credit cards (by book).
 //!
 //! Amounts are whole numbers of the currency's minor unit (cents for USD), never
 //! floating point, so there's no rounding.
@@ -148,7 +149,9 @@ pub enum Rail {
     Bacs,
     /// To an EU bank account: an ISO 20022 pain.001 file.
     Sepa,
-    /// To or from a card issued elsewhere: a card batch (CSV).
+    /// To or from a card issued elsewhere, before cards became bills: a card batch (CSV).
+    /// Kept for the history of those instructions; nothing new goes on it, and it has no
+    /// file any more.
     Card,
     /// To a bank account abroad, in its own currency: a cross-border pain.001 to the
     /// correspondent, who sends it on over SWIFT.
@@ -169,14 +172,7 @@ impl Rail {
         Self::Check,
     ];
     /// The rails the Settlement app writes files for.
-    pub const FILED: [Self; 6] = [
-        Self::Ach,
-        Self::Bacs,
-        Self::Sepa,
-        Self::Card,
-        Self::Wire,
-        Self::Check,
-    ];
+    pub const FILED: [Self; 5] = [Self::Ach, Self::Bacs, Self::Sepa, Self::Wire, Self::Check];
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -221,7 +217,8 @@ impl Rail {
         matches!(self, Self::Bacs | Self::Sepa | Self::Wire)
     }
 
-    /// Whether the Settlement app sends it in a file (everything but book transfers).
+    /// Whether it goes to a bank in a file (everything but book transfers; the card rail's
+    /// instructions did, before it closed).
     pub fn is_filed(self) -> bool {
         self != Self::Book
     }
@@ -530,6 +527,10 @@ mod tests {
     fn rails() {
         assert!(!Rail::Book.is_filed());
         assert!(Rail::FILED.iter().all(|r| r.is_filed()));
+        assert!(
+            !Rail::FILED.contains(&Rail::Card),
+            "cards are bills: no card files"
+        );
         for r in Rail::ALL {
             assert_eq!(r.as_str().parse::<Rail>().unwrap(), r);
             assert!(r.max_amount_minor() <= MAX_AMOUNT_MINOR);

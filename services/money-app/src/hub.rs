@@ -116,7 +116,7 @@ pub fn routes() -> anyhow::Result<Router<AppContext>> {
         component(
             "External accounts",
             "external-accounts",
-            "Accounts at other banks, cards and billers.",
+            "Accounts at other banks, bills and billers.",
             "EXTERNAL_ACCOUNTS",
             "/money/accounts",
             "http://external-account-app:3000",

@@ -544,12 +544,14 @@ pub enum NewAccountDetails {
         bic: String,
         account_number: Sensitive,
     },
-    Card {
-        card_number: Sensitive,
-        exp_month: u8,
-        exp_year: u16,
-    },
+    /// No longer opened: a card issued elsewhere is a bill now (see [`CARDS_ARE_BILLS`]).
+    /// The kind is still recognized so the refusal can say where to go instead; anything
+    /// sent with it (a card number) is dropped unread.
+    Card {},
 }
+
+/// Why a new external card is refused.
+pub const CARDS_ARE_BILLS: &str = "cards issued elsewhere aren't added here any more: a card is a bill, so add it under Bills with its issuer as the biller and the card number as your account number";
 
 impl NewAccountDetails {
     pub fn kind(&self) -> AccountKind {
@@ -593,10 +595,13 @@ pub struct ValidAccount {
 }
 
 impl NewExternalAccount {
-    /// Normalize and check everything. `today` decides whether a card has expired;
-    /// `bank` says which cards are the Bank's own (refused here). The Broker enforces
-    /// this on every open; the component calls it too, to check its form first.
-    pub fn validate(self, today: NaiveDate, bank: &BankIdentity) -> Result<ValidAccount, String> {
+    /// Normalize and check everything. `bank` gives the Bank's own routing number (a
+    /// payee with it is someone here). The Broker enforces this on every open; the
+    /// component calls it too, to check its form first.
+    pub fn validate(self, bank: &BankIdentity) -> Result<ValidAccount, String> {
+        if let NewAccountDetails::Card {} = self.details {
+            return Err(CARDS_ARE_BILLS.into());
+        }
         let name = clean_name(&self.name)?;
         let kind = self.details.kind();
         let scheme = self.details.scheme();
@@ -684,24 +689,7 @@ impl NewExternalAccount {
                 details.bic = Some(bic);
                 (number, identity)
             }
-            NewAccountDetails::Card {
-                card_number,
-                exp_month,
-                exp_year,
-            } => {
-                if bank.issued_card(card_number.compact().expose()) {
-                    return Err(
-                        "that's a card this Bank issued: it's already an ACC- account".into(),
-                    );
-                }
-                let (pan, brand) = account_rules::card_number(&card_number)?;
-                account_rules::card_expiry(exp_month, exp_year, today)?;
-                details.card_brand = Some(brand);
-                details.card_exp_month = Some(exp_month);
-                details.card_exp_year = Some(exp_year);
-                let identity = format!("card:{}", pan.expose());
-                (pan, identity)
-            }
+            NewAccountDetails::Card {} => return Err(CARDS_ARE_BILLS.into()),
         };
         details.number_masked = number.masked();
         Ok(ValidAccount {
@@ -737,8 +725,10 @@ pub struct NewBillingAccount {
     pub owner: Option<String>,
 }
 
-/// The longest customer number: the NACHA individual ID field.
-pub const MAX_CUSTOMER_NUMBER_LEN: usize = 15;
+/// The longest customer number: the individual ID field of a NACHA CIE entry, which is
+/// how bill payments go by ACH. Long enough for a card number (12–19 digits) when the
+/// biller is the card's issuer.
+pub const MAX_CUSTOMER_NUMBER_LEN: usize = 22;
 
 /// A new billing account that passed every check.
 #[derive(Debug)]
@@ -857,7 +847,7 @@ mod tests {
 
     #[test]
     fn validates_a_us_account() {
-        let a = us().validate(today(), &bank()).unwrap();
+        let a = us().validate(&bank()).unwrap();
         assert_eq!(a.name, "Jane Doe");
         assert_eq!(a.currency, "USD", "filled in from the kind");
         assert_eq!(a.kind, AccountKind::UsBank);
@@ -875,7 +865,7 @@ mod tests {
             account_number: Sensitive::new("0123456789"),
             account_type: UsAccountType::Checking,
         };
-        let v = a.validate(today(), &bank()).unwrap();
+        let v = a.validate(&bank()).unwrap();
         assert_eq!(
             v.book_identity
                 .as_ref()
@@ -884,28 +874,7 @@ mod tests {
             Some("bank:0123456789"),
             "the identity a deposit with that number has"
         );
-        assert!(
-            us().validate(today(), &bank())
-                .unwrap()
-                .book_identity
-                .is_none()
-        );
-        let pan = bank().card_number(7);
-        let card = NewExternalAccount {
-            owner: None,
-            name: "Jane".into(),
-            currency: "USD".into(),
-            details: NewAccountDetails::Card {
-                card_number: Sensitive::new(pan),
-                exp_month: 12,
-                exp_year: 2030,
-            },
-        };
-        assert!(
-            card.validate(today(), &bank())
-                .unwrap_err()
-                .contains("this Bank issued")
-        );
+        assert!(us().validate(&bank()).unwrap().book_identity.is_none());
     }
 
     #[test]
@@ -913,12 +882,12 @@ mod tests {
         let mut a = us();
         a.currency = "eur".into();
         assert_eq!(
-            a.validate(today(), &bank()).unwrap_err(),
+            a.validate(&bank()).unwrap_err(),
             "US bank accounts hold USD"
         );
         let mut a = us();
         a.currency = "usd".into();
-        assert!(a.validate(today(), &bank()).is_ok());
+        assert!(a.validate(&bank()).is_ok());
     }
 
     #[test]
@@ -932,7 +901,7 @@ mod tests {
                 account_number: Sensitive::new("31415926"),
             },
         }
-        .validate(today(), &bank())
+        .validate(&bank())
         .unwrap();
         assert_eq!(uk.kind, AccountKind::ForeignBank);
         assert_eq!(uk.details.scheme, Some(ForeignScheme::Bacs));
@@ -949,7 +918,7 @@ mod tests {
                 bic: "cobadeffxxx".into(),
             },
         }
-        .validate(today(), &bank())
+        .validate(&bank())
         .unwrap();
         assert_eq!(eu.currency, "EUR");
         assert_eq!(eu.details.scheme, Some(ForeignScheme::Sepa));
@@ -966,48 +935,37 @@ mod tests {
                 account_number: Sensitive::new("1234-5678901"),
             },
         };
-        let w = wire().validate(today(), &bank()).unwrap();
+        let w = wire().validate(&bank()).unwrap();
         assert_eq!(w.currency, "JPY");
         assert_eq!(w.details.scheme, Some(ForeignScheme::Wire));
         assert_eq!(w.details.country.as_deref(), Some("JP"));
         assert_eq!(w.number.expose(), "12345678901");
         let mut bad = wire();
         bad.currency = "USD".into();
-        assert!(bad.validate(today(), &bank()).unwrap_err().contains("CAD"));
+        assert!(bad.validate(&bank()).unwrap_err().contains("CAD"));
         let mut bad = wire();
         bad.details = NewAccountDetails::OtherBank {
             country: "CA".into(),
             bic: "MHCBJPJT".into(),
             account_number: Sensitive::new("12345678"),
         };
-        assert!(
-            bad.validate(today(), &bank())
-                .unwrap_err()
-                .contains("not CA")
-        );
+        assert!(bad.validate(&bank()).unwrap_err().contains("not CA"));
         let mut bad = wire();
         bad.details = NewAccountDetails::OtherBank {
             country: "DE".into(),
             bic: "COBADEFF".into(),
             account_number: Sensitive::new("12345678"),
         };
-        assert!(bad.validate(today(), &bank()).unwrap_err().contains("SEPA"));
+        assert!(bad.validate(&bank()).unwrap_err().contains("SEPA"));
+    }
 
-        let card = NewExternalAccount {
-            owner: None,
-            name: "Jane Doe".into(),
-            currency: "jpy".into(),
-            details: NewAccountDetails::Card {
-                card_number: Sensitive::new("4242 4242 4242 4242"),
-                exp_month: 12,
-                exp_year: 2030,
-            },
-        }
-        .validate(today(), &bank())
-        .unwrap();
-        assert_eq!(card.currency, "JPY");
-        assert_eq!(card.details.card_brand, Some(CardBrand::Visa));
-        assert_eq!(card.details.number_masked, "XXXXXXXXXXXX4242");
+    #[test]
+    fn cards_issued_elsewhere_are_bills_now() {
+        // Still understood, so the refusal can say where to go; the number is never read.
+        let body = r#"{"name":"A","currency":"USD","details":{"kind":"card","card_number":"4242424242424242","exp_month":12,"exp_year":2030}}"#;
+        let new: NewExternalAccount = serde_json::from_str(body).unwrap();
+        assert!(matches!(new.details, NewAccountDetails::Card {}));
+        assert_eq!(new.validate(&bank()).unwrap_err(), CARDS_ARE_BILLS);
     }
 
     #[test]
@@ -1027,10 +985,7 @@ mod tests {
         for (i, break_it) in cases.into_iter().enumerate() {
             let mut a = us();
             break_it(&mut a);
-            assert!(
-                a.validate(today(), &bank()).is_err(),
-                "case {i} should be rejected"
-            );
+            assert!(a.validate(&bank()).is_err(), "case {i} should be rejected");
         }
     }
 
@@ -1071,7 +1026,17 @@ mod tests {
         assert_eq!(bill.number.expose(), "987654321");
         assert_eq!(bill.number_masked, "XXXXX4321");
         assert_eq!(bill.identity.expose(), "bill:7:987654321");
-        for (biller_id, number) in [(0, "123"), (7, ""), (7, "1234567890123456")] {
+        // A card number is a customer number too, when the biller is its issuer.
+        let card = NewBillingAccount {
+            owner: None,
+            nickname: None,
+            biller_id: 7,
+            customer_number: Sensitive::new("4242 4242 4242 4242"),
+        }
+        .validate()
+        .unwrap();
+        assert_eq!(card.number.expose(), "4242424242424242");
+        for (biller_id, number) in [(0, "123"), (7, ""), (7, "12345678901234567890123")] {
             let bad = NewBillingAccount {
                 owner: None,
                 nickname: None,
@@ -1084,7 +1049,7 @@ mod tests {
 
     #[test]
     fn displays() {
-        let v = us().validate(today(), &bank()).unwrap();
+        let v = us().validate(&bank()).unwrap();
         let a = Account {
             id: 1,
             account_ref: "EXT-00001001".into(),
@@ -1117,12 +1082,11 @@ mod tests {
             r#"{"name":"Jürgen","details":{"kind":"eu_bank","iban":"DE89 3704 0044 0532 0130 00","bic":"COBADEFFXXX"}}"#,
             r#"{"name":"Café Lumière","details":{"kind":"eu_bank","iban":"FR1420041010050500013M02606"}}"#,
             r#"{"name":"A","currency":"CAD","details":{"kind":"other_bank","country":"CA","bic":"ROYCCAT2","account_number":"0001234567"}}"#,
-            r#"{"name":"A","currency":"USD","details":{"kind":"card","card_number":"4242424242424242","exp_month":12,"exp_year":2030}}"#,
         ];
         for body in bodies {
             let new: NewExternalAccount =
                 serde_json::from_str(body).unwrap_or_else(|e| panic!("{body}: {e}"));
-            new.validate(today(), &bank())
+            new.validate(&bank())
                 .unwrap_or_else(|e| panic!("{body}: {e}"));
         }
         let bank_bodies = [

@@ -4,7 +4,7 @@
 
 {% block content %}
 <h1>Funding accounts</h1>
-<p class="muted">{% if admin %}Everyone's accounts{% else %}Your accounts{% endif %} at other banks, and cards issued elsewhere, that the Bank's own accounts pay and are paid by. The Bank's own accounts are in <a href="/accounts">Account Management</a>.</p>
+<p class="muted">{% if admin %}Everyone's accounts{% else %}Your accounts{% endif %} at other banks that the Bank's own accounts pay and are paid by. The Bank's own accounts are in <a href="/accounts">Account Management</a>. A card issued elsewhere is a bill: add it under <a href="{{ app.base }}/bills">Bills</a>.</p>
 
 {% if let Some(n) = notice %}
   <p class="notice{% if n.is_error %} error{% endif %}" role="status">{{ n.text }}</p>
@@ -63,32 +63,16 @@
         <label>{{ form.number_label() }} <span class="hint">4–34 letters or digits</span>
           <input name="account_number" maxlength="40" placeholder="e.g. 0012345678" required autocomplete="off" class="upper">
         </label>
-      {% when FormKind::Card %}
-        <label>{{ form.number_label() }} <span class="hint">test cards only</span>
-          <input name="card_number" inputmode="numeric" maxlength="23" placeholder="e.g. 4242 4242 4242 4242" required autocomplete="off">
-        </label>
-        <label>Expiry month
-          <input name="exp_month" value="{{ form.exp_month }}" inputmode="numeric" maxlength="2" pattern="[0-9]{1,2}" title="1–12" placeholder="MM" required>
-        </label>
-        <label>Expiry year
-          <input name="exp_year" value="{{ form.exp_year }}" inputmode="numeric" maxlength="4" pattern="[0-9]{4}" title="4 digits" placeholder="YYYY" required>
-        </label>
     {% endmatch %}
 
     {% if let Some(c) = form.fixed_currency() %}
       <label>Currency <span class="fixed-value">{{ c }}</span><input type="hidden" name="currency" value="{{ c }}"></label>
     {% else %}
-      {% if form.kind == FormKind::OtherBank %}
-        <label>Currency <span class="hint">paid by wire</span>
-          <select name="currency">
-            {% for c in wire_currencies %}<option value="{{ c }}"{% if form.currency == **c %} selected{% endif %}>{{ c }}</option>{% endfor %}
-          </select>
-        </label>
-      {% else %}
-        <label>Default currency <span class="hint">a card can pay or be paid in any</span>
-          <input name="currency" value="{{ form.currency }}" maxlength="3" pattern="[A-Za-z]{3}" title="3-letter code, e.g. USD" required class="upper">
-        </label>
-      {% endif %}
+      <label>Currency <span class="hint">paid by wire</span>
+        <select name="currency">
+          {% for c in wire_currencies %}<option value="{{ c }}"{% if form.currency == **c %} selected{% endif %}>{{ c }}</option>{% endfor %}
+        </select>
+      </label>
     {% endif %}
 
     <p class="wide muted sensitive-note">The {{ form.number_label()|lower }} is encrypted as soon as it reaches the Broker and from then on only shown as Xs and its last 4 characters. It's only decrypted to write the transaction files sent to the banks.{% if form_error.is_some() %} For your safety it isn't filled in again: please re-type it.{% endif %}</p>

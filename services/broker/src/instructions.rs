@@ -244,8 +244,7 @@ async fn create(
         creditor: &new.creditor_account,
         only_owner: scope.owner(),
     };
-    let rail = account_checks::evaluate(&parties, &accounts, Utc::now().date_naive())
-        .map_err(AppError::BadRequest)?;
+    let rail = account_checks::evaluate(&parties, &accounts).map_err(AppError::BadRequest)?;
     // Someone at this Bank: the deposit it's booked into.
     let book_account = (rail == common::instructions::Rail::Book)
         .then(|| account_checks::book_account(&accounts, &new.creditor_account))
