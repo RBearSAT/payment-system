@@ -345,7 +345,7 @@ def set_status(iid, status):
         if s != 200:
             return s, js, text, loc
         return broker("POST", f"{kind_path(js['kind'])}/{iid}/cancel")
-    return broker("POST", f"/v1/transactions/{iid}/result", {"status": status}, auth=True)
+    return broker("POST", f"/v1/transactions/{iid}/result", {"status": status}, auth=True, user="alice")
 
 
 def acct_path(account):
@@ -1250,7 +1250,7 @@ def instruction_tests(A):
     check("... so it's still pending", broker("GET", f"/v1/transactions/{pid}")[1]["status"] == "pending")
     s, js, _, _ = broker("POST", f"/v1/payments/{pid}/cancel")
     check("cancelled at its own path", s == 200 and js["status"] == "cancelled", str(s))
-    s, _, _, _ = broker("POST", f"/v1/transactions/{pid}/result", {"status": "cancelled"}, auth=True)
+    s, _, _, _ = broker("POST", f"/v1/transactions/{pid}/result", {"status": "cancelled"}, auth=True, user="alice")
     check("the bank-result endpoint doesn't cancel (400)", s == 400, str(s))
     return R, I
 
@@ -1787,7 +1787,7 @@ def correspondent_tests(R, I, outbox):
     n = psql("SELECT count(*) FROM audit_log WHERE detail = 'submitted → failed: account closed'")
     check("... with the reason", n == "1", n)
     s, _, text, _ = broker("POST", f"/v1/transactions/{ids[0]}/result", {"status": "completed", "reason": "x"},
-                           auth=True)
+                           auth=True, user="alice")
     check("only a failed result has a reason (400)", s == 400, f"{s} {text[:120]}")
 
     start("Correspondent: an upload whose answer is lost")
@@ -1852,7 +1852,7 @@ def correspondent_tests(R, I, outbox):
           s == 400 and "conversion" in text, f"{s} {text[:160]}")
     ach_id = I["ach"][0]["id"] if I.get("ach") else ids[0]
     s, _, text, _ = broker("POST", f"/v1/transactions/{ach_id}/result",
-                           {"status": "completed", "conversion": {"rate": "1", "usd_minor": 5}}, auth=True, user=None)
+                           {"status": "completed", "conversion": {"rate": "1", "usd_minor": 5}}, auth=True, user="alice")
     check("... and one at home with a conversion (400)", s == 400 and "only a completed payment abroad" in text,
           f"{s} {text[:160]}")
     s, _, text, _ = broker("POST", f"/v1/transactions/{ids[0]}/result",
@@ -2065,7 +2065,7 @@ def recovery_tests(R, outbox):
               got.get("status") == "written" and got.get("file_name") == name
               and got.get("file_sha256") == hashlib.sha256(contents.encode()).hexdigest(), str(got)[:300])
         s, _, text, _ = broker("POST", f"/v1/transactions/{p3['id']}/result",
-                               {"status": "failed", "reason": "recovery test"}, auth=True)
+                               {"status": "failed", "reason": "recovery test"}, auth=True, user="alice")
         check("... and its payment takes a bank result as usual", s == 200, f"{s} {text[:120]}")
         # Planted in plain text, as an older version would have left it: not the app's own.
         for f in (name, name + ".sealed"):
@@ -2423,6 +2423,13 @@ def settlement_api_tests(R):
     check("release after written refused (409)", s == 409)
     s, _, text, _ = broker("POST", f"/v1/transactions/{claimed_id}/result", {"status": "completed"})
     check("a web app can't record a bank result (403)", s == 403 and "Settlement app" in text, f"{s} {text[:120]}")
+    s, _, text, _ = broker("POST", f"/v1/transactions/{claimed_id}/result", {"status": "completed"}, auth=True)
+    check("with the Settlement token, a person who isn't an admin can't either: the Broker checks (403)",
+          s == 403 and "only admins" in text, f"{s} {text[:120]}")
+    s, _, text, _ = broker("POST", f"/v1/transactions/{claimed_id}/result", {"status": "completed"}, auth=True,
+                           user=None)
+    check("... nor the Settlement app with no one named: only a correspondent result comes unnamed (403)",
+          s == 403 and "admin" in text, f"{s} {text[:120]}")
     s, _, _, _ = broker("POST", f"/v1/transactions/{claimed_id}/result", {"status": "completed"}, anon=True)
     check("nor can a caller without a token (401)", s == 401)
     s, js, _, _ = set_status(claimed_id, "completed")

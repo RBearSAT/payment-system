@@ -1073,7 +1073,7 @@ Without the right one: 401 (none or unknown) or 403 (the other token).
 | POST | `/v1/{type}/{id}/cancel` | app | Cancel a pending one; 404 if it's another type; 403 for a user who didn't submit it |
 | GET | `/v1/transactions` | app, settlement | Every type, newest first. Optional `?kind=`, `?status=`, `?limit=` |
 | GET | `/v1/transactions/{id}` | app, settlement | Fetch one, whatever its type |
-| POST | `/v1/transactions/{id}/result` | settlement | `{"status": "completed"}` or `"failed"`, for a `submitted` one |
+| POST | `/v1/transactions/{id}/result` | settlement | `{"status": "completed"}` or `"failed"`, for a `submitted` one. ACH and check results need a named **admin** (the Broker checks, not only the Settlement app's own gate); Bacs, SEPA and wire results come only from the Settlement app's poller, naming no one (403 / 409 otherwise) |
 | POST | `/v1/{family}` | app | Open an account (`bank-accounts`, `external-accounts` or `billing-accounts`; bodies above); 201, or 409 if it's already open |
 | GET | `/v1/{family}` | app | That family, newest first. Optional `?status=`, `?limit=` (1–200, default 50) |
 | GET | `/v1/{family}/{id}` | app | Fetch one (ids are per family) |

@@ -668,8 +668,10 @@ async fn record_result(
                 .into(),
         ));
     }
-    // Payments abroad are answered by the correspondent bank, and only the Settlement
-    // app's own poller (which names no one) records what it said: a person can't.
+    // Who may record it: payments abroad are answered by the correspondent bank, and only
+    // the Settlement app's own poller (which names no one) records what it said. Every
+    // other result is typed in by a person, who must be an admin: the Broker checks that
+    // itself rather than trusting the Settlement app's own admin gate.
     let rail: Option<String> =
         sqlx::query_scalar("SELECT rail FROM payment_instructions WHERE id = $1")
             .bind(id)
@@ -679,11 +681,25 @@ async fn record_result(
         .ok_or(AppError::NotFound)?
         .parse()
         .map_err(AppError::Internal)?;
-    if actor.is_named() && rail.via_correspondent() {
-        return Err(AppError::Conflict(format!(
-            "{} results come from the correspondent bank: the Settlement app records them by itself",
-            rail.label()
-        )));
+    match (actor.is_named(), rail.via_correspondent()) {
+        (true, true) => {
+            return Err(AppError::Conflict(format!(
+                "{} results come from the correspondent bank: the Settlement app records them by itself",
+                rail.label()
+            )));
+        }
+        (false, false) => {
+            return Err(AppError::Forbidden(format!(
+                "a {} result is recorded by an admin, signed in to the Settlement app",
+                rail.label()
+            )));
+        }
+        (true, false) if !actor.is_admin() => {
+            return Err(AppError::Forbidden(
+                "only admins record a bank result".into(),
+            ));
+        }
+        _ => {}
     }
     // A payment abroad that completed says what its currency cost (the correspondent's
     // rate): it's booked at that. Nothing else has one.
