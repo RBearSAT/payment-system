@@ -256,7 +256,7 @@ curl $CA -X POST $B/v1/payments -H "$APP" -H "$WHO" -H 'content-type: applicatio
 ```
 
 For testing, the correspondent is **`correspondent-mock`** (`services/correspondent-mock`):
-internal only, labelled MOCK, holding everything in memory. Its rates drift up to ±0.2% a
+internal only, labelled MOCK. Its rates drift up to ±0.2% a
 minute (`MOCK_FX_FIXED=true` holds them still); it checks each file's totals and refuses
 malformed ones; results come `MOCK_RESULT_SECONDS` (30) after upload; an amount ending in
 .13 fails ("account closed"), and so does a payee named "REJECT ME"; its page shows the
@@ -267,9 +267,17 @@ It runs in Kubernetes and Compose as one more service, `correspondent-mock`, ove
 with its own certificate (`correspondent-mock.crt`), and with no Ingress and no published
 port. Only the Broker (rates) and the Settlement app (files and results) can reach it: in
 Kubernetes the network policy admits just those two and lets the mock connect to nothing;
-in Compose it sits alone with them on the internal `correspondent` network. A restart
-forgets every file and reopens the nostro accounts, so a payment whose file was sent
-before the restart never gets a result and stays *submitted*.
+in Compose it sits alone with them on the internal `correspondent` network.
+
+What it has taken is kept in `MOCK_STATE_DIR` (`/state`, its own volume:
+`correspondent-mock-state` in Kubernetes, `mockstate` in Compose) as one `state.json`,
+rewritten whole after each change: each file's name, SHA-256 and payments (instruction,
+amount, currency and beneficiary name; no account numbers), their results, and the nostro
+accounts. So a restart picks up where it left off: a file sent before it is still found
+by name and still answered, and the Settlement app's "already there?" check sees what
+the mock really has. The rates start afresh. To start the mock clean, delete the volume
+(or `state.json`). Without `MOCK_STATE_DIR` it keeps everything in memory, and a restart
+forgets every file, so a payment whose file was sent before it stays *submitted*.
 
 ## Accounts
 

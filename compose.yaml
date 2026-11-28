@@ -229,7 +229,8 @@ services:
       broker-migrate:
         condition: service_completed_successfully
 
-  # The MOCK correspondent bank (testing only: no money moves; everything in memory).
+  # The MOCK correspondent bank (testing only: no money moves). What it has taken is kept
+  # in its own volume, so a restart picks up where it left off.
   # Only on the internal correspondent network: no published port.
   correspondent-mock:
     <<: *hardened
@@ -240,12 +241,14 @@ services:
     environment:
       CORRESPONDENT_TOKEN: ${CORRESPONDENT_TOKEN}
       MOCK_RESULT_SECONDS: ${MOCK_RESULT_SECONDS:-30}
+      MOCK_STATE_DIR: /state
       TLS_CERT: /certs/correspondent-mock.crt
       TLS_KEY: /certs/correspondent-mock.key
       RUST_LOG: ${RUST_LOG:-info}
     volumes:
       - ./certs/correspondent-mock.crt:/certs/correspondent-mock.crt:ro
       - ./certs/correspondent-mock.key:/certs/correspondent-mock.key:ro
+      - mockstate:/state
     networks: [correspondent]
 
   db:
@@ -289,3 +292,4 @@ networks:
 volumes:
   pgdata:
   outbox:
+  mockstate:
