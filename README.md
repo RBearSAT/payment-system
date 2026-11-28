@@ -347,7 +347,7 @@ identity token, never from what a page sends.
 
 | | user | admin |
 |---|---|---|
-| See accounts | their own (anyone else's is 404) | all, with their owners |
+| See accounts | their own (anyone else's is 404) | all, with their owners: Accounts, External accounts and My bills group them by owner, each under a heading with how many (and, for the Bank's own, what they hold and owe) |
 | Open an account | for themselves | for anyone (`"owner"` in the body) |
 | Pay from and to | their own accounts only | any |
 | See instructions | ones they submitted, or that touch their accounts | all |

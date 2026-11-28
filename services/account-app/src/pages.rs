@@ -42,6 +42,7 @@ use common::{
     broker::BrokerError,
     ledger::{CardCharge, CashDeposit, StatementLine},
     money::{format_amount, parse_amount},
+    owner_groups::{self, OwnerHead},
     webapp::{
         AppContext, AppInfo, HomeLine, HomeSummary, Notice, PageError, Tab, capitalize, render,
     },
@@ -132,6 +133,8 @@ struct Row {
     can_freeze: bool,
     can_unfreeze: bool,
     can_close: bool,
+    /// Admins: the owner's heading, on their first row.
+    head: Option<OwnerHead>,
 }
 
 impl From<Account> for Row {
@@ -178,6 +181,7 @@ impl From<Account> for Row {
             can_freeze: s.can_become(AccountStatus::Frozen),
             can_unfreeze: s == AccountStatus::Frozen && s.can_become(AccountStatus::Active),
             can_close: s.can_become(AccountStatus::Closed),
+            head: None,
         }
     }
 }
@@ -310,9 +314,13 @@ async fn list_page(
         app: ctx.app,
         tabs: tabs(filter),
         filter,
-        rows: accounts
+        rows: grouped(accounts, admin)
             .into_iter()
-            .map(Row::from)
+            .map(|(head, a)| {
+                let mut r = Row::from(a);
+                r.head = head;
+                r
+            })
             .map(|mut r| {
                 // Only admins freeze or close: a user's page offers neither.
                 if !admin {
@@ -332,6 +340,15 @@ async fn list_page(
         admin,
     })?;
     Ok((status, page).into_response())
+}
+
+/// An admin's list, each owner's accounts together under a heading; a user's as it is.
+fn grouped(accounts: Vec<Account>, admin: bool) -> Vec<(Option<OwnerHead>, Account)> {
+    if admin {
+        owner_groups::group(accounts, "account")
+    } else {
+        accounts.into_iter().map(|a| (None, a)).collect()
+    }
 }
 
 // ---- GET / ----

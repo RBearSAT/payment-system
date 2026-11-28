@@ -144,6 +144,9 @@ input.upper { text-transform: uppercase; }
 
 /* ---- Tables ---- */
 .table-wrap { overflow-x: auto; }
+/* Admins' lists: one owner's rows under their name. */
+tr.owner-group th { text-align: left; font-weight: 600; background: var(--bg);
+  border-top: 2px solid var(--border); padding-top: 12px; }
 table { width: 100%; border-collapse: collapse; font-size: 0.9rem; }
 th, td { padding: 10px 14px; text-align: left; vertical-align: middle; border-bottom: 1px solid var(--border); }
 th { color: var(--muted); font-weight: 500; font-size: 0.8rem; background: var(--bg); }

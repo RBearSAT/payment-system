@@ -59,6 +59,7 @@ pub mod instruction_pages;
 pub mod instructions;
 pub mod ledger;
 pub mod money;
+pub mod owner_groups;
 pub mod sensitive;
 pub mod server;
 pub mod session;

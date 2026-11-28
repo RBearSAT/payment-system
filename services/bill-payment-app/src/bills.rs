@@ -42,6 +42,7 @@ use common::{
         NewBillerBank, PaidBy,
     },
     broker::BrokerError,
+    owner_groups::{self, OwnerHead},
     sensitive::Sensitive,
     webapp::{AppContext, AppInfo, Notice, PageError, Tab, capitalize, render},
 };
@@ -63,6 +64,8 @@ pub fn routes() -> Router<AppContext> {
 
 /// One bill, formatted for display, with the actions its status allows.
 struct Row {
+    /// Admins: the owner's heading, on their first row.
+    head: Option<OwnerHead>,
     id: i64,
     account_ref: String,
     /// Its nickname.
@@ -85,6 +88,7 @@ impl Row {
     fn new(a: Account, admin: bool) -> Self {
         let s = a.status;
         Self {
+            head: None,
             id: a.id,
             kind: a.kind_label(),
             number: a.number_display(),
@@ -385,7 +389,18 @@ async fn bills_page(
         app: ctx.app,
         tabs: tabs(&bills_url(), filter),
         filter,
-        rows: bills.into_iter().map(|b| Row::new(b, admin)).collect(),
+        rows: if admin {
+            // Each owner's bills together, under a heading.
+            owner_groups::group(bills, "bill")
+                .into_iter()
+                .map(|(head, b)| Row {
+                    head,
+                    ..Row::new(b, admin)
+                })
+                .collect()
+        } else {
+            bills.into_iter().map(|b| Row::new(b, admin)).collect()
+        },
         limit: LIST_LIMIT,
         notice,
         form_open: form_open || form_error.is_some(),
