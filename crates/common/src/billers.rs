@@ -5,7 +5,13 @@
 //! Every biller has a **mailing address**, and is paid **by check** there until an admin
 //! adds its bank details (routing and account number); from then on it's paid **by ACH**.
 //! Anyone may add a biller they can't find (name, category and address: paid by check);
-//! only admins correct one, give it bank details or retire it.
+//! only admins correct one, give it bank details, merge it into another or retire it.
+//!
+//! **Only electronic billers are shared.** A biller paid by check is private to whoever
+//! added it (and admins, who review it): nobody else finds it, or learns it exists. When
+//! an admin gives it bank details it's shared with everyone and belongs to no one. So a
+//! biller's `paid_by` also says who sees it: [`PaidBy::Ach`] everyone, [`PaidBy::Check`]
+//! only the person who added it.
 //!
 //! The biller's own account number is sealed, masked and fingerprinted like every other
 //! number; only its masked form ever leaves the Broker, and only to admins.
@@ -218,11 +224,44 @@ pub struct Biller {
     /// Admins only: its bank details, when it has them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bank: Option<BillerBank>,
-    /// Admins only: who added it.
+    /// Admins only: who added it, while it's private (paid by check). An electronic
+    /// biller belongs to no one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub added_by: Option<String>,
+    /// Admins, private billers only: the shared biller with the same name and ZIP code,
+    /// which this one is likely a copy of (merge it in).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duplicate_of: Option<i64>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+impl Biller {
+    /// Shared with everyone (it has bank details), rather than private to who added it.
+    pub fn is_shared(&self) -> bool {
+        self.paid_by == PaidBy::Ach
+    }
+}
+
+/// Which billers to list (`GET /v1/billers`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BillerList<'a> {
+    /// Names containing this text (2+ characters): the shared ones and the asker's own.
+    Search(&'a str),
+    /// The billers the asker added that are still private (waiting for review).
+    Mine,
+    /// Admins: every private biller, waiting for review, likely copies first.
+    Review,
+    /// Admins: the whole directory, or only active or retired ones.
+    All(Option<BillerStatus>),
+}
+
+/// `POST /v1/billers/{id}/merge` (admins): a private biller merged into a shared one. Its
+/// bills move to `into` (paid by ACH from then on) and it's retired.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BillerMerge {
+    pub into: i64,
 }
 
 /// A biller's bank account, given by an admin: ACH goes there.

@@ -4,7 +4,7 @@
 
 {% block content %}
 <h1>Billers</h1>
-<p class="muted">The directory of companies people pay bills to, shared by everyone. Each has a mailing address and is paid by check there, until an admin adds its bank details: then it's paid electronically (ACH). Add your own account with one on the <a href="{{ app.base }}/bills">My bills</a> tab.</p>
+<p class="muted">The directory of companies people pay bills to. The billers in it are paid electronically (ACH) and shared by everyone. A biller you add yourself has only a mailing address: it's paid by check, and only you can find it, until the Bank reviews it and adds its bank details; then it's paid electronically and shared. Add your own account with one on the <a href="{{ app.base }}/bills">My bills</a> tab.</p>
 
 {% if let Some(n) = notice %}
   <p class="notice{% if n.is_error %} error{% endif %}" role="status">{{ n.text }}</p>
@@ -53,11 +53,34 @@
         </label>
       </fieldset>
     {% else %}
-      <p class="wide muted">It joins the directory for everyone, paid by check. Admins can correct it and add its bank details.</p>
+      <p class="wide muted">It's added for you only, paid by check. Once the Bank has reviewed it and added its bank details, it's paid electronically and everyone can find it.</p>
     {% endif %}
     <div class="wide"><button type="submit">Add biller</button></div>
   </form>
 </details>
+
+{% if !mine.is_empty() %}
+<h2 class="hub-section">Your billers waiting for review</h2>
+<section class="card flush">
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>Biller</th><th>Kind</th><th>Address</th><th>Paid</th><th><span class="sr-only">Actions</span></th></tr></thead>
+      <tbody>
+        {% for b in mine %}
+          <tr>
+            <td>{{ b.name }}</td>
+            <td>{{ b.category }}</td>
+            <td>{{ b.address }}</td>
+            <td class="nowrap">{{ b.paid_by }}</td>
+            <td class="row-actions"><a class="button small secondary" href="{{ app.base }}/bills?biller={{ b.id }}#open">Add a bill</a></td>
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  <p class="muted table-note">Only you can find these. The Bank reviews each one, adds its bank details and shares it with everyone.</p>
+</section>
+{% endif %}
 
 {% if admin && !searched %}
 <nav class="tabs" aria-label="Filter by status">
@@ -70,14 +93,14 @@
 {% if searched || admin %}
 <section class="card flush">
   {% if rows.is_empty() %}
-    <p class="empty muted">{% if searched %}No biller's name contains "{{ q }}".{% else %}No billers.{% endif %}</p>
+    <p class="empty muted">{% if searched %}No biller's name contains "{{ q }}".{% else if reviewing %}No billers are waiting for review.{% else %}No billers.{% endif %}</p>
   {% else %}
     <div class="table-wrap">
       <table>
         <thead>
           <tr>
             <th>Biller</th><th>Kind</th><th>Address</th><th>Paid</th>
-            {% if admin %}<th>Bank details</th><th>Added by</th><th>Status</th>{% endif %}<th><span class="sr-only">Actions</span></th>
+            {% if admin %}<th>Bank details</th><th>#</th><th>Added by</th><th>Status</th>{% endif %}<th><span class="sr-only">Actions</span></th>
           </tr>
         </thead>
         <tbody>
@@ -89,11 +112,38 @@
               <td class="nowrap">{{ b.paid_by }}</td>
               {% if admin %}
                 <td class="nowrap">{% if b.electronic %}<span class="masked">{{ b.bank }}</span>{% else %}<span class="muted">none</span>{% endif %}</td>
-                <td>{{ b.added_by }}</td>
+                <td class="muted">{{ b.id }}</td>
+                <td>{% if b.added_by.is_empty() %}<span class="muted">shared</span>{% else %}{{ b.added_by }}{% endif %}{% if let Some(d) = b.duplicate_of %}<div class="muted">likely a copy of biller {{ d }}</div>{% endif %}</td>
                 <td>{% if b.retired %}<span class="status status-closed">retired</span>{% else %}<span class="status status-active">active</span>{% endif %}</td>
               {% endif %}
               <td class="row-actions">
                 {% if !b.retired %}<a class="button small secondary" href="{{ app.base }}/bills?biller={{ b.id }}#open">Add a bill</a>{% endif %}
+                {% if admin && !b.retired && !b.electronic %}
+                  {# Reviewing a private biller: share it (bank details), or merge it into the shared one it copies. #}
+                  <details class="confirm"{% if reviewing && b.duplicate_of.is_none() %} open{% endif %}>
+                    <summary class="small">Clear for electronic payment…</summary>
+                    <form method="post" action="{{ app.base }}/billers/{{ b.id }}/clear" class="confirm-box form-grid" autocomplete="off">
+                      <label>Routing number <input name="routing_number" maxlength="9" inputmode="numeric" required></label>
+                      <label>Account number <input name="account_number" maxlength="17" inputmode="numeric" autocomplete="off" required></label>
+                      <label>Account type
+                        <select name="account_type" required>
+                          <option value="">Choose…</option>
+                          {% for t in account_types %}<option value="{{ t.as_str() }}">{{ t.label() }}</option>{% endfor %}
+                        </select>
+                      </label>
+                      <button class="small">Clear and share</button>
+                      <p class="muted">It's paid by ACH from now on, everyone can find it, and it no longer belongs to {{ b.added_by }}.</p>
+                    </form>
+                  </details>
+                  <details class="confirm"{% if b.duplicate_of.is_some() %} open{% endif %}>
+                    <summary class="small secondary">Merge into…</summary>
+                    <form method="post" action="{{ app.base }}/billers/{{ b.id }}/merge" class="confirm-box">
+                      <label>Shared biller # <input name="into" inputmode="numeric" required value="{% if let Some(d) = b.duplicate_of %}{{ d }}{% endif %}"></label>
+                      <button class="small">Merge</button>
+                      <span class="muted">Its bills move there; it's retired.</span>
+                    </form>
+                  </details>
+                {% endif %}
                 {% if admin %}
                   <details class="confirm">
                     <summary class="small secondary">Edit…</summary>

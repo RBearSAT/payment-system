@@ -296,23 +296,37 @@ elsewhere is a bill too:** its issuer is the biller (kind `card_issuer`) and the
 number is the account number with it. The Bank's own credit cards are listed in Bill
 payments next to the bills, and paid from a deposit by book, at once.
 
+**Only electronic billers are shared** (phase 9). A biller with only its address is
+**private** to whoever added it: nobody else finds it, fetches it or adds a bill with it,
+and it never stops anyone else adding the same one. Admins see every biller.
+
 - **Paid by check** while a biller has only its address: Settlement writes a check file,
   someone prints and mails the checks, and records each one's result.
-- **Paid by ACH** once an admin adds its bank details (routing number, account number,
-  checking or savings; the number is sealed under `biller:<id>`, masked and
-  fingerprinted like any other, and only admins ever see it masked). From then on every
-  bill with it goes by ACH: its pending check payments, not yet in a file, move to ACH at
-  once.
+- **Cleared for electronic payment** once an admin adds its bank details (routing number,
+  account number, checking or savings; the number is sealed under `biller:<id>`, masked
+  and fingerprinted like any other, and only admins ever see it masked). It's paid by
+  ACH from then on, **shared with everyone**, and belongs to no one (`added_by` is
+  cleared; the audit log keeps who added it). Its pending check payments, not yet in a
+  file, move to ACH at once.
+- **Review**: admins list the private billers (`GET /v1/billers?review=true`, Bill
+  Payment → Billers → Waiting for review), likely copies of a shared biller (same name
+  and ZIP code) first, and either clear one or **merge** it into the shared biller it
+  copies (`POST /v1/billers/{id}/merge`): its bills move there, and are paid by ACH, and
+  it's retired. (A merged bill keeps its old duplicate-check fingerprint, which can't be
+  taken again without opening the customer number, so the same number could be added
+  once more with the shared biller.)
 - **Search** with `GET /v1/billers?q=` (two characters at least, any case): up to 20
   active billers whose name contains it, those starting with it first, each with its
-  address and how it's paid.
-- **Not listed?** Anyone may add a biller with its name, kind and full address: it joins
-  the directory, paid by check (one active biller per name and ZIP code). Only admins
-  correct one, give it bank details or **retire** it: a retired biller can't be found by
-  users, chosen for a new bill or paid.
-- `SEED_BILLERS=true` (set in Compose and the development cluster) fills an empty
-  directory with made-up billers: some paid electronically, some by check, two card
-  issuers. The regression adds its own.
+  address and how it's paid: the shared ones and the asker's own private ones.
+  `?mine=true` lists the asker's private ones.
+- **Not listed?** Anyone may add a biller with its name, kind and full address: it's
+  theirs, paid by check (one shared biller per name and ZIP code, and one private one
+  per person). Only admins correct one, clear it, merge it or **retire** it: a retired
+  biller can't be found by users, chosen for a new bill or paid.
+- `SEED_BILLERS=true` fills an empty directory with made-up billers: some electronic
+  (shared), some by check (private to `seed`, so only admins see them), two card
+  issuers. Since phase 9 neither Compose nor the cluster sets it: admins add the
+  directory's billers by hand. The regression adds its own.
 
 Bills from before the directory (which named an EXT- bank account instead) are closed by
 its migration, keeping their history: a biller needs an address they never had.
@@ -1044,10 +1058,11 @@ Without the right one: 401 (none or unknown) or 403 (the other token).
 | PATCH | `/v1/{family}/{id}` | app | `{"status": "active" \| "frozen" \| "closed"}`; follows the lifecycle above; admins only |
 | PUT | `/v1/{family}/{id}/owner` | app | `{"owner": "alice"}`: give it to someone else; admins only; 409 if they already have it open |
 | GET | `/v1/accounts` | app | Every family, newest first. Optional `?family=bank,external`, `?status=`, `?limit=` |
-| GET | `/v1/billers?q=` | app | Up to 20 active billers whose name contains `q` (2+ characters); admins may add `?status=` and leave out `q` for the whole directory |
-| GET | `/v1/billers/{id}` | app | One biller (a retired one: admins only); bank details and `added_by` for admins only |
+| GET | `/v1/billers?q=` | app | Up to 20 active billers whose name contains `q` (2+ characters), shared or the asker's own; `?mine=true` the asker's private ones; admins: `?review=true` every private one, or leave out `q` for the whole directory (`?status=`) |
+| GET | `/v1/billers/{id}` | app | One biller (a retired one, or someone else's private one: admins only); bank details, `added_by` and `duplicate_of` for admins only |
 | POST | `/v1/billers` | app | `{"name", "category", "address": {"line1", "line2", "city", "state", "postal_code"}}`, plus `"bank"` (admins); 201, or 409 if it's listed |
-| PATCH | `/v1/billers/{id}` | app | Any of `name`, `category`, `address`, `bank`, `status` (`active` / `retired`); admins only |
+| PATCH | `/v1/billers/{id}` | app | Any of `name`, `category`, `address`, `bank`, `status` (`active` / `retired`); admins only. `bank` on a private biller shares it (409 if a shared one has its name and ZIP code: merge instead) |
+| POST | `/v1/billers/{id}/merge` | app | `{"into"}`: a private biller into a shared one, its bills moved, then retired; admins only |
 | GET | `/summary` | app | Counts of instructions (by kind and status) and accounts (by family and status), completed volume per kind and currency, and files written; a user's count only what they may see; used by the hub |
 | GET | `/settlement` | settlement | Pending per rail and the latest batches |
 | POST | `/settlement/batches` | settlement | `{"rail": "ach"}`: claim pending instructions; returns them with sealed numbers |
@@ -1111,9 +1126,11 @@ Bill Payment's other tabs:
 | POST | `/bills` | Add a bill, then redirect |
 | POST | `/bills/{id}/status` | Freeze / unfreeze / close a bill, then redirect (admins) |
 | POST | `/bills/{id}/owner` | Give a bill to someone else (admins) |
-| GET | `/billers` | The directory: search it (`?q=`); admins see all of it (`?status=`), with bank details masked |
-| POST | `/billers` | Add a biller (with bank details: admins), then redirect |
+| GET | `/billers` | The directory: search it (`?q=`), and your own billers waiting for review; admins see all of it (`?status=`, `review` for the review list), with bank details masked |
+| POST | `/billers` | Add a biller (private; with bank details, admins: shared), then redirect |
 | POST | `/billers/{id}` | Correct a biller, add bank details, retire it (admins), then redirect |
+| POST | `/billers/{id}/clear` | Clear a private biller for electronic payment with its bank details (admins) |
+| POST | `/billers/{id}/merge` | Merge a private biller into shared biller `into` (admins) |
 
 **Money** (`/money`)
 

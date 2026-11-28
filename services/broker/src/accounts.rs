@@ -481,11 +481,16 @@ async fn create_billing(
 
     let mut tx = s.db.begin().await?;
     // The biller, from the directory: locked so it can't be retired meanwhile. A retired
-    // one is as missing as one that doesn't exist.
+    // one, or someone else's private one (paid by check, not yet shared), is as missing
+    // as one that doesn't exist; an admin may use any active one.
     let biller: Option<String> = sqlx::query_scalar(
-        "SELECT name FROM billers WHERE id = $1 AND status = 'active' FOR SHARE",
+        "SELECT name FROM billers
+         WHERE id = $1 AND status = 'active' AND (added_by IS NULL OR added_by = $2 OR $3)
+         FOR SHARE",
     )
     .bind(new.biller_id)
+    .bind(actor.user()?)
+    .bind(actor.is_admin())
     .fetch_optional(&mut *tx)
     .await?;
     let Some(biller) = biller else {
