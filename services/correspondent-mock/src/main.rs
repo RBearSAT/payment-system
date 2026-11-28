@@ -9,6 +9,10 @@
 //! Its beneficiary banks turn a payment down when the amount ends in .13 ("account
 //! closed") or the beneficiary is called "REJECT ME" ("beneficiary bank rejected").
 //!
+//! A file with a beneficiary called "LOSE THE ANSWER" is taken, then answered with 503 as
+//! if the reply were lost on the way back (every time it's sent): the Settlement app must
+//! ask `GET /files?name=` before deciding it was never sent.
+//!
 //! Everything is kept in memory: a restart opens the nostro accounts afresh and forgets
 //! every file. It's internal only (no Ingress), and only the Broker and the Settlement app
 //! hold its token.
@@ -70,6 +74,8 @@ struct Inner {
     /// SHA-256 of each file's contents → its id, so sending the same file again (a
     /// retry after a lost answer) gets the same id rather than paying twice.
     by_hash: HashMap<[u8; 32], String>,
+    /// The name each file was sent under → its id (`GET /files?name=`).
+    by_name: HashMap<String, String>,
     /// Instruction → the file that paid it.
     paid: HashMap<i64, String>,
     nostro: BTreeMap<String, Ledger>,
@@ -81,6 +87,8 @@ struct FileRecord {
     payments: Vec<Payment>,
     /// Filled in once the results are due.
     results: Option<Vec<PaymentResult>>,
+    /// Answer every upload of it with 503 (the "LOSE THE ANSWER" trigger).
+    lose_answer: bool,
 }
 
 struct Ledger {
@@ -174,6 +182,7 @@ async fn main() -> anyhow::Result<()> {
             rates,
             files: HashMap::new(),
             by_hash: HashMap::new(),
+            by_name: HashMap::new(),
             paid: HashMap::new(),
             nostro,
         })),
@@ -183,7 +192,7 @@ async fn main() -> anyhow::Result<()> {
     };
     let api = Router::new()
         .route("/rates", get(rates_handler))
-        .route("/files", post(upload))
+        .route("/files", post(upload).get(find))
         .route("/files/{id}/results", get(results))
         .route("/nostro", get(nostro_handler))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_token))
@@ -252,9 +261,16 @@ async fn upload(
     };
     let hash: [u8; 32] = Sha256::digest(file.contents.as_bytes()).into();
     let mut inner = s.inner.lock().expect("state lock");
-    if let Some(id) = inner.by_hash.get(&hash) {
-        let payments = inner.files[id].payments.len();
+    if let Some(id) = inner.by_hash.get(&hash).cloned() {
+        let payments = inner.files[&id].payments.len();
         tracing::info!(file = %id, "the same file again: same id");
+        if inner.files[&id].lose_answer {
+            return error(StatusCode::SERVICE_UNAVAILABLE, "the answer was lost");
+        }
+        inner
+            .by_name
+            .entry(file.file_name.clone())
+            .or_insert(id.clone());
         return (
             StatusCode::OK,
             Json(FileAccepted {
@@ -292,7 +308,11 @@ async fn upload(
         inner.paid.insert(p.instruction_id, id.clone());
     }
     let count = payments.len();
+    let lose_answer = payments
+        .iter()
+        .any(|p| p.beneficiary.trim().eq_ignore_ascii_case("LOSE THE ANSWER"));
     inner.by_hash.insert(hash, id.clone());
+    inner.by_name.insert(file.file_name.clone(), id.clone());
     inner.files.insert(
         id.clone(),
         FileRecord {
@@ -300,9 +320,14 @@ async fn upload(
             uploaded: Instant::now(),
             payments,
             results: None,
+            lose_answer,
         },
     );
     tracing::info!(file = %id, rail = %file.rail, payments = count, "file accepted");
+    if lose_answer {
+        tracing::warn!(file = %id, "taken, but answering 503 as if the answer were lost");
+        return error(StatusCode::SERVICE_UNAVAILABLE, "the answer was lost");
+    }
     (
         StatusCode::CREATED,
         Json(FileAccepted {
@@ -311,6 +336,24 @@ async fn upload(
         }),
     )
         .into_response()
+}
+
+#[derive(Deserialize)]
+struct FindQuery {
+    name: String,
+}
+
+/// The file it took under that name, if any.
+async fn find(State(s): State<AppState>, Query(q): Query<FindQuery>) -> Response {
+    let inner = s.inner.lock().expect("state lock");
+    match inner.by_name.get(&q.name) {
+        Some(id) => Json(FileAccepted {
+            file_id: id.clone(),
+            payments: inner.files[id].payments.len(),
+        })
+        .into_response(),
+        None => error(StatusCode::NOT_FOUND, "no file by that name"),
+    }
 }
 
 async fn results(State(s): State<AppState>, Path(id): Path<String>) -> Response {

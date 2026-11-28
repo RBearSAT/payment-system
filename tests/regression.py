@@ -25,6 +25,7 @@ import base64
 import secrets
 import csv
 import datetime
+import hashlib
 import html
 import http.client
 import io
@@ -159,6 +160,8 @@ def req(port, method, path, body=None, headers=None, form=None, raw=None, anon=F
     text = r.read().decode("utf-8", "replace")
     bodies.append(re.sub(r'placeholder="[^"]*"', "", text))
     loc = r.getheader("location") or ""
+    LAST_HEADERS.clear()
+    LAST_HEADERS.update({k.lower(): v for k, v in r.getheaders()})
     c.close()
     try:
         js = json.loads(text)
@@ -167,7 +170,12 @@ def req(port, method, path, body=None, headers=None, form=None, raw=None, anon=F
     return r.status, js, text, loc
 
 
+# The last response's headers, lower-cased.
+LAST_HEADERS = {}
 TOKEN = None      # SETTLEMENT_TOKEN
+# The main Settlement app finishes batches claimed this long; tests backdate the ones
+# they leave claimed past it, so nothing else a test claims is touched.
+RECOVER_MINUTES = 600
 APP_TOKEN = None  # the web apps' token
 CORRESPONDENT_TOKEN = ""  # the Broker's and Settlement's, for the mock: from keygen in boot()
 
@@ -197,6 +205,9 @@ def identity_token(name):
     return None
 
 
+INSTRUCTION_CREATE = re.compile(r"/v1/(payments|transfers|disbursements|bill-payments|instructions)")
+
+
 def broker(method, path, body=None, raw=None, auth=False, token=None, anon=False, user="regress-bot",
            headers=None, port=None):
     """A Broker call with the web apps' token; `auth` = the Settlement token instead,
@@ -204,6 +215,13 @@ def broker(method, path, body=None, raw=None, auth=False, token=None, anon=False
     identity token from Identity, as a component sends it), None for no one. `port` picks
     another Broker (the legacy one)."""
     h = dict(headers or {})
+    # Every create needs an Idempotency-Key: a fresh one unless the test gives its own
+    # (None leaves it out).
+    if method == "POST" and INSTRUCTION_CREATE.fullmatch(path.split("?")[0]):
+        if "idempotency-key" not in h:
+            h["idempotency-key"] = secrets.token_hex(16)
+        elif h["idempotency-key"] is None:
+            del h["idempotency-key"]
     if not anon:
         h["authorization"] = f"Bearer {token or (TOKEN if auth else APP_TOKEN)}"
     if user is not None:
@@ -536,16 +554,22 @@ def boot():
                 CORRESPONDENT_TOKEN=CORRESPONDENT_TOKEN, CORRESPONDENT_POLL_SECONDS="1")
     launch("settlement", "settlement-app", dict(BROKER_URL=burl, PORT=str(P["settlement"]),
                                                 SEAL_PRIVATE_KEY=keys["SEAL_PRIVATE_KEY"],
-                                                SETTLEMENT_TOKEN=TOKEN, OUTBOX_DIR=outbox, **web, **ca, **corr))
+                                                SETTLEMENT_TOKEN=TOKEN, OUTBOX_DIR=outbox, **web, **ca, **corr,
+                                                # Recovery finishes only batches the tests make stale
+                                                # (backdated), checking every second.
+                                                RECOVER_STALE_MINUTES=str(RECOVER_MINUTES),
+                                                RECOVER_SECONDS="1"))
     # One whose files name the wrong bank as ours: the correspondent refuses them.
     launch("wrongbic", "settlement-app", dict(BROKER_URL=burl, PORT=str(P["wrongbic"]),
                                               SEAL_PRIVATE_KEY=keys["SEAL_PRIVATE_KEY"], SETTLEMENT_TOKEN=TOKEN,
                                               OUTBOX_DIR=os.path.join(WORK, "outbox-wrongbic"),
-                                              CORRESPONDENT_BIC="WRONGB22XXX", **web, **ca, **corr))
+                                              CORRESPONDENT_BIC="WRONGB22XXX", RECOVER_STALE_MINUTES="0",
+                                              **web, **ca, **corr))
     launch("wrongkey", "settlement-app", dict(BROKER_URL=burl, PORT=str(P["wrongkey"]),
                                               SEAL_PRIVATE_KEY=other["SEAL_PRIVATE_KEY"],
                                               SETTLEMENT_TOKEN=TOKEN,
-                                              OUTBOX_DIR=os.path.join(WORK, "outbox-wrong"), **web, **ca))
+                                              OUTBOX_DIR=os.path.join(WORK, "outbox-wrong"),
+                                              RECOVER_STALE_MINUTES="0", **web, **ca))
     for app, exe in WEB_APPS.items():
         launch(app, exe, dict(BROKER_URL=burl, PORT=str(P[app]), APP_TOKEN=APP_TOKEN, **web, **ca))
     launch("money", "money-app", dict(
@@ -1599,6 +1623,31 @@ def correspondent_tests(R, I, outbox):
                            auth=True)
     check("only a failed result has a reason (400)", s == 400, f"{s} {text[:120]}")
 
+    start("Correspondent: an upload whose answer is lost")
+    s, lose, text, _ = open_ext("LOSE THE ANSWER", {"kind": "eu_bank", "iban": "AT611904300234573201"})
+    PLAIN.add("AT611904300234573201")
+    check("(a payee whose file the mock takes, then answers 503 as if the reply were lost)",
+          s == 201, f"{s} {text[:160]}")
+    s, lp, text, _ = fx_instr("payment", 1_500, "EUR", R["Jane Doe"], lose.get("account_ref"), "lost answer")
+    check("(a SEPA payment to it)", s == 201 and lp["rail"] == "sepa", f"{s} {text[:160]}")
+    s, q = write_file("sepa")
+    batch = [b for b in broker("GET", "/settlement", auth=True)[1]["batches"] if str(b["id"]) == q.get("written")]
+    check("no answer to the upload: Settlement asks the correspondent, which has the file, so the batch is "
+          "written (not released and sent again)",
+          batch and batch[0]["status"] == "written"
+          and re.fullmatch(r"F-[0-9a-f]{16}", batch[0].get("correspondent_file_id") or ""), f"{q} {str(batch)[:300]}")
+    if batch:
+        s, found, _, _ = req(P["correspondent"], "GET",
+                             "/files?name=" + urllib.parse.quote(batch[0]["file_name"]), headers=corr)
+        check("... the correspondent finds it by its name, with the same id",
+              s == 200 and found["file_id"] == batch[0]["correspondent_file_id"], f"{s} {found}")
+    s, _, _, _ = req(P["correspondent"], "GET", "/files?name=never-sent.xml", headers=corr)
+    check("... and a name it never got is 404", s == 404, str(s))
+    check("... asking needs the token (401)", req(P["correspondent"], "GET", "/files?name=x")[0] == 401)
+    if s == 201 or lp:
+        got = wait_final([lp["id"]])[lp["id"]]
+        check("... and the payment completes, once", got["status"] == "completed", str(got)[:200])
+
     start("Correspondent: the nostro accounts")
     s, nos, text, _ = req(P["correspondent"], "GET", "/nostro", headers=corr)
     paid = {a["currency"]: a["opening_minor"] - a["balance_minor"] for a in (nos or {}).get("accounts", [])}
@@ -1692,6 +1741,170 @@ def web_fx_tests(R):
           s == 200 and "Wire, through the correspondent bank" in page9 and "1,487</strong> JPY" in page9, page9[:300])
     if made:
         set_status(made, "cancelled")
+
+
+def recovery_tests(R, outbox):
+    """Batches left claimed (a crash, or an upload whose fate wasn't known) are finished by
+    the Settlement app once stale. Each is claimed here through the API, as if the app had
+    died, then backdated past RECOVER_MINUTES."""
+    start("Settlement app: batches left claimed")
+
+    def claim_stale(rail, iid):
+        s, js, text, _ = broker("POST", "/settlement/batches", {"rail": rail}, auth=True)
+        b = (js or {}).get("batch") or {}
+        mine = [it["instruction"]["id"] for it in (js or {}).get("items", [])]
+        ok = s == 201 and b and mine == [iid]
+        if ok:
+            psql(f"UPDATE settlement_batches SET updated_at = now() - interval '{RECOVER_MINUTES + 1} minutes' "
+                 f"WHERE id = {b['id']}")
+        return ok, b, f"{s} {text[:200]}"
+
+    def wait_batch(bid, seconds=20):
+        deadline = time.time() + seconds
+        while True:
+            js = broker("GET", "/settlement", auth=True)[1]
+            got = [b for b in js["batches"] if b["id"] == bid]
+            if (got and got[0]["status"] != "claimed") or time.time() > deadline:
+                return got[0] if got else {}
+            time.sleep(1)
+
+    # 1. Claimed, and no file was ever written: released, its payment pending again.
+    s, p1, text, _ = fx_instr("payment", 1_111, "EUR", R["Jane Doe"], R["Belgique SA"], "claimed, no file")
+    ok, b1, why = claim_stale("sepa", p1.get("id"))
+    check("(a SEPA batch left claimed with no file, backdated)", ok, why)
+    if ok:
+        got = wait_batch(b1["id"])
+        check("no file in the outbox: released", got.get("status") == "released"
+              and "never written" in (got.get("error") or ""), str(got)[:300])
+        check("... and its payment is pending again",
+              broker("GET", f"/v1/transactions/{p1['id']}")[1]["status"] == "pending")
+        set_status(p1["id"], "cancelled")
+
+    # 2. Claimed, its file in the outbox, but the correspondent never got it: released,
+    # the file taken out.
+    s, p2, text, _ = fx_instr("payment", 2_222, "EUR", R["Jane Doe"], R["Belgique SA"], "claimed, never sent")
+    ok, b2, why = claim_stale("sepa", p2.get("id"))
+    check("(a SEPA batch left claimed, its file written but never sent)", ok, why)
+    if ok:
+        d = os.path.join(outbox, "sepa")
+        os.makedirs(d, exist_ok=True)
+        name = f"sepa-{b2['id']:06d}-unsent.xml"
+        with open(os.path.join(d, name), "w", encoding="utf-8") as f:
+            f.write("<Document/>")
+        # A half-written file of the same batch doesn't count.
+        open(os.path.join(d, f".{name}.tmp"), "w").close()
+        got = wait_batch(b2["id"])
+        check("the correspondent never got it: released", got.get("status") == "released"
+              and "never got" in (got.get("error") or ""), str(got)[:300])
+        check("... and the unsent file taken out of the outbox", not os.path.exists(os.path.join(d, name)))
+        os.remove(os.path.join(d, f".{name}.tmp"))
+        if broker("GET", f"/v1/transactions/{p2['id']}")[1]["status"] == "pending":
+            set_status(p2["id"], "cancelled")
+
+    # 3. Claimed, its file in the outbox, on a rail that's sent from here (checks): written,
+    # with the file's own name and hash.
+    s, rb, _, _ = add_biller("Recovery Check Co", "other", addr("3 Mend St", "Salem", "OR", "97301"))
+    s, bill, _, _ = open_bill(rb["id"], "RECOVER77")
+    PLAIN.add("RECOVER77")
+    s, p3, text, _ = instr("bill_payment", 333, "USD", R["Jane Doe"], bill.get("account_ref"), "claimed, written")
+    ok, b3, why = claim_stale("check", p3.get("id"))
+    check("(a check batch left claimed after its file was written)", ok, why)
+    if ok:
+        d = os.path.join(outbox, "check")
+        os.makedirs(d, exist_ok=True)
+        name = f"check-{b3['id']:06d}-recovered.csv"
+        contents = "check_number\n"
+        with open(os.path.join(d, name), "w", encoding="utf-8", newline="") as f:
+            f.write(contents)
+        got = wait_batch(b3["id"])
+        check("its file is in the outbox: written, with that file's name and SHA-256",
+              got.get("status") == "written" and got.get("file_name") == name
+              and got.get("file_sha256") == hashlib.sha256(contents.encode()).hexdigest(), str(got)[:300])
+        s, _, text, _ = broker("POST", f"/v1/transactions/{p3['id']}/result",
+                               {"status": "failed", "reason": "recovery test"}, auth=True)
+        check("... and its payment takes a bank result as usual", s == 200, f"{s} {text[:120]}")
+    n = psql("SELECT count(*) FROM audit_log WHERE actor = 'settlement-app' AND action LIKE 'settlement.%' "
+             "AND detail LIKE '%left claimed%'")
+    check("... each logged as the Settlement app's own", int(n or 0) >= 2, n)
+
+
+def idempotency_tests(R):
+    start("Instructions: idempotency keys")
+    body = {"amount_minor": 4_321, "currency": "USD", "debtor_account": R["Jane Doe"],
+            "creditor_account": R["Acme Supplies"], "reference": "idempotent"}
+    s, _, text, _ = broker("POST", "/v1/payments", body, headers={"idempotency-key": None})
+    check("no Idempotency-Key: refused (400), saying why", s == 400 and "Idempotency-Key" in text, f"{s} {text[:160]}")
+    s, _, text, _ = broker("POST", "/v1/payments", body, headers={"idempotency-key": "too-short"})
+    check("... nor one too short to be random (400)", s == 400 and "16 to 64" in text, f"{s} {text[:160]}")
+    key = secrets.token_hex(16)
+    s1, first, text, _ = broker("POST", "/v1/payments", body, headers={"idempotency-key": key})
+    check("a new key: created (201)", s1 == 201 and "idempotent-replayed" not in LAST_HEADERS, f"{s1} {text[:160]}")
+    s2, again, text, _ = broker("POST", "/v1/payments", body, headers={"idempotency-key": key})
+    check("the same request again: the same instruction (200, Idempotent-Replayed), nothing new",
+          s2 == 200 and LAST_HEADERS.get("idempotent-replayed") == "true"
+          and again and first and again["id"] == first["id"], f"{s2} {text[:160]}")
+    n = psql("SELECT count(*) FROM payment_instructions WHERE reference = 'idempotent'")
+    check("... one instruction in the database", n == "1", n)
+    s, _, text, _ = broker("POST", "/v1/payments", dict(body, amount_minor=4_322), headers={"idempotency-key": key})
+    check("the same key for a different request: refused (409), naming the first",
+          s == 409 and first and f"#{first['id']}" in text, f"{s} {text[:160]}")
+    s, _, text, _ = broker("POST", "/v1/transfers", body, headers={"idempotency-key": key})
+    check("... or at another type's path (409)", s == 409, f"{s} {text[:160]}")
+    s, _, text, _ = broker("POST", "/v1/payments", dict(body, debtor_account="ACC-99999999"),
+                           headers={"idempotency-key": "refused-first-time-0001"})
+    s2, ok, text2, _ = broker("POST", "/v1/payments", dict(body, reference="idempotent, fixed"),
+                              headers={"idempotency-key": "refused-first-time-0001"})
+    check("a refused request keeps nothing: its key works for the corrected one",
+          s == 400 and s2 == 201, f"{s} {s2} {text2[:160]}")
+
+    # The same key five times at once: one instruction, and every answer names it.
+    key2, out = secrets.token_hex(16), []
+    racing = dict(body, reference="idempotent race")
+
+    def go():
+        s, js, _, _ = broker("POST", "/v1/payments", racing, headers={"idempotency-key": key2})
+        out.append((s, (js or {}).get("id")))
+    ts = [threading.Thread(target=go) for _ in range(5)]
+    [t.start() for t in ts]
+    [t.join() for t in ts]
+    n = psql("SELECT count(*) FROM payment_instructions WHERE reference = 'idempotent race'")
+    check("five at once with one key: one instruction, one 201, and the same id in every answer",
+          n == "1" and sorted(s for s, _ in out) == [200, 200, 200, 200, 201] and len({i for _, i in out}) == 1,
+          f"{n} {out}")
+
+    # Abroad: the same key and quote again gets the payment back, not "the quote was used".
+    s, q, text, _ = quote(R["Jane Doe"], R["Belgique SA"], receive=1_234)
+    fx_body = {"amount_minor": 1_234, "currency": "EUR", "debtor_account": R["Jane Doe"],
+               "creditor_account": R["Belgique SA"], "reference": "idempotent abroad",
+               "fx_quote_id": (q or {}).get("id")}
+    key3 = secrets.token_hex(16)
+    s1, p1, _, _ = broker("POST", "/v1/payments", fx_body, headers={"idempotency-key": key3})
+    s2, p2, text, _ = broker("POST", "/v1/payments", fx_body, headers={"idempotency-key": key3})
+    check("a payment abroad sent twice with its key: the same payment, its quote used once",
+          s1 == 201 and s2 == 200 and p1["id"] == p2["id"], f"{s1} {s2} {text[:160]}")
+    s, _, text, _ = broker("POST", "/v1/payments", fx_body)
+    check("... while a new key with that used quote is refused as before",
+          s == 409 and "quote" in text, f"{s} {text[:160]}")
+
+    # The web form: its hidden key makes a second submit (a double click, a reload) the
+    # same instruction.
+    s, _, page, _ = req(P["instructions"], "GET", "/")
+    k = hidden(page, "idempotency_key")
+    check("the Instructions form carries a fresh key", bool(k and re.fullmatch(r"[0-9a-f]{32}", k)), str(k))
+    s, _, page2, _ = req(P["instructions"], "GET", "/")
+    check("... a different one each time it's shown", hidden(page2, "idempotency_key") not in (None, k))
+    form = {"amount": "12.34", "currency": "USD", "debtor_account": R["Jane Doe"],
+            "creditor_account": R["Acme Supplies"], "reference": "web idempotent", "idempotency_key": k}
+    s1, _, _, loc1 = req(P["instructions"], "POST", "/instructions", form=form)
+    s2, _, _, loc2 = req(P["instructions"], "POST", "/instructions", form=form)
+    n = psql("SELECT count(*) FROM payment_instructions WHERE reference = 'web idempotent'")
+    check("the same form sent twice: one instruction, and both lead to it",
+          s1 == s2 == 303 and created_id(loc1) and created_id(loc1) == created_id(loc2) and n == "1",
+          f"{s1} {s2} {loc1} {loc2} {n}")
+    for ref in ("idempotent", "idempotent, fixed", "idempotent race", "idempotent abroad", "web idempotent"):
+        for i in broker("GET", "/v1/transactions?status=pending&limit=200")[1]:
+            if i["reference"] == ref:
+                set_status(i["id"], "cancelled")
 
 
 def settlement_api_tests(R):
@@ -2309,6 +2522,7 @@ def migration_tests(keys, R):
     launch("settlement2", "settlement-app", dict(
         BROKER_URL=burl, PORT=str(P["settlement2"]), SEAL_PRIVATE_KEY=keys["SEAL_PRIVATE_KEY"],
         SETTLEMENT_TOKEN=TOKEN, OUTBOX_DIR=outbox2, BROKER_CA=os.path.join(CERTS, "ca.crt"),
+        RECOVER_STALE_MINUTES="0",
         IDENTITY_URL=f"http://127.0.0.1:{P['identity']}", SESSION_CHECK_TOKEN=IKEYS["SESSION_CHECK_TOKEN"]))
     check("its Settlement app starts", wait_up(P["settlement2"]))
     for _ in range(30):
@@ -3618,6 +3832,8 @@ def main():
         book_payee_tests(R)
         biller_switch_tests(R)
         correspondent_tests(R, I, outbox)
+        recovery_tests(R, outbox)
+        idempotency_tests(R)
         migration_tests(keys, R)
         bills_migration_tests()
         cards_migration_tests()

@@ -172,6 +172,10 @@ pub struct Overview {
     pub pending: Vec<RailCount>,
     /// Newest first.
     pub batches: Vec<Batch>,
+    /// Every batch still claimed (newest first), however old, so ones left behind by a
+    /// crash or a lost answer can be finished.
+    #[serde(default)]
+    pub claimed: Vec<Batch>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

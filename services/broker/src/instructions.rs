@@ -29,6 +29,13 @@
 //!
 //! There's deliberately no DELETE: financial records are cancelled, never removed.
 //!
+//! **Idempotency.** `POST /v1/{type}` needs an `Idempotency-Key` header (16-64 letters,
+//! digits, `-` or `_`; a UUID fits), kept with the instruction. The same key again, from
+//! the same person, with the same request, answers 200 with the instruction already made
+//! and `Idempotent-Replayed: true`, and makes nothing new; with a different request it's
+//! refused (409). Two at once with one key: the database's unique index lets one in, and
+//! the other gets its answer.
+//!
 //! The accounts are checked when an instruction is created, which also decides its rail
 //! (see `account_checks.rs`), and again when the Settlement app writes its file
 //! (`settlement.rs`). Only the Settlement app makes an instruction `submitted`, and only
@@ -40,14 +47,16 @@ use axum::{
         Path, Query, State,
         rejection::{JsonRejection, QueryRejection},
     },
-    http::StatusCode,
+    http::{HeaderMap, HeaderValue, StatusCode},
     middleware,
+    response::{IntoResponse, Response},
     routing::{get, post},
 };
 use chrono::{DateTime, Utc};
 use common::instructions::{
-    Collection, Instruction, InstructionKind, InstructionStatus, MAX_REASON_LEN, NewTransaction,
-    StatusChange,
+    Collection, IDEMPOTENCY_HEADER, Instruction, InstructionKind, InstructionStatus,
+    MAX_REASON_LEN, NewInstruction, NewTransaction, REPLAYED_HEADER, StatusChange,
+    valid_idempotency_key,
 };
 use serde::Deserialize;
 use sqlx::PgConnection;
@@ -212,21 +221,120 @@ fn body<T>(payload: Result<Json<T>, JsonRejection>) -> Result<T, AppError> {
         .map_err(|e| AppError::BadRequest(e.body_text()))
 }
 
+/// The unique index that keeps one instruction per idempotency key per person.
+const IDEMPOTENCY_INDEX: &str = "payment_instructions_idempotency";
+
 async fn create(
     State(s): State<AppState>,
     Extension(collection): Extension<Collection>,
     Extension(caller): Extension<Caller>,
     Extension(actor): Extension<Actor>,
+    headers: HeaderMap,
     payload: Result<Json<NewTransaction>, JsonRejection>,
-) -> Result<(StatusCode, Json<Instruction>), AppError> {
+) -> Result<Response, AppError> {
     caller.require(Caller::App, "create instructions")?;
     let submitted_by = actor.user()?.to_string();
     let scope = actor.scope()?;
-    let mut new = body(payload)?
+    let key = idempotency_key(&headers)?;
+    let new = body(payload)?
         .of_kind(collection.kinds()[0])
         .normalized()
         .map_err(AppError::BadRequest)?;
+    // Asked before: the same answer, nothing new.
+    if let Some(earlier) = replay(&s, collection, &submitted_by, &scope, &key, &new).await? {
+        return Ok(earlier);
+    }
+    match insert(&s, collection, &actor, &submitted_by, &key, new.clone()).await {
+        Ok(instruction) => Ok((StatusCode::CREATED, Json(instruction)).into_response()),
+        // The same key at the same moment: the other request made it first.
+        Err(AppError::Database(sqlx::Error::Database(db)))
+            if db.constraint() == Some(IDEMPOTENCY_INDEX) =>
+        {
+            replay(&s, collection, &submitted_by, &scope, &key, &new)
+                .await?
+                .ok_or_else(|| {
+                    AppError::Internal("an idempotency key was taken, then not found".into())
+                })
+        }
+        Err(e) => Err(e),
+    }
+}
 
+/// The request's `Idempotency-Key`, which it must have.
+fn idempotency_key(headers: &HeaderMap) -> Result<String, AppError> {
+    let Some(value) = headers.get(IDEMPOTENCY_HEADER) else {
+        return Err(AppError::BadRequest(
+            "an Idempotency-Key header is required: a new random key (a UUID) for each \
+             instruction, and the same one again for a retry, so it can't be made twice"
+                .into(),
+        ));
+    };
+    match value.to_str().map(str::trim) {
+        Ok(key) if valid_idempotency_key(key) => Ok(key.to_string()),
+        _ => Err(AppError::BadRequest(
+            "the Idempotency-Key must be 16 to 64 letters, digits, - or _ (a UUID fits)".into(),
+        )),
+    }
+}
+
+/// The instruction `key` already made for this person, as the answer to send again; or
+/// `None` if it's a new key. The same key for a different request is a conflict.
+async fn replay(
+    s: &AppState,
+    collection: Collection,
+    submitted_by: &str,
+    scope: &Scope,
+    key: &str,
+    new: &NewInstruction,
+) -> Result<Option<Response>, AppError> {
+    let row = sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(format!(
+        "SELECT *, {} FROM payment_instructions WHERE submitted_by = $1 AND idempotency_key = $2",
+        paid_into(3)
+    )))
+    .bind(submitted_by)
+    .bind(key)
+    .bind(scope.owner())
+    .fetch_optional(&s.db)
+    .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let earlier = row.into_instruction()?;
+    let same = collection.kinds().contains(&earlier.kind)
+        && earlier.amount_minor == new.amount_minor
+        && earlier.currency == new.currency
+        && earlier.debtor_account == new.debtor_account
+        && earlier.creditor_account == new.creditor_account
+        && earlier.reference == new.reference
+        && earlier.fx.as_ref().map(|f| f.quote_id.as_str()) == new.fx_quote_id.as_deref();
+    if !same {
+        return Err(AppError::Conflict(format!(
+            "this Idempotency-Key was already used for a different instruction (#{}): send a \
+             new key for a new instruction",
+            earlier.id
+        )));
+    }
+    tracing::info!(
+        id = earlier.id,
+        "the same request again: the instruction already made"
+    );
+    let mut response = Json(earlier).into_response();
+    response
+        .headers_mut()
+        .insert(REPLAYED_HEADER, HeaderValue::from_static("true"));
+    Ok(Some(response))
+}
+
+/// Check the accounts and make the instruction, in one transaction.
+async fn insert(
+    s: &AppState,
+    collection: Collection,
+    actor: &Actor,
+    submitted_by: &str,
+    key: &str,
+    mut new: NewInstruction,
+) -> Result<Instruction, AppError> {
+    let scope = actor.scope()?;
     // Check the accounts and insert in one transaction, so the accounts can't change in between.
     let mut tx = s.db.begin().await?;
     let accounts =
@@ -279,9 +387,9 @@ async fn create(
              (kind, amount_minor, currency, debtor_account, creditor_account, reference, rail,
               status, source_amount_minor, source_currency, fx_rate, fx_mid_rate,
               fx_margin_bps, fx_quote_id, fx_rate_source, fx_quoted_at, submitted_by,
-              book_account)
+              book_account, idempotency_key)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::numeric, $12::numeric, $13, $14,
-                 $15, $16, $17, $18)
+                 $15, $16, $17, $18, $19)
          RETURNING *",
     )
     .bind(new.kind.as_str())
@@ -300,14 +408,15 @@ async fn create(
     .bind(fx.as_ref().map(|f| f.quote_id.as_str()))
     .bind(fx.as_ref().map(|f| f.rate_source.as_str()))
     .bind(fx.as_ref().map(|f| f.quoted_at))
-    .bind(&submitted_by)
+    .bind(submitted_by)
     .bind(&book_account)
+    .bind(key)
     .fetch_one(&mut *tx)
     .await?;
     let instruction = row.into_instruction()?;
     audit::record(
         &mut tx,
-        &actor,
+        actor,
         "instruction.create",
         &format!("instruction {}", instruction.id),
         &format!(
@@ -338,7 +447,7 @@ async fn create(
         rail = %instruction.rail,
         "instruction created"
     );
-    Ok((StatusCode::CREATED, Json(instruction)))
+    Ok(instruction)
 }
 
 /// `GET /v1/transactions`: every type, optionally one.

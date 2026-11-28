@@ -21,6 +21,8 @@
 //! The page shows file names, counts, totals and hashes, never a file's contents.
 
 use common::accounts::AccountFamily;
+
+use crate::correspondent::Sent;
 use std::sync::Arc;
 
 use askama::Template;
@@ -188,6 +190,8 @@ struct OverviewQuery {
     failed: Option<i64>,
     /// Nothing to send on this rail.
     empty: Option<String>,
+    /// Sent, but not known whether the correspondent has it: left claimed.
+    unsure: Option<i64>,
     /// How many pending instructions the claim left out.
     #[serde(default)]
     skipped: i64,
@@ -219,6 +223,11 @@ fn query_notice(q: &OverviewQuery, batches: &[Batch]) -> Option<Notice> {
         q.to.as_deref().map(str::parse::<InstructionStatus>),
     ) {
         return Some(Notice::info(format!("Instruction #{id} recorded as {to}.")));
+    }
+    if let Some(id) = q.unsure {
+        return Some(Notice::error(format!(
+            "Batch #{id} was sent to the correspondent, but it didn't answer, so it isn't known              whether it has the file. The batch stays claimed and isn't sent again: it's              checked with the correspondent every minute and finished once it answers              (written if it has the file, released if not).{skipped}"
+        )));
     }
     match (
         q.written,
@@ -369,8 +378,18 @@ async fn write_file(s: Arc<Settlement>, form: FileForm) -> Result<Response, Page
             let mut correspondent_file_id = None;
             if let (Some(c), Some(contents)) = (&s.correspondent, contents) {
                 match crate::correspondent::send(c, rail, &name, contents).await {
-                    Ok(id) => correspondent_file_id = Some(id),
-                    Err(reason) => {
+                    Sent::Accepted(id) => correspondent_file_id = Some(id),
+                    Sent::Unknown(reason) => {
+                        // It may have arrived: releasing the batch could pay it twice.
+                        tracing::error!(batch_id = batch.id, %rail, file = %name, %reason, "not known whether the correspondent has the file: the batch stays claimed");
+                        return Ok(Redirect::to(&format!(
+                            "{}?unsure={}&skipped={skipped}",
+                            common::webapp::base(),
+                            batch.id
+                        ))
+                        .into_response());
+                    }
+                    Sent::Refused(reason) => {
                         tracing::error!(batch_id = batch.id, %rail, %reason, "the correspondent didn't take the file");
                         if let Err(e) = s.outbox.remove(rail, &name) {
                             tracing::warn!(file = %name, "couldn't take the unsent file out of the outbox: {e}");

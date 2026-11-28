@@ -49,6 +49,8 @@ use crate::{
 
 /// How many recent batches the overview lists.
 const OVERVIEW_BATCHES: i64 = 50;
+/// Claimed batches listed in the overview: far more than are ever left behind.
+const MAX_CLAIMED_LISTED: i64 = 1_000;
 
 pub fn routes(state: AppState) -> Router<AppState> {
     Router::new()
@@ -88,18 +90,20 @@ struct BatchRow {
 async fn load_batches(
     conn: &mut PgConnection,
     filter_id: Option<i64>,
+    only_claimed: bool,
     limit: i64,
 ) -> Result<Vec<Batch>, AppError> {
     let rows = sqlx::query_as::<_, BatchRow>(
         "SELECT id, rail, status, instruction_count, file_name, file_sha256, error,
                 correspondent_file_id, created_at, updated_at
          FROM settlement_batches
-         WHERE ($1::bigint IS NULL OR id = $1)
+         WHERE ($1::bigint IS NULL OR id = $1) AND (NOT $3 OR status = 'claimed')
          ORDER BY id DESC
          LIMIT $2",
     )
     .bind(filter_id)
     .bind(limit)
+    .bind(only_claimed)
     .fetch_all(&mut *conn)
     .await?;
     let ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
@@ -139,7 +143,7 @@ async fn load_batches(
 }
 
 async fn load_batch(conn: &mut PgConnection, id: i64) -> Result<Batch, AppError> {
-    load_batches(conn, Some(id), 1)
+    load_batches(conn, Some(id), false, 1)
         .await?
         .pop()
         .ok_or(AppError::NotFound)
@@ -162,11 +166,15 @@ async fn overview(State(s): State<AppState>) -> Result<Json<Overview>, AppError>
         })
     })
     .collect::<Result<_, AppError>>()?;
-    let batches = load_batches(&mut conn, None, OVERVIEW_BATCHES).await?;
+    let batches = load_batches(&mut conn, None, false, OVERVIEW_BATCHES).await?;
+    // Every batch still claimed, however old: the Settlement app finishes the ones a
+    // crash or a lost answer left behind.
+    let claimed = load_batches(&mut conn, None, true, MAX_CLAIMED_LISTED).await?;
     Ok(Json(Overview {
         seal_key_id: s.keys.sealing.key_id_hex(),
         pending,
         batches,
+        claimed,
     }))
 }
 
@@ -454,7 +462,7 @@ async fn written(
     payload: Result<Json<BatchWritten>, JsonRejection>,
 ) -> Result<Json<Batch>, AppError> {
     let w = body(payload)?;
-    actor.user()?;
+    let actor = on_its_own(actor);
     check_file(&w)?;
     let mut tx = s.db.begin().await?;
     // Files that went to the correspondent carry its id for them; no others do.
@@ -525,6 +533,17 @@ async fn written(
     Ok(Json(batch))
 }
 
+/// The person the Settlement app acts for, or, when it names no one, the app itself:
+/// finishing a batch left claimed (see the app's `recover.rs`) happens in the
+/// background, for no one in particular, and is logged as `settlement-app`.
+fn on_its_own(actor: Actor) -> Actor {
+    if actor.is_named() {
+        actor
+    } else {
+        Actor::service(actor.caller, "settlement-app")
+    }
+}
+
 // ---- POST /settlement/batches/{id}/release ----
 
 async fn release(
@@ -534,7 +553,7 @@ async fn release(
     payload: Result<Json<BatchReleased>, JsonRejection>,
 ) -> Result<Json<Batch>, AppError> {
     let r = body(payload)?;
-    actor.user()?;
+    let actor = on_its_own(actor);
     let error = r.error.trim();
     let error = if error.is_empty() {
         "unknown error"

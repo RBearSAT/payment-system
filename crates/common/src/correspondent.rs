@@ -10,6 +10,7 @@
 //! |--------|-------------------------|---------------------------------------------------|
 //! | GET    | `/rates?base=USD`       | Mid-market rates ([`crate::fx::RateSheet`])       |
 //! | POST   | `/files`                | Upload a Bacs, SEPA or wire file ([`FileUpload`]); 201 [`FileAccepted`], or 400 if it's malformed |
+//! | GET    | `/files?name=…`         | The file it took under that name ([`FileAccepted`]), or 404 if it never got one |
 //! | GET    | `/files/{id}/results`   | How each payment in it went ([`FileResults`])     |
 //! | GET    | `/nostro`               | The Bank's balances there ([`NostroStatement`])   |
 
@@ -191,6 +192,29 @@ impl CorrespondentClient {
                 .json(file),
         )
         .await
+    }
+
+    /// Whether it has a file sent under `file_name`: `Ok(None)` when it says it never got
+    /// one. Asked when an upload got no answer, before the batch is released, since the
+    /// upload may have arrived even so.
+    pub async fn find(&self, file_name: &str) -> Result<Option<FileAccepted>, CorrespondentError> {
+        let response = self
+            .http
+            .get(format!("{}/files", self.base_url))
+            .query(&[("name", file_name)])
+            .bearer_auth(self.token.as_str())
+            .send()
+            .await
+            .map_err(|e| CorrespondentError::Unavailable(e.without_url().to_string()))?;
+        match response.status() {
+            reqwest::StatusCode::NOT_FOUND => Ok(None),
+            s if s.is_success() => response
+                .json()
+                .await
+                .map(Some)
+                .map_err(|e| CorrespondentError::Unavailable(format!("unexpected answer: {e}"))),
+            s => Err(CorrespondentError::Unavailable(format!("HTTP {s}"))),
+        }
     }
 
     pub async fn results(&self, file_id: &str) -> Result<FileResults, CorrespondentError> {

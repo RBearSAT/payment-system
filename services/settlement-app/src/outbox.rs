@@ -82,6 +82,37 @@ impl Outbox {
         Ok(removed)
     }
 
+    /// The file written for `batch_id`, if it's here: its name and SHA-256. Hidden
+    /// temporary files don't count (they never finished).
+    pub fn find(&self, rail: Rail, batch_id: i64) -> io::Result<Option<(String, String)>> {
+        let dir = self.root.join(rail.as_str());
+        let entries = match fs::read_dir(&dir) {
+            Ok(e) => e,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let prefix = format!("{rail}-{batch_id:06}-");
+        let mut found = None;
+        for entry in entries {
+            let name = entry?.file_name().to_string_lossy().into_owned();
+            if !name.starts_with(&prefix) {
+                continue;
+            }
+            if found.is_some() {
+                return Err(io::Error::other(format!(
+                    "more than one file for batch {batch_id}"
+                )));
+            }
+            found = Some(name);
+        }
+        let Some(name) = found else {
+            return Ok(None);
+        };
+        // The file holds full account numbers: wipe the copy read to hash it.
+        let bytes = zeroize::Zeroizing::new(fs::read(dir.join(&name))?);
+        Ok(Some((name, sha256_hex(&bytes))))
+    }
+
     /// Take a file back out (one that was never sent after all).
     pub fn remove(&self, rail: Rail, name: &str) -> std::io::Result<()> {
         fs::remove_file(self.root.join(rail.as_str()).join(name))
@@ -147,6 +178,32 @@ mod tests {
     use zeroize::Zeroizing;
 
     use super::*;
+
+    #[test]
+    fn finds_a_batch_s_file_but_not_a_half_written_one() {
+        let dir = std::env::temp_dir().join(format!("outbox-find-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let outbox = Outbox::new(&dir, 14);
+        assert_eq!(outbox.find(Rail::Sepa, 7).unwrap(), None, "no folder yet");
+        let f = File {
+            name: "sepa-000007-20261128T101500.xml".into(),
+            contents: zeroize::Zeroizing::new("<Document/>".into()),
+        };
+        let sha = outbox.write(Rail::Sepa, &f).unwrap();
+        fs::write(dir.join("sepa/.sepa-000008-x.xml.tmp"), "half").unwrap();
+        fs::write(dir.join("sepa/sepa-000070-x.xml"), "another batch").unwrap();
+        assert_eq!(
+            outbox.find(Rail::Sepa, 7).unwrap(),
+            Some((f.name.clone(), sha))
+        );
+        assert_eq!(
+            outbox.find(Rail::Sepa, 8).unwrap(),
+            None,
+            "only a temporary file"
+        );
+        assert_eq!(outbox.find(Rail::Ach, 7).unwrap(), None, "another rail");
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn writes_once_with_its_hash() {

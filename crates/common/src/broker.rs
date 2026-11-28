@@ -275,15 +275,19 @@ impl BrokerClient {
     }
 
     /// Create `new` in `collection` (`POST /v1/payments`, …): in `/v1/instructions` the
-    /// Broker works out whether it's a payment or a transfer.
+    /// Broker works out whether it's a payment or a transfer. `idempotency_key` is the
+    /// same for every attempt at one instruction, so a retry or a second submit gets the
+    /// first one back rather than a second (see [`crate::instructions::IDEMPOTENCY_HEADER`]).
     pub async fn create_instruction(
         &self,
         collection: Collection,
         new: &NewTransaction,
+        idempotency_key: &str,
     ) -> Result<Instruction, BrokerError> {
         self.send(
             self.http
                 .post(self.url(&format!("/v1/{}", collection.path())))
+                .header(crate::instructions::IDEMPOTENCY_HEADER, idempotency_key)
                 .json(new),
         )
         .await

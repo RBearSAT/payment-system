@@ -28,6 +28,7 @@
     <input type="hidden" name="debtor_account" value="{{ quote.debtor_account }}">
     <input type="hidden" name="creditor_account" value="{{ quote.creditor_account }}">
     <input type="hidden" name="reference" value="{{ reference }}">
+    <input type="hidden" name="idempotency_key" value="{{ idempotency_key }}">
     <button type="submit">Confirm and pay</button>
     <a href="{{ app.base }}" class="button secondary">Cancel</a>
   </form>

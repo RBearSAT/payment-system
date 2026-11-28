@@ -48,7 +48,8 @@ use crate::{
     broker::BrokerError,
     fx::{NewQuote, Quote},
     instructions::{
-        Collection, Instruction, InstructionKind, InstructionStatus, NewInstruction, NewTransaction,
+        Collection, Instruction, InstructionKind, InstructionStatus, NewInstruction,
+        NewTransaction, new_idempotency_key, valid_idempotency_key,
     },
     money,
     webapp::{AppContext, AppInfo, Notice, PageError, Tab, capitalize, render},
@@ -412,6 +413,10 @@ struct NewForm {
     creditor_account: String,
     #[serde(default)]
     reference: String,
+    /// One per form shown, kept through a refusal or a quote, so the same form sent
+    /// twice makes one instruction (see `IDEMPOTENCY_HEADER`).
+    #[serde(default)]
+    idempotency_key: String,
 }
 
 impl Default for NewForm {
@@ -422,7 +427,18 @@ impl Default for NewForm {
             debtor_account: String::new(),
             creditor_account: String::new(),
             reference: String::new(),
+            idempotency_key: new_idempotency_key(),
         }
+    }
+}
+
+/// The form's key, or a fresh one if it came without a usable one (a page from before
+/// keys): that submit is then simply unprotected.
+fn key_or_new(key: &str) -> String {
+    if valid_idempotency_key(key.trim()) {
+        key.trim().to_string()
+    } else {
+        new_idempotency_key()
     }
 }
 
@@ -448,8 +464,9 @@ impl NewForm {
 async fn create(
     pages: &'static InstructionPages,
     ctx: AppContext,
-    form: NewForm,
+    mut form: NewForm,
 ) -> Result<Response, PageError> {
+    form.idempotency_key = key_or_new(&form.idempotency_key);
     // A payee abroad: quote it first, and pay once it's confirmed.
     let accounts = ctx
         .broker
@@ -470,7 +487,11 @@ async fn create(
     };
     match ctx
         .broker
-        .create_instruction(pages.collection, &NewTransaction::from(&new))
+        .create_instruction(
+            pages.collection,
+            &NewTransaction::from(&new),
+            &form.idempotency_key,
+        )
         .await
     {
         Ok(created) => Ok(Redirect::to(&created_url(pages, &created)).into_response()),
@@ -499,6 +520,8 @@ struct QuotePage {
     rail: &'static str,
     expires: String,
     reference: String,
+    /// Carried to the confirm form: the form's own key.
+    idempotency_key: String,
 }
 
 /// Quote the form's payment to `payee` (abroad) and show it to confirm.
@@ -542,7 +565,17 @@ async fn quote_step(
         receive_amount_minor: (!sending).then_some(amount),
     };
     match ctx.broker.create_quote(&new).await {
-        Ok(quote) => quote_page(pages, ctx, quote, form.reference.trim(), None).await,
+        Ok(quote) => {
+            quote_page(
+                pages,
+                ctx,
+                quote,
+                form.reference.trim(),
+                &form.idempotency_key,
+                None,
+            )
+            .await
+        }
         Err(BrokerError::Rejected(msg)) => refuse(capitalize(&msg)).await,
         Err(BrokerError::Unavailable(msg)) => {
             tracing::warn!("couldn't get a quote: {msg}");
@@ -557,6 +590,7 @@ async fn quote_page(
     ctx: &AppContext,
     quote: Quote,
     reference: &str,
+    idempotency_key: &str,
     notice: Option<Notice>,
 ) -> Result<Response, PageError> {
     // Who's who, by name (the quote has only references); without them it still shows.
@@ -596,6 +630,7 @@ async fn quote_page(
         },
         expires: quote.expires_at.format("%H:%M:%S").to_string(),
         reference: reference.to_string(),
+        idempotency_key: idempotency_key.to_string(),
         quote,
     })?;
     Ok(page.into_response())
@@ -610,6 +645,8 @@ struct ConfirmForm {
     creditor_account: String,
     #[serde(default)]
     reference: String,
+    #[serde(default)]
+    idempotency_key: String,
 }
 
 async fn confirm(
@@ -622,6 +659,7 @@ async fn confirm(
         .trim()
         .parse()
         .map_err(|_| PageError::BadRequest("The amount isn't a number.".into()))?;
+    let key = key_or_new(&form.idempotency_key);
     let new = NewInstruction {
         kind: pages.collection.kinds()[0],
         amount_minor,
@@ -635,7 +673,7 @@ async fn confirm(
     .map_err(|e| PageError::BadRequest(capitalize(&e)))?;
     match ctx
         .broker
-        .create_instruction(pages.collection, &NewTransaction::from(&new))
+        .create_instruction(pages.collection, &NewTransaction::from(&new), &key)
         .await
     {
         Ok(created) => Ok(Redirect::to(&created_url(pages, &created)).into_response()),
@@ -654,13 +692,13 @@ async fn confirm(
                         "{}. Here's a new quote: check it and confirm again.",
                         capitalize(msg.split(':').next().unwrap_or(&msg))
                     ));
-                    quote_page(pages, &ctx, quote, &new.reference, Some(notice)).await
+                    quote_page(pages, &ctx, quote, &new.reference, &key, Some(notice)).await
                 }
-                Err(BrokerError::Rejected(m)) => refused(pages, &ctx, &new, m).await,
+                Err(BrokerError::Rejected(m)) => refused(pages, &ctx, &new, &key, m).await,
                 Err(e) => Err(e.into()),
             }
         }
-        Err(BrokerError::Rejected(msg)) => refused(pages, &ctx, &new, msg).await,
+        Err(BrokerError::Rejected(msg)) => refused(pages, &ctx, &new, &key, msg).await,
         Err(e) => Err(e.into()),
     }
 }
@@ -688,6 +726,7 @@ async fn refused(
     pages: &'static InstructionPages,
     ctx: &AppContext,
     new: &NewInstruction,
+    idempotency_key: &str,
     msg: String,
 ) -> Result<Response, PageError> {
     let form = NewForm {
@@ -696,6 +735,7 @@ async fn refused(
         debtor_account: new.debtor_account.clone(),
         creditor_account: new.creditor_account.clone(),
         reference: new.reference.clone(),
+        idempotency_key: idempotency_key.to_string(),
     };
     list_page(pages, ctx, None, None, form, Some(capitalize(&msg))).await
 }

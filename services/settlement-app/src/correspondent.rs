@@ -6,6 +6,13 @@
 //! out of the outbox, since it was never sent. An upload that can't get an answer is tried
 //! again (the correspondent gives the same file the same id, so nothing is paid twice).
 //!
+//! **An upload with no answer may still have arrived**, so before the batch is released
+//! the correspondent is asked whether it has a file by that name (`GET /files?name=`).
+//! Only a "no" releases it. If even that gets no answer, the batch is left claimed, with
+//! its file in the outbox, and `recover` settles it later: releasing it then could send
+//! the same payments again in a new file. (`recover` also finishes batches a crash left
+//! claimed.)
+//!
 //! [`poll`] runs every `CORRESPONDENT_POLL_SECONDS` (15 by default): for each batch the
 //! correspondent has whose instructions are still submitted, it asks for the results and,
 //! once they're in, records each one at the Broker, with the reason for a failure.
@@ -24,14 +31,67 @@ use crate::pages::Settlement;
 
 const UPLOAD_ATTEMPTS: u32 = 3;
 
-/// Upload a written file. `Ok(id)` once the correspondent has it, `Err(reason)` if it
-/// refused it or couldn't be reached (the reason is safe to store: no numbers).
+/// What became of an upload. Reasons are safe to store: no numbers.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Sent {
+    /// The correspondent has it: its id for the file.
+    Accepted(String),
+    /// It refused it, or says it never got it: the batch can be released.
+    Refused(String),
+    /// It may or may not have it: the batch must stay claimed until that's known.
+    Unknown(String),
+}
+
+/// Upload a written file, and if no answer comes, ask whether it arrived anyway.
 pub async fn send(
     c: &CorrespondentClient,
     rail: Rail,
     file_name: &str,
     contents: Zeroizing<String>,
-) -> Result<String, String> {
+) -> Sent {
+    match upload(c, rail, file_name, contents).await {
+        Ok(id) => Sent::Accepted(id),
+        Err(CorrespondentError::Refused(reason)) => {
+            Sent::Refused(format!("the correspondent refused the file: {reason}"))
+        }
+        Err(lost @ CorrespondentError::Unavailable(_)) => {
+            tracing::warn!(file = %file_name, "no answer to the upload: asking whether it arrived");
+            ask(c, file_name, &lost).await
+        }
+    }
+}
+
+/// Whether the correspondent has `file_name`, after an upload that got no answer.
+async fn ask(c: &CorrespondentClient, file_name: &str, lost: &CorrespondentError) -> Sent {
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        match c.find(file_name).await {
+            Ok(Some(accepted)) => {
+                tracing::info!(file = %file_name, correspondent_file = %accepted.file_id, "the correspondent had it after all");
+                return Sent::Accepted(accepted.file_id);
+            }
+            Ok(None) => return Sent::Refused(format!("{lost}; it never got the file")),
+            Err(e) if attempt >= UPLOAD_ATTEMPTS => {
+                return Sent::Unknown(format!(
+                    "{lost}, and whether it has the file isn't known ({e})"
+                ));
+            }
+            Err(e) => {
+                tracing::warn!(file = %file_name, attempt, "couldn't ask about the file: {e}");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        }
+    }
+}
+
+/// The upload itself, tried [`UPLOAD_ATTEMPTS`] times while unreachable.
+async fn upload(
+    c: &CorrespondentClient,
+    rail: Rail,
+    file_name: &str,
+    contents: Zeroizing<String>,
+) -> Result<String, CorrespondentError> {
     let upload = FileUpload {
         rail,
         file_name: file_name.to_string(),
@@ -45,11 +105,9 @@ pub async fn send(
                 tracing::info!(file = %file_name, correspondent_file = %accepted.file_id, payments = accepted.payments, "sent to the correspondent");
                 return Ok(accepted.file_id);
             }
-            Err(CorrespondentError::Refused(reason)) => {
-                return Err(format!("the correspondent refused the file: {reason}"));
-            }
+            Err(e @ CorrespondentError::Refused(_)) => return Err(e),
             Err(e @ CorrespondentError::Unavailable(_)) if attempt >= UPLOAD_ATTEMPTS => {
-                return Err(e.to_string());
+                return Err(e);
             }
             Err(e) => {
                 tracing::warn!(file = %file_name, attempt, "upload failed: {e}");

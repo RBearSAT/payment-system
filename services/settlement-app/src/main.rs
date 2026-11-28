@@ -1,12 +1,14 @@
 //! Settlement app: writes the transaction files sent to the banks. It's the only part
 //! of the system that holds the private key (`SEAL_PRIVATE_KEY`), so it's the only place
-//! account numbers, IBANs and card numbers are ever decrypted, in memory, while a file
+//! account numbers and IBANs are ever decrypted, in memory, while a file
 //! is being written.
 //!
 //! Like the other apps it talks only to the Broker, never to the database; its
 //! settlement calls carry `SETTLEMENT_TOKEN`. Its pages are in `pages.rs`, the file
 //! formats in `files/`, and finished files go to the outbox (`OUTBOX_DIR`), which keeps
-//! them for `OUTBOX_KEEP_DAYS` (14 by default) and then deletes them.
+//! them for `OUTBOX_KEEP_DAYS` (14 by default) and then deletes them. Batches left
+//! claimed (a crash, or an upload whose fate wasn't known) are finished by `recover.rs`
+//! (`RECOVER_STALE_MINUTES`, `RECOVER_SECONDS`).
 //!
 //! `settlement-app keygen` prints a fresh set of keys for the Broker and this app, and
 //! `settlement-app certgen <dir>` writes the TLS certificates (see `certgen.rs`).
@@ -17,6 +19,7 @@ mod correspondent;
 mod files;
 mod outbox;
 mod pages;
+mod recover;
 mod reseal;
 
 use std::{env, sync::Arc, time::Duration};
@@ -102,6 +105,19 @@ async fn main() -> anyhow::Result<()> {
         .ok()
         .filter(|s| (1..=3600).contains(s))
         .ok_or_else(|| anyhow::anyhow!("CORRESPONDENT_POLL_SECONDS must be 1-3600"))?;
+    let stale_minutes: i64 = setting(
+        "RECOVER_STALE_MINUTES",
+        &recover::DEFAULT_STALE_MINUTES.to_string(),
+    )
+    .parse()
+    .ok()
+    .filter(|m| (0..=100_000).contains(m))
+    .ok_or_else(|| anyhow::anyhow!("RECOVER_STALE_MINUTES must be 0 (off) to 100000"))?;
+    let recover_every: u64 = setting("RECOVER_SECONDS", "60")
+        .parse()
+        .ok()
+        .filter(|s| (1..=3600).contains(s))
+        .ok_or_else(|| anyhow::anyhow!("RECOVER_SECONDS must be 1-3600"))?;
     check_originator(&originator)?;
     let keep_days: u64 = setting("OUTBOX_KEEP_DAYS", &DEFAULT_KEEP_DAYS.to_string())
         .parse()
@@ -137,6 +153,16 @@ async fn main() -> anyhow::Result<()> {
         settlement.clone(),
         Duration::from_secs(poll_every),
     ));
+    // Batches a crash or a lost answer left claimed are finished in the background.
+    if stale_minutes > 0 {
+        tokio::spawn(recover::run(
+            settlement.clone(),
+            Duration::from_secs(recover_every),
+            chrono::TimeDelta::minutes(stale_minutes),
+        ));
+    } else {
+        tracing::warn!("RECOVER_STALE_MINUTES=0: batches left claimed aren't finished here");
+    }
     // Numbers still sealed under an old reference are re-sealed in the background, once
     // the Broker answers.
     let resealer = settlement.clone();

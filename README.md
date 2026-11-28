@@ -147,6 +147,13 @@ Every instruction moves money from a **debtor** account (money comes from) to a
   `WIRE_LIMIT_USD`, $10m by default).
   Payments abroad need a quote first: see *Payments abroad* below.
 - **No delete.** Financial records are cancelled, never removed.
+- **Never made twice.** Creating an instruction needs an `Idempotency-Key` header: a
+  new random key (a UUID fits; 16-64 letters, digits, `-` or `_`) for each instruction
+  you mean to make, and the same key again for a retry. The same key and request again
+  answers `200` with the instruction already made (`Idempotent-Replayed: true`); the same
+  key with a different request is refused (409). Keys are per person and kept with the
+  instruction (a unique index, so two at once can't both get in). The web forms carry a
+  key of their own, so a double click or a resubmitted form makes one instruction.
 - **Accounts are checked.** Both accounts must exist and be `active` (a bill's biller
   must not be retired); each account must hold the instruction's currency (abroad
   the ACC- side pays in its own dollars, converted at the quote's rate). A card's expiry
@@ -170,7 +177,8 @@ B=https://localhost:8080; CA="--cacert certs/ca.crt"; APP="authorization: Bearer
 WHO="x-identity-token: $IDENTITY_TOKEN"
 # Each kind has its own path: /v1/payments, /v1/transfers, /v1/disbursements, /v1/bill-payments.
 # Create (the path is the kind: a body that names one is refused)
-curl $CA -X POST $B/v1/payments -H "$APP" -H "$WHO" -H 'content-type: application/json' -d '{
+curl $CA -X POST $B/v1/payments -H "$APP" -H "$WHO" -H 'content-type: application/json' \
+  -H "idempotency-key: $(uuidgen)" -d '{
   "amount_minor": 12550, "currency": "USD",
   "debtor_account": "ACC-00001001", "creditor_account": "EXT-00001002", "reference": "Invoice 42"
 }'
@@ -222,7 +230,7 @@ curl $CA -X POST $B/v1/fx/quotes -H "$APP" -H "$WHO" -H 'content-type: applicati
 # {"id": "Q-3f…", "rail": "bacs", "source_amount_minor": 10000, "source_currency": "USD",
 #  "target_amount_minor": 7821, "target_currency": "GBP", "rate": "0.7821", "mid_rate": "0.79", …}
 curl $CA -X POST $B/v1/payments -H "$APP" -H "$WHO" -H 'content-type: application/json' \
-  -d '{"amount_minor": 7821, "currency": "GBP", "debtor_account": "ACC-00001001",
+  -H "idempotency-key: $(uuidgen)" -d '{"amount_minor": 7821, "currency": "GBP", "debtor_account": "ACC-00001001",
        "creditor_account": "EXT-00001003", "fx_quote_id": "Q-3f…"}'
 ```
 
@@ -403,6 +411,20 @@ on each rail. **Write … file** then:
    that gets no answer is tried again; the correspondent gives the same file the same id);
 5. reports the file name and SHA-256 (and the correspondent's id for it) to the Broker,
    or releases the batch (its instructions go back to pending) if anything failed.
+
+**An upload that gets no answer may still have arrived**, and releasing its batch would
+send the same payments again in a new file. So the app first asks the correspondent
+whether it has a file by that name (`GET /files?name=`): if it has, the batch is written
+with its id; only a "no" releases it. If even that gets no answer, the batch stays
+**claimed**, its file in the outbox, and the page says so.
+
+**Batches left claimed** (that, or a crash between writing a file and telling the
+Broker) are finished in the background: every `RECOVER_SECONDS` (60), each batch claimed
+for more than `RECOVER_STALE_MINUTES` (10) is **written** if its file is in the outbox
+(and, abroad, the correspondent has it), **released** if there's no file or the
+correspondent says it never got it, and left for the next round if the correspondent
+can't be asked. This trusts the app's own outbox, so only one Settlement app per outbox
+may do it: any other sharing the Broker sets `RECOVER_STALE_MINUTES=0`.
 
 The correspondent answers for each payment later. Every `CORRESPONDENT_POLL_SECONDS`
 (15) the app asks about each batch still waiting and records the results itself,
