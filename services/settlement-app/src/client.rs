@@ -133,6 +133,20 @@ impl SettlementClient {
     }
 
     /// One batch and its entries (numbers masked).
+    /// An admin finishes another outbox's batch by hand (see `finish.rs`).
+    pub async fn finish(
+        &self,
+        id: i64,
+        body: &common::settlement::BatchFinish,
+    ) -> Result<Batch, BrokerError> {
+        self.send(
+            self.http
+                .post(self.url(&format!("/settlement/batches/{id}/finish")))
+                .json(body),
+        )
+        .await
+    }
+
     pub async fn batch(&self, id: i64) -> Result<common::settlement::BatchDetail, BrokerError> {
         self.send(
             self.http

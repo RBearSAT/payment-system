@@ -395,6 +395,18 @@ async fn insert(
         .clone()
         .unwrap_or_else(|| new.creditor_account.clone());
     crate::ledger::lock(&mut tx, &[&new.debtor_account, &credited]).await?;
+    // Looked at again under the lock: a deposit may have been closed since (see
+    // `accounts::require_empty_to_close`).
+    let closed: Option<String> = sqlx::query_scalar(
+        "SELECT account_ref FROM bank_accounts
+         WHERE account_ref = ANY($1) AND status = 'closed' LIMIT 1",
+    )
+    .bind([new.debtor_account.as_str(), credited.as_str()].as_slice())
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some(r) = closed {
+        return Err(AppError::Conflict(format!("{r} was just closed")));
+    }
     if new.debtor_account.starts_with("ACC-") {
         // Abroad: what the currency costs and the Bank's fee.
         let cost = fx
