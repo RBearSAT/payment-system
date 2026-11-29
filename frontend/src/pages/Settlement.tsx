@@ -9,6 +9,7 @@ import { Link, useParams } from "react-router";
 import { ApiFailure, api } from "../api/client";
 import type { Done } from "../api/generated/Done";
 import type { FileWritten } from "../api/generated/FileWritten";
+import type { FinishOptions } from "../api/generated/FinishOptions";
 import type { Nostro } from "../api/generated/Nostro";
 import type { SettlementBatch } from "../api/generated/SettlementBatch";
 import type { SettlementBatchRow } from "../api/generated/SettlementBatchRow";
@@ -62,6 +63,56 @@ function ResultButtons({ id, say }: { id: string; say: Say }) {
         Fail
       </button>
     </div>
+  );
+}
+
+/** Another outbox's batch, finished by hand by an admin: released, or marked written. */
+function FinishByHand({ id, finish, say }: { id: string; finish: FinishOptions; say: Say }) {
+  const queries = useQueryClient();
+  const [reason, setReason] = useState("");
+  const [confirmed, setConfirmed] = useState(false);
+  const done = useMutation({
+    mutationFn: (action: string) => api.post<Done>(`${API}/batches/${id}/finish`, { action, reason, confirmed }),
+    onSuccess: (d) => say({ text: d.message, isError: false }),
+    onError: (e) => say({ text: said(e), isError: true }),
+    onSettled: () => void queries.invalidateQueries({ queryKey: ["settlement"] }),
+  });
+  const ready = reason.trim() !== "" && (!finish.needs_confirm || confirmed) && !done.isPending;
+  const go = (action: string) => {
+    say(null);
+    done.mutate(action);
+  };
+  return (
+    <section className="card">
+      <h2>Finish by hand</h2>
+      <p>{finish.note}</p>
+      {(finish.can_release || finish.can_write) && (
+        <div className="form">
+          <label>
+            Why
+            <input value={reason} maxLength={300} onChange={(e) => setReason(e.target.value)} />
+          </label>
+          {finish.needs_confirm && (
+            <label className="check">
+              <input type="checkbox" checked={confirmed} onChange={(e) => setConfirmed(e.target.checked)} /> I checked
+              whether its file was sent to the bank
+            </label>
+          )}
+          <div className="inline-form">
+            {finish.can_release && (
+              <button className="secondary" disabled={!ready} onClick={() => go("release")}>
+                Release
+              </button>
+            )}
+            {finish.can_write && (
+              <button disabled={!ready} onClick={() => go("written")}>
+                Mark written
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+    </section>
   );
 }
 
@@ -401,6 +452,7 @@ function BatchDetail({ data, notice, say }: { data: SettlementBatch; notice: Not
           else, and the file itself is never opened here.
         </p>
       </section>
+      {data.finish && <FinishByHand id={b.id} finish={data.finish} say={say} />}
       <h2 className="hub-section">Entries</h2>
       <section className="card flush">
         {data.entries.length === 0 ? (

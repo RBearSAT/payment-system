@@ -72,6 +72,7 @@ const batch: SettlementBatch = {
   correspondent_file_id: "",
   can_record: true,
   abroad: false,
+  finish: null,
   entries: [
     {
       id: "41",
@@ -161,6 +162,40 @@ test("a batch: its file, its entries, and a refused result in the Broker's words
   expect(screen.getAllByText("ach-7.txt").length).toBeGreaterThan(0);
   fireEvent.click(screen.getByRole("button", { name: "Fail" }));
   expect((await screen.findByText("It's already completed.")).className).toBe("notice error");
+});
+
+test("another outbox's batch: finished by hand once there's a reason and the check is ticked", async () => {
+  const stuck: SettlementBatch = {
+    ...batch,
+    can_record: false,
+    finish: {
+      claimed_by: "O-00000000000000ff",
+      can_release: true,
+      can_write: true,
+      needs_confirm: true,
+      found_file: "",
+      note: "Claimed by outbox O-00000000000000ff, which isn't this app's.",
+    },
+  };
+  const calls = show("/money/settlement/batches/7", (c) =>
+    c.method === "POST"
+      ? Response.json({ message: "Batch #7 released by hand: its instructions are pending again.", id: "7" })
+      : c.path.includes("/batches/")
+        ? Response.json(stuck)
+        : undefined,
+  );
+  expect(await screen.findByText(/which isn't this app's/)).toBeTruthy();
+  const release = screen.getByRole("button", { name: "Release" });
+  expect(release.hasAttribute("disabled")).toBe(true);
+  fireEvent.change(screen.getByLabelText("Why"), { target: { value: "its pod is gone" } });
+  expect(release.hasAttribute("disabled")).toBe(true);
+  fireEvent.click(screen.getByLabelText(/I checked whether its file was sent/));
+  expect(release.hasAttribute("disabled")).toBe(false);
+  fireEvent.click(release);
+  expect(await screen.findByText("Batch #7 released by hand: its instructions are pending again.")).toBeTruthy();
+  const post = calls.find((c) => c.method === "POST")!;
+  expect(post.path).toBe("/money/settlement/api/batches/7/finish");
+  expect(post.body).toEqual({ action: "release", reason: "its pod is gone", confirmed: true });
 });
 
 test("no such batch: the API's 404", async () => {
