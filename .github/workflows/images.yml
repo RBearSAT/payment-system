@@ -1,0 +1,83 @@
+# Known vulnerabilities in the containers' operating-system packages, found with Trivy.
+# Runs weekly (new advisories appear without any change here), on pull requests that
+# change an image, and by hand from the Actions tab ("Run workflow").
+#
+# - The services' and the frontend's runtime base stages (`--target base` in Dockerfile
+#   and frontend/Dockerfile): the base image plus the distro's security fixes, applied at
+#   build time. Fails on a HIGH or CRITICAL finding that has a fix: rebuild and redeploy
+#   (if the fix is in Debian or Alpine but not yet in their mirrors, run it again later).
+# - Postgres, which isn't built here: reported, never failing. Its fixes come with a new
+#   digest, which Dependabot proposes weekly (.github/dependabot.yml).
+#
+# The Rust crates and npm packages are checked by ci.yml (cargo audit, npm audit).
+name: Images
+
+on:
+  schedule:
+    - cron: "30 6 * * 1"
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - Dockerfile
+      - frontend/Dockerfile
+      - compose.yaml
+      - k8s/**
+      - .github/workflows/images.yml
+
+permissions:
+  contents: read
+
+env:
+  # Pinned by digest, like every other image here. To upgrade: docker pull
+  # aquasec/trivy:<version> and take its digest (docker image inspect --format
+  # '{{index .RepoDigests 0}}' aquasec/trivy:<version>).
+  TRIVY: aquasec/trivy:0.69.3@sha256:bcc376de8d77cfe086a917230e818dc9f8528e3c852f7b1aff648949b6258d1c
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Image pins agree
+        run: python3 tests/check_image_pins.py
+
+      - name: Build the runtime base stages
+        run: |
+          docker build --target base -t paysys-scan:services .
+          docker build --target base -t paysys-scan:frontend frontend
+
+      - name: Scan the services' and the frontend's images
+        run: |
+          status=0
+          for image in paysys-scan:services paysys-scan:frontend; do
+            echo "### $image" >> "$GITHUB_STEP_SUMMARY"
+            docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v trivy-cache:/root/.cache \
+              "$TRIVY" image --quiet --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 \
+              --format table "$image" > scan.txt || status=1
+            cat scan.txt
+            if [ -s scan.txt ]; then
+              { echo '```'; cat scan.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "No HIGH or CRITICAL finding with a fix." >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
+          if [ "$status" != 0 ]; then
+            echo "::error::an image has a HIGH or CRITICAL finding with a fix: rebuild and redeploy"
+          fi
+          exit "$status"
+
+      - name: Scan Postgres (reported, never failing)
+        if: always()
+        run: |
+          image=$(grep -oE 'postgres:[^ "]+@sha256:[0-9a-f]{64}' k8s/db.yaml)
+          echo "### $image (not built here: fixes come as a new digest from Dependabot)" >> "$GITHUB_STEP_SUMMARY"
+          docker run --rm -v trivy-cache:/root/.cache "$TRIVY" image --quiet \
+            --severity HIGH,CRITICAL --ignore-unfixed --format table "$image" > scan.txt
+          cat scan.txt
+          if [ -s scan.txt ]; then
+            { echo '```'; cat scan.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+            echo "::warning::Postgres has HIGH or CRITICAL findings with fixes: see the job summary"
+          else
+            echo "No HIGH or CRITICAL finding with a fix." >> "$GITHUB_STEP_SUMMARY"
+          fi

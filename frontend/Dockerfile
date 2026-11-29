@@ -6,15 +6,23 @@
 # to upgrade one).
 
 # ---- Build stage ----
-FROM node:26-bookworm-slim@sha256:0042e17d232a87a2cd485be1da7900fca4d10a4ad11b29e9285da1d2e54798c9 AS build
+FROM node:26-trixie-slim@sha256:abe7e5a82b61a8ef67b315b85497c9e65173387ccf2f4a029248184b8e020be5 AS build
 WORKDIR /src
 COPY package.json package-lock.json ./
 RUN --mount=type=cache,id=paysys-npm,target=/root/.npm npm ci
 COPY . .
 RUN npm run build && npm test
 
+# ---- Runtime base: nginx with Alpine's security fixes ----
+# Alpine's fixes land before the image is rebuilt with them, so a build applies them
+# itself. CI's weekly image scan (.github/workflows/images.yml) scans this stage.
+FROM nginxinc/nginx-unprivileged:1.31-alpine@sha256:b5047b9b76845eac124358373c6852377c52e4b05834a47647e955dd91cb8f1e AS base
+USER root
+RUN apk upgrade --no-cache
+USER 101:101
+
 # ---- Runtime: nginx, never root (user 101), only the built files ----
-FROM nginxinc/nginx-unprivileged:1.31-alpine@sha256:b5047b9b76845eac124358373c6852377c52e4b05834a47647e955dd91cb8f1e
+FROM base
 COPY nginx/site.conf nginx/security-headers.conf /etc/nginx/snippets/
 COPY nginx/default.conf /etc/nginx/conf.d/default.conf
 COPY --from=build /src/dist /usr/share/nginx/html

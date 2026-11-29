@@ -42,10 +42,11 @@ spec:
         seccompProfile: { type: RuntimeDefault }
       containers:
         - name: postgres
-          # Pinned by digest: the exact image tested. To upgrade, pull the new one, take its
-          # digest (docker image inspect --format '{{index .RepoDigests 0}}' postgres:17) and
-          # change it here, in broker.yaml, compose.yaml and tests/regression.py.
-          image: postgres:17@sha256:223efeb196329b55b3b9a13db144956411dbc18e727e59f681c3e0aede6475cf
+          # Pinned by digest: the exact image tested (tests/regression.py reads it from here).
+          # Dependabot proposes new digests weekly, here and in broker.yaml, identity.yaml and
+          # compose.yaml in one pull request; tests/check_image_pins.py fails CI if they differ.
+          # 17-trixie: Postgres 17 on Debian 13, the same release as the services' images.
+          image: postgres:17-trixie@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9
           command: ["sh", "/etc/postgresql-custom/start-postgres.sh"]
           envFrom:
             - secretRef:

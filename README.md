@@ -1005,11 +1005,31 @@ The `payment-system` namespace **enforces** Kubernetes' `restricted` Pod Securit
 standard, so a pod that breaks these rules is refused rather than started. Compose
 applies the same rules (`x-hardened` in `compose.yaml`).
 
-Third-party images (Rust and Debian in the `Dockerfile`, Postgres) are pinned by digest:
-a rebuild uses exactly what was tested. To upgrade one, pull the new tag and replace the
-digest (the comments next to each say how). The services' own images are built locally
+Third-party images are pinned by digest: a rebuild starts from exactly what was tested.
+The services run on Debian 13 (trixie), built with `rust:*-trixie`; the frontend's nginx
+on Alpine; Postgres on `postgres:17-trixie`. The services' own images are built locally
 (`docker compose build`) and run with `imagePullPolicy: Never`, so they're never pulled
 from anywhere.
+
+**Keeping them current.**
+- **Weekly, Dependabot** proposes new digests and tags: the Rust and Node build images,
+  Debian and nginx, and Postgres. Postgres is pinned in four places (`compose.yaml`,
+  `k8s/db.yaml`, and the wait-for-db init containers in `k8s/broker.yaml` and
+  `k8s/identity.yaml`); one pull request updates all four, and
+  `tests/check_image_pins.py` fails CI if they ever disagree. The regression test reads
+  its Postgres image from `k8s/db.yaml`. Merge these once CI is green.
+- **Each build** applies Debian's and Alpine's security fixes itself (`apt-get upgrade`
+  and `apk upgrade` in the runtime `base` stages). A fix reaches the images on the next
+  rebuild, without waiting for a new base image.
+- **Weekly, CI scans** those base stages with Trivy (`.github/workflows/images.yml`). It
+  fails on a HIGH or CRITICAL finding that has a fix, and reports Postgres's findings
+  without failing. A red scan means rebuild and redeploy.
+- **Redeploy at least monthly**, and soon after a red scan: merging changes nothing on
+  the cluster until the images are rebuilt and the pods restarted.
+- **Debian's next release** (14, "forky", expected around 2027): move within about a year.
+  Change the `Dockerfile`'s two `FROM` lines together, so a binary is never built against
+  a newer glibc than it runs with. Trixie has security support until about mid-2028, and
+  LTS until about mid-2030.
 
 ## Run on Kubernetes (Rancher Desktop)
 
