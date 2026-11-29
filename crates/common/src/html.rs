@@ -61,7 +61,8 @@ pub fn page(title: &str, theme: &str, badge: Option<&str>, nav: &str, content: &
 /// The header links of a signed-in page: Your account and Sign out.
 pub const SIGNED_IN_NAV: &str = r#"<a href="/identity/account">Your account</a><form method="post" action="/identity/sign-out" class="inline-form"><button class="small secondary">Sign out</button></form>"#;
 
-/// An error page: what went wrong, and a way back.
+/// An error page: what went wrong, a way back, and the request's ID as a reference to
+/// quote (see [`crate::request_id`]).
 pub fn error_page(
     status: u16,
     title: &str,
@@ -70,11 +71,20 @@ pub fn error_page(
     badge: Option<&str>,
     back: (&str, &str),
 ) -> String {
+    let reference = crate::request_id::current()
+        .map(|id| {
+            format!(
+                "
+  <p class=\"muted\">Reference: <code>{}</code></p>",
+                escape(&id)
+            )
+        })
+        .unwrap_or_default();
     let content = format!(
         r#"<section class="card">
   <h1>{} <span class="muted">({status})</span></h1>
   <p>{}</p>
-  <p><a href="{}">← Back to {}</a></p>
+  <p><a href="{}">← Back to {}</a></p>{reference}
 </section>"#,
         escape(title),
         escape(message),
@@ -112,5 +122,15 @@ mod tests {
         assert!(html.contains("M&amp;M"));
         assert!(html.contains(r#"<body class="theme-money">"#));
         assert!(!html.contains("<found>"));
+        assert!(!html.contains("Reference"), "no request, no reference");
+    }
+
+    #[tokio::test]
+    async fn an_error_page_names_the_request() {
+        let html = crate::request_id::scope("R-0123456789abcdef".into(), async {
+            error_page(502, "Down", "x", "money", None, ("/", "the Bank"))
+        })
+        .await;
+        assert!(html.contains("Reference: <code>R-0123456789abcdef</code>"));
     }
 }

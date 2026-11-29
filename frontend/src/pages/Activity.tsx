@@ -65,6 +65,7 @@ function ActivityTable() {
                   <th>Did</th>
                   <th>To</th>
                   <th>Details</th>
+                  <th title="The request that made the change, as named in the logs">Request</th>
                 </tr>
               </thead>
               <tbody>
@@ -80,6 +81,7 @@ function ActivityTable() {
                     </td>
                     <td className="nowrap">{r.target}</td>
                     <td>{r.detail}</td>
+                    <td className="muted nowrap">{r.request_id && <code>{r.request_id}</code>}</td>
                   </tr>
                 ))}
               </tbody>

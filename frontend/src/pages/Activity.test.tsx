@@ -24,6 +24,7 @@ const row = (id: number, actor: string) => ({
   action: "instruction.create",
   target: `instruction ${id}`,
   detail: "10.00 USD",
+  request_id: id === 1 ? null : `R-00000000000000${String(id).padStart(2, "0")}`,
 });
 
 /** Answers like the Money app: everyone's, or one person's with ?actor=. */
@@ -37,7 +38,7 @@ function money(admin: boolean) {
       if (actor === "no good") {
         return Response.json(
           { error: "bad_request", title: "Can't do that", message: "That isn't a user name." },
-          { status: 400 },
+          { status: 400, headers: { "X-Request-Id": "R-feedfacecafebeef" } },
         );
       }
       const body: ActivityData = {
@@ -109,4 +110,15 @@ test("a name that isn't one: the API's words", async () => {
   draw("/money/activity?actor=no%20good");
   expect(await screen.findByText("That isn't a user name.")).toBeTruthy();
   expect(screen.getByRole("heading", { level: 1 }).textContent).toBe("Can't do that (400)");
+  expect(screen.getByText("R-feedfacecafebeef").closest("p")?.textContent).toBe(
+    "Reference: R-feedfacecafebeef",
+  );
+});
+
+test("each change names the request that made it, when it has one", async () => {
+  money(true);
+  draw("/money/activity");
+  expect(await screen.findByText("R-0000000000000002")).toBeTruthy();
+  const cells = screen.getAllByRole("row")[2].querySelectorAll("td");
+  expect(cells[cells.length - 1].textContent).toBe("");
 });

@@ -16,4 +16,9 @@ action: string,
 /**
  * "instruction 12".
  */
-target: string, detail: string, };
+target: string, detail: string, 
+/**
+ * The request that made the change, to find it in the services' logs (none for
+ * older rows and the Broker's own).
+ */
+request_id: string | null, };

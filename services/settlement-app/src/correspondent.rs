@@ -189,13 +189,20 @@ pub async fn run(s: Arc<Settlement>, every: Duration) {
     let mut last = None;
     loop {
         ticks.tick().await;
-        if let Err(e) = poll(&s, &c).await {
-            tracing::warn!("couldn't collect the correspondent's results: {e}");
-            continue;
-        }
-        match crate::reconcile::run_check(&s, &c).await {
-            Ok(r) => crate::reconcile::report(&r, &mut last),
-            Err(e) => tracing::warn!("couldn't check the nostro accounts: {e}"),
-        }
+        // One request ID per round: its calls to the correspondent and the Broker, and
+        // the audit rows they make, can be found together.
+        let id = common::request_id::generate();
+        let span = tracing::info_span!("round", request_id = %id);
+        let round = async {
+            if let Err(e) = poll(&s, &c).await {
+                tracing::warn!("couldn't collect the correspondent's results: {e}");
+                return;
+            }
+            match crate::reconcile::run_check(&s, &c).await {
+                Ok(r) => crate::reconcile::report(&r, &mut last),
+                Err(e) => tracing::warn!("couldn't check the nostro accounts: {e}"),
+            }
+        };
+        common::request_id::scope(id.into(), tracing::Instrument::instrument(round, span)).await;
     }
 }

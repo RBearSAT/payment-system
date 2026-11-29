@@ -3,7 +3,8 @@
 // here ever sees or stores it.
 //
 // - Without a session (401) the browser goes to sign in, and comes back to this page.
-// - Any other error becomes an ApiFailure, with the words the pages would show.
+// - Any other error becomes an ApiFailure, with the words the pages would show and the
+//   request's ID (X-Request-Id, from the Bank) as a reference to quote.
 // - Writes are JSON, which no HTML form on another site can send (see webapi.rs).
 import type { ApiErrorBody } from "./generated/ApiErrorBody";
 
@@ -12,13 +13,16 @@ export class ApiFailure extends Error {
   readonly status: number;
   readonly code: string;
   readonly title: string;
+  /** The Bank's ID for the request, to find it in the logs; null if none came back. */
+  readonly requestId: string | null;
 
-  constructor(status: number, body: ApiErrorBody) {
+  constructor(status: number, body: ApiErrorBody, requestId: string | null = null) {
     super(body.message);
     this.name = "ApiFailure";
     this.status = status;
     this.code = body.error;
     this.title = body.title;
+    this.requestId = requestId;
   }
 }
 
@@ -51,7 +55,11 @@ async function call<T>(method: string, path: string, body?: unknown): Promise<T>
     return new Promise<T>(() => {});
   }
   if (!response.ok) {
-    throw new ApiFailure(response.status, await errorBody(response));
+    throw new ApiFailure(
+      response.status,
+      await errorBody(response),
+      response.headers.get("X-Request-Id"),
+    );
   }
   return (await response.json()) as T;
 }

@@ -97,6 +97,11 @@ export function ErrorCard({
       <p>
         <a href={back.href}>← Back to {back.label}</a>
       </p>
+      {failure.requestId && (
+        <p className="muted">
+          Reference: <code>{failure.requestId}</code>
+        </p>
+      )}
     </section>
   );
 }

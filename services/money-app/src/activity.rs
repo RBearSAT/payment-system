@@ -55,6 +55,9 @@ pub struct ActivityRow {
     /// "instruction 12".
     pub target: String,
     pub detail: String,
+    /// The request that made the change, to find it in the services' logs (none for
+    /// older rows and the Broker's own).
+    pub request_id: Option<String>,
 }
 
 /// The most entries shown at once.
@@ -86,6 +89,7 @@ fn row(e: AuditEntry) -> ActivityRow {
         action: e.action,
         target: e.target,
         detail: e.detail,
+        request_id: e.request_id,
     }
 }
 
