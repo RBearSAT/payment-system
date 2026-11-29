@@ -8,7 +8,7 @@
 # change it here.
 
 # ---- Build stage: full Rust toolchain ----
-FROM rust:1.97-bookworm@sha256:0e2bcaef56d041a486784e54104a81aebe0da44bd03019bd70bc0401e42e4a97 AS build
+FROM rust:1.100-bookworm@sha256:75d26c23c24cc6ea1cdabf0714a6bff8fd7bf3248716043fd7ae86dac7f41b94 AS build
 ARG SERVICE
 WORKDIR /src
 COPY . .
