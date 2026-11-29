@@ -506,7 +506,10 @@ def bank_functions():
                    f'card = {"true" if card else "false"}\n'
                    + (f'old_hosts = {json.dumps(old)}\n' if old else "")
                    + ('old_prefixes = ["/money/payments", "/money/instructions"]\n' if app == "instructions" else "")
-                   + (f'summary = "{summary}"\n' if summary else "") + "\n")
+                   + (f'summary = "{summary}"\n' if summary else "")
+                   # One function with links, for /api/shell to pass on.
+                   + ('links = [{ label = "Activity", href = "/money/activity" }]\n' if app == "money" else "")
+                   + "\n")
     return "".join(out)
 
 
@@ -4088,6 +4091,59 @@ def bank_tests():
           and ipsql("SELECT client_ip FROM sessions ORDER BY id DESC LIMIT 1") == "127.0.0.1")
 
 
+def api_tests():
+    """The JSON API the React frontend uses, through the Bank: the Bank's /api/shell and
+    each component's {base}/api/app, on the same session as the pages."""
+    start("API: the frontend's JSON, through the Bank")
+    b = P["bank"]
+    s, js, _, loc = req(b, "GET", "/api/shell", anon=True)
+    check("/api/shell without a session: 401 sign_in, not a redirect",
+          s == 401 and not loc and (js or {}).get("error") == "sign_in", f"{s} {loc} {js}")
+    check("... and never kept by the browser", LAST_HEADERS.get("cache-control") == "no-store",
+          LAST_HEADERS.get("cache-control"))
+    s, js, _, _ = req(b, "GET", "/api/shell")
+    names = [f["name"] for f in (js or {}).get("functions", [])]
+    check("signed in as alice (an admin): who, and the home page's functions",
+          s == 200 and js["user"] == "alice" and js["is_admin"] is True
+          and names == ["Identity", "Account Management", "Funds Transfer", "Bill Payment", "Money"], f"{s} {js}")
+    money = next((f for f in (js or {}).get("functions", []) if f["name"] == "Money"), {})
+    check("... each with its path and links", money.get("href") == "/money"
+          and {"label": "Activity", "href": "/money/activity"} in money.get("links", []), str(money))
+    check("... not kept either", LAST_HEADERS.get("cache-control") == "no-store", LAST_HEADERS.get("cache-control"))
+    bob = session_for("bob", BOB_PW)
+    s, js, _, _ = req(b, "GET", "/api/shell", headers={"cookie": f"__Host-session={bob}"})
+    check("as bob (a user): not an admin", s == 200 and js["user"] == "bob" and js["is_admin"] is False, f"{s} {js}")
+
+    for path, name, base in (("/money/api/app", "Money", "/money"),
+                             ("/money/transfers/api/app", "Funds Transfer", "/money/transfers"),
+                             ("/accounts/api/app", "Account Management", "/accounts"),
+                             ("/money/settlement/api/app", "Settlement", "/money/settlement")):
+        s, js, _, _ = req(b, "GET", path)
+        check(f"{path}: {name}'s header, for alice", s == 200 and js["name"] == name and js["base"] == base
+              and js["user"] == "alice" and js["is_admin"] is True, f"{s} {js}")
+    s, js, _, _ = req(b, "GET", "/money/api/app")
+    hrefs = [l["href"] for l in js["nav"]]
+    check("... its links are whole paths", hrefs[:2] == ["/money", "/money/activity"], str(hrefs))
+    s, js, _, loc = req(b, "GET", "/money/api/app", anon=True)
+    check("a component's API without a session: 401 sign_in", s == 401 and not loc and js["error"] == "sign_in",
+          f"{s} {loc} {js}")
+    s, js, _, _ = req(b, "GET", "/money/settlement/api/app", headers={"cookie": f"__Host-session={bob}"})
+    check("Settlement's API is for admins only, as its pages are (403 admins_only)",
+          s == 403 and js["error"] == "admins_only", f"{s} {js}")
+    s, js, _, _ = req(b, "GET", "/money/api/no-such-thing")
+    check("an unknown API path: 404 not_found, in JSON", s == 404 and js["error"] == "not_found", f"{s} {js}")
+    s, js, _, _ = req(b, "POST", "/money/api/app", body={}, headers={"sec-fetch-site": "same-origin"})
+    check("the wrong method: 405 method_not_allowed, in JSON", s == 405 and js["error"] == "method_not_allowed",
+          f"{s} {js}")
+    s, js, _, _ = req(b, "POST", "/money/api/app", form={"x": "1"}, headers={"sec-fetch-site": "same-origin"})
+    check("a write that isn't JSON: 415 json_only", s == 415 and js["error"] == "json_only", f"{s} {js}")
+    s, js, _, _ = req(b, "POST", "/money/api/app", body={}, headers={"sec-fetch-site": "cross-site"})
+    check("a write from another site: 403 forbidden", s == 403 and js["error"] == "forbidden", f"{s} {js}")
+    s, _, page, _ = req(b, "GET", "/money/activity")
+    check("the pages are unchanged: /money/activity is still Money's page", s == 200 and "app-badge\">Money<" in page,
+          str(s))
+
+
 def ident(method, path, form=None, cookie=None, headers=None, port=None, body=None):
     """A request to Identity: (status, headers (lower-cased), text). No Basic sign-in."""
     h = dict(headers or {})
@@ -4455,6 +4511,7 @@ STEPS = [
     ("web", lambda c: web_tests(c["R"]), ("owners", "billers", "settlement")),
     ("web-fx", lambda c: web_fx_tests(c["R"]), ("fx", "correspondent")),
     ("bank", lambda c: bank_tests(), ()),
+    ("api", lambda c: api_tests(), ()),
     ("identity", lambda c: identity_tests(), ()),
     ("leak", lambda c: leak_tests(c["outbox"]), ("settlement", "migration")),
 ]

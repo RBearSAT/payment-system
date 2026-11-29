@@ -1,0 +1,97 @@
+// An app's page, drawn as its server-rendered pages are (crates/common/templates/
+// base.html): the Bank's header with the app's badge and links, then the page. The
+// header comes from the app's own API ({base}/api/app), so its links and theme stay
+// the app's to say. The styles are still the shared stylesheet the Bank serves.
+import { useEffect, type ReactNode } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { api, ApiFailure } from "./api/client";
+import type { AppHeader } from "./api/generated/AppHeader";
+
+export function Layout({
+  base,
+  title,
+  children,
+}: {
+  /** The app's base path, e.g. "/money". */
+  base: string;
+  /** The page's own title; the tab shows "{title} · Bank". */
+  title?: string;
+  children: ReactNode;
+}) {
+  const header = useQuery({
+    queryKey: ["app", base],
+    queryFn: () => api.get<AppHeader>(`${base}/api/app`),
+    staleTime: Infinity,
+  });
+  const app = header.data;
+
+  useEffect(() => {
+    document.title = `${title ?? app?.name ?? "Bank"} · Bank`;
+  }, [title, app?.name]);
+  useEffect(() => {
+    if (!app) return;
+    const theme = `theme-${app.slug}`;
+    document.body.classList.add(theme);
+    return () => document.body.classList.remove(theme);
+  }, [app]);
+
+  return (
+    <>
+      <header>
+        <a className="brand" href="/" title="Bank: every function">
+          Bank
+        </a>
+        {app && <span className="app-badge">{app.name}</span>}
+        <nav>
+          {app?.nav.map((link) => (
+            <a key={link.href} href={link.href}>
+              {link.label}
+            </a>
+          ))}
+          <a href={`${base}/connectivity`}>Connectivity</a>
+          <a href="/identity/account">Your account</a>
+          <form method="post" action="/identity/sign-out" className="inline-form">
+            <button className="small secondary">Sign out</button>
+          </form>
+        </nav>
+      </header>
+      <main>
+        {header.error ? (
+          <ErrorCard error={header.error} back={{ href: "/", label: "the Bank" }} />
+        ) : (
+          app && children
+        )}
+      </main>
+    </>
+  );
+}
+
+/** An error, as the error pages show one. */
+export function ErrorCard({
+  error,
+  back,
+}: {
+  error: unknown;
+  back: { href: string; label: string };
+}) {
+  const failure =
+    error instanceof ApiFailure
+      ? error
+      : new ApiFailure(0, {
+          error: "unavailable",
+          title: "Service unavailable",
+          message: "The Bank isn't responding just now. Try again shortly.",
+        });
+  return (
+    <section className="card">
+      <h1>
+        {failure.title}
+        {failure.status > 0 && <span className="muted"> ({failure.status})</span>}
+      </h1>
+      <p>{failure.message}</p>
+      <p>
+        <a href={back.href}>← Back to {back.label}</a>
+      </p>
+    </section>
+  );
+}
