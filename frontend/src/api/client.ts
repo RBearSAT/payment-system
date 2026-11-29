@@ -30,6 +30,8 @@ export function signInUrl(location: Pick<Location, "pathname" | "search">): stri
 /** Off to sign in. An object, so tests can replace it. */
 export const navigate = {
   toSignIn: () => window.location.assign(signInUrl(window.location)),
+  /** Signed out on purpose: the sign-in page says so. */
+  signedOut: () => window.location.assign("/identity/sign-in?signed_out=1"),
 };
 
 async function call<T>(method: string, path: string, body?: unknown): Promise<T> {

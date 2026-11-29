@@ -14,6 +14,7 @@ import { Instructions } from "./pages/Instructions";
 import { Overview } from "./pages/Overview";
 import { Statement } from "./pages/Statement";
 import { WebCheck } from "./pages/WebCheck";
+import { YourAccount } from "./pages/YourAccount";
 
 /** Every page, by its path on the Bank. Each one the Bank's function lists name in
  * [web] pages must be here (the Bank's tests check, in functions.rs): otherwise the Bank would send the
@@ -32,6 +33,7 @@ export const PAGES: Record<string, () => JSX.Element> = {
   "/money/bill-payments": Instructions,
   "/money/bill-payments/bills": Bills,
   "/money/bill-payments/billers": Billers,
+  "/identity/account": YourAccount,
   // Every component's: one page, which reads the component from its path.
   "/accounts/connectivity": Connectivity,
   "/money/connectivity": Connectivity,

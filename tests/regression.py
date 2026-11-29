@@ -4439,6 +4439,62 @@ def api_tests():
     check("a name that isn't one: 400 bad_request, in the page's words",
           s == 400 and js["error"] == "bad_request" and js["message"] == "That isn't a user name.", f"{s} {js}")
 
+    # Identity's "Your account", as the frontend reads and writes it: as erin, added just
+    # for this, since changing a password (or signing out everywhere) ends her sessions.
+    ya = "/identity/api/account"
+    s, js, _, loc = req(b, "GET", ya, anon=True, exact=True)
+    check(f"GET {ya} without a session: 401 sign_in, not a redirect",
+          s == 401 and not loc and (js or {}).get("error") == "sign_in", f"{s} {loc} {js}")
+    erin_pw = secrets.token_urlsafe(18)
+    s, _, _ = ident("POST", "/identity/users", cookie=SESSION,
+                    form={"name": "erin", "role": "user", "password": erin_pw, "confirm_password": erin_pw})
+    erin, erin2 = session_for("erin", erin_pw), session_for("erin", erin_pw)
+    e_h = {"cookie": f"__Host-session={erin}"}
+    s, js, _, _ = req(b, "GET", ya, headers=e_h, exact=True)
+    listed = (js or {}).get("sessions", [])
+    here = [x for x in listed if x["current"]]
+    other = next((x["id"] for x in listed if not x["current"]), None)
+    check("... erin's: who, her two sessions (this one marked), the shortest password",
+          s == 200 and js["user"] == "erin" and js["role"] == "user" and len(js["sessions"]) == 2
+          and len(here) == 1 and js["min_len"] >= 8 and LAST_HEADERS.get("cache-control") == "no-store",
+          f"{s} {js}")
+    s, js, _, _ = req(b, "GET", "/identity/api/app", headers=e_h, exact=True)
+    check("/identity/api/app: Identity's header, no Users link for a user",
+          s == 200 and js["name"] == "Identity" and js["base"] == "/identity" and js["nav"] == [], f"{s} {js}")
+    s, js, _, _ = req(b, "POST", f"{ya}/sessions/{here[0]['id'] if here else 0}/end", body={}, headers=e_h,
+                      exact=True)
+    check("... ending this browser's own session here: a 400 (that's signing out)",
+          s == 400 and "sign out" in js["message"], f"{s} {js}")
+    s, js, _, _ = req(b, "POST", f"{ya}/sessions/{other}/end", body={}, headers=e_h, exact=True)
+    check("... ending her other one: done", s == 200 and js["message"] == "That session has ended.", f"{s} {js}")
+    s, _, _, _ = req(b, "GET", ya, headers={"cookie": f"__Host-session={erin2}"}, exact=True)
+    check("... and that one is signed out now (401)", s == 401, f"{s}")
+    s, js, _, _ = req(b, "POST", f"{ya}/password", form={"current_password": erin_pw}, headers=e_h, exact=True)
+    check("... a password change that isn't JSON: 415", s == 415 and js["error"] == "json_only", f"{s} {js}")
+    new_pw = secrets.token_urlsafe(18)
+    pw = lambda cur, new, again: {"current_password": cur, "new_password": new, "confirm_password": again}
+    s, js, _, _ = req(b, "POST", f"{ya}/password", body=pw(erin_pw, new_pw, new_pw + "x"), headers=e_h, exact=True)
+    check("... new passwords that don't match: a 400 that says so", s == 400 and "don't match" in js["message"],
+          f"{s} {js}")
+    s, js, _, _ = req(b, "POST", f"{ya}/password", body=pw("not-" + erin_pw, new_pw, new_pw), headers=e_h,
+                      exact=True)
+    check("... the wrong current password: a 400", s == 400 and js["error"] == "bad_request", f"{s} {js}")
+    s, js, _, _ = req(b, "POST", f"{ya}/password", body=pw(erin_pw, new_pw, new_pw), headers=e_h, exact=True)
+    fresh = session_of(LAST_HEADERS)
+    check("... changed: says so, with a fresh session cookie for this browser",
+          s == 200 and js["message"].startswith("Password changed.") and fresh and fresh != erin, f"{s} {js}")
+    s, _, _, _ = req(b, "GET", ya, headers=e_h, exact=True)
+    check("... the old session ended with it", s == 401, f"{s}")
+    s, js, _, _ = req(b, "GET", ya, headers={"cookie": f"__Host-session={fresh}"}, exact=True)
+    check("... the fresh one works", s == 200 and js["user"] == "erin", f"{s} {js}")
+    check("... and the new password signs in", session_for("erin", new_pw) is not None, "refused")
+    s, js, _, _ = req(b, "POST", f"{ya}/sign-out-everywhere", body={}, headers={"cookie": f"__Host-session={fresh}"},
+                      exact=True)
+    check("... sign out everywhere: done, and the cookie cleared",
+          s == 200 and "Max-Age=0" in LAST_HEADERS.get("set-cookie", ""), f"{s} {js}")
+    s, _, _, _ = req(b, "GET", ya, headers={"cookie": f"__Host-session={fresh}"}, exact=True)
+    check("... after which that session is over too", s == 401, f"{s}")
+
 
 def ident(method, path, form=None, cookie=None, headers=None, port=None, body=None):
     """A request to Identity: (status, headers (lower-cased), text). No Basic sign-in."""

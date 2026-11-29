@@ -282,7 +282,7 @@ pub struct ShellFunction {
 // ---- The checks every API request goes through, outermost first ----
 
 /// No browser keeps an answer: it's someone's data.
-pub(crate) async fn no_store(request: Request, next: Next) -> Response {
+pub async fn no_store(request: Request, next: Next) -> Response {
     let mut response = next.run(request).await;
     response
         .headers_mut()
@@ -295,7 +295,7 @@ fn is_write(method: &Method) -> bool {
 }
 
 /// A write from another site is refused, as for forms.
-pub(crate) async fn same_origin(request: Request, next: Next) -> Response {
+pub async fn same_origin(request: Request, next: Next) -> Response {
     if is_write(request.method()) && webapp::is_cross_origin(request.headers()) {
         tracing::warn!(path = %request.uri().path(), "cross-site API request refused");
         return ApiError::Page(PageError::Forbidden).into_response();
@@ -304,7 +304,7 @@ pub(crate) async fn same_origin(request: Request, next: Next) -> Response {
 }
 
 /// A write must be JSON: no HTML form can send that.
-pub(crate) async fn json_writes(request: Request, next: Next) -> Response {
+pub async fn json_writes(request: Request, next: Next) -> Response {
     if is_write(request.method()) && !is_json(request.headers()) {
         return ApiError::JsonOnly.into_response();
     }

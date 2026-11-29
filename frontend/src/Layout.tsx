@@ -10,6 +10,7 @@ import type { AppHeader } from "./api/generated/AppHeader";
 export function Layout({
   base,
   title,
+  connectivity = true,
   children,
 }: {
   /** The app's base path, e.g. "/money". */
@@ -17,6 +18,8 @@ export function Layout({
   /** The page's own title (or a function of the app's header); the tab shows
    * "{title} · Bank". */
   title?: string | ((app: AppHeader) => string);
+  /** Whether the app has a Connectivity page (Identity hasn't). */
+  connectivity?: boolean;
   /** The page, or a function of the app's header that draws it. */
   children: ReactNode | ((app: AppHeader) => ReactNode);
 }) {
@@ -51,7 +54,7 @@ export function Layout({
               {link.label}
             </a>
           ))}
-          <a href={`${base}/connectivity`}>Connectivity</a>
+          {connectivity && <a href={`${base}/connectivity`}>Connectivity</a>}
           <a href="/identity/account">Your account</a>
           <form method="post" action="/identity/sign-out" className="inline-form">
             <button className="small secondary">Sign out</button>

@@ -20,6 +20,7 @@
 //! components send to validate a session), `BEHIND_PROXY`, `RETURN_PREFIXES`, `PORT`,
 //! `TLS_CERT` / `TLS_KEY`.
 
+mod api;
 mod audit;
 mod database;
 mod internal;
