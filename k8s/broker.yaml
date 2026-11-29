@@ -125,6 +125,11 @@ spec:
               valueFrom: { secretKeyRef: { name: broker-keys, key: SETTLEMENT_TOKEN } }
             - name: APP_TOKEN
               valueFrom: { secretKeyRef: { name: broker-keys, key: APP_TOKEN } }
+            # Only while a token is changed (README: Rotating tokens).
+            - name: SETTLEMENT_TOKEN_OLD
+              valueFrom: { secretKeyRef: { name: broker-keys, key: SETTLEMENT_TOKEN_OLD, optional: true } }
+            - name: APP_TOKEN_OLD
+              valueFrom: { secretKeyRef: { name: broker-keys, key: APP_TOKEN_OLD, optional: true } }
             # Checks the identity tokens the components send for whoever is signed in.
             - name: IDENTITY_PUBLIC_KEY
               valueFrom: { secretKeyRef: { name: identity-keys, key: IDENTITY_PUBLIC_KEY } }

@@ -63,6 +63,9 @@ spec:
           env:
             - name: CORRESPONDENT_TOKEN
               valueFrom: { secretKeyRef: { name: correspondent-keys, key: CORRESPONDENT_TOKEN } }
+            # Only while the token is changed (README: Rotating tokens).
+            - name: CORRESPONDENT_TOKEN_OLD
+              valueFrom: { secretKeyRef: { name: correspondent-keys, key: CORRESPONDENT_TOKEN_OLD, optional: true } }
             # Results about this long after a file arrives; rates drift up to ±0.2% a
             # minute (MOCK_FX_FIXED=true holds them still).
             - name: MOCK_RESULT_SECONDS

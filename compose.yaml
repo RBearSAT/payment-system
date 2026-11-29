@@ -189,6 +189,8 @@ services:
       DATABASE_URL: postgres://identity:${IDENTITY_DB_PASSWORD}@db:5432/identity?sslmode=verify-full&sslrootcert=/certs/ca.crt
       IDENTITY_SIGNING_KEY: ${IDENTITY_SIGNING_KEY}
       SESSION_CHECK_TOKEN: ${SESSION_CHECK_TOKEN}
+      # Only while a token is changed (README: Rotating tokens).
+      SESSION_CHECK_TOKEN_OLD: ${SESSION_CHECK_TOKEN_OLD:-}
       RUST_LOG: ${RUST_LOG:-info}
     volumes:
       - *ca
@@ -234,6 +236,9 @@ services:
       FINGERPRINT_KEY_OLD: ${FINGERPRINT_KEY_OLD:-}
       SETTLEMENT_TOKEN: ${SETTLEMENT_TOKEN}
       APP_TOKEN: ${APP_TOKEN}
+      # Only while a token is changed (README: Rotating tokens).
+      SETTLEMENT_TOKEN_OLD: ${SETTLEMENT_TOKEN_OLD:-}
+      APP_TOKEN_OLD: ${APP_TOKEN_OLD:-}
       IDENTITY_PUBLIC_KEY: ${IDENTITY_PUBLIC_KEY}
       # Exchange rates for quotes abroad, checked against the internal CA.
       CORRESPONDENT_URL: https://correspondent-mock:3000
@@ -259,6 +264,7 @@ services:
     mem_limit: 96m
     environment:
       CORRESPONDENT_TOKEN: ${CORRESPONDENT_TOKEN}
+      CORRESPONDENT_TOKEN_OLD: ${CORRESPONDENT_TOKEN_OLD:-}
       MOCK_RESULT_SECONDS: ${MOCK_RESULT_SECONDS:-30}
       MOCK_STATE_DIR: /state
       TLS_CERT: /certs/correspondent-mock.crt

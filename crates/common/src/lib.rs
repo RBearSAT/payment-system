@@ -66,6 +66,7 @@ pub mod sensitive;
 pub mod server;
 pub mod session;
 pub mod settlement;
+pub mod shared_token;
 pub mod throttle;
 pub mod users;
 pub mod webapi;

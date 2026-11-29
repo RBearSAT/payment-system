@@ -33,6 +33,7 @@ use std::{env, io::IsTerminal, str::FromStr, sync::Arc, time::Duration};
 
 use axum::{Router, extract::State, http::StatusCode, routing::get};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use common::shared_token::SharedToken;
 use common::{
     identity_token::{self, Signer},
     server,
@@ -49,7 +50,7 @@ pub struct AppState {
     pub db: PgPool,
     pub signer: Arc<Signer>,
     /// What a component must send (Bearer) to validate a session.
-    pub check_token: Arc<Zeroizing<String>>,
+    pub check_token: Arc<SharedToken>,
     /// `BEHIND_PROXY=true`: only a proxy reaches Identity, so the browser's address is
     /// the last `X-Forwarded-For` entry.
     pub behind_proxy: bool,
@@ -102,14 +103,10 @@ async fn main() -> anyhow::Result<()> {
     let signer = Signer::from_base64(&env::var("IDENTITY_SIGNING_KEY").map_err(|_| {
         anyhow::anyhow!("IDENTITY_SIGNING_KEY must be set (generate keys with `identity keygen`)")
     })?)?;
-    let check_token = Zeroizing::new(
-        env::var("SESSION_CHECK_TOKEN")
-            .map_err(|_| anyhow::anyhow!("SESSION_CHECK_TOKEN must be set"))?
-            .trim()
-            .to_string(),
-    );
-    if check_token.len() < 32 {
-        anyhow::bail!("SESSION_CHECK_TOKEN must be at least 32 characters");
+    // With SESSION_CHECK_TOKEN_OLD too, while the components move to a new one.
+    let check_token = SharedToken::from_env("SESSION_CHECK_TOKEN")?;
+    if check_token.retired() > 0 {
+        tracing::info!("token change: SESSION_CHECK_TOKEN_OLD is accepted too, until it's removed");
     }
     let return_prefixes = env::var("RETURN_PREFIXES")
         .unwrap_or_else(|_| "/".into())
