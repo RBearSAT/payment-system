@@ -89,6 +89,7 @@ pages = [
   "/web-check",
   "/money",
   "/money/activity",
+  "/accounts",
   "/accounts/accounts/:id",
   "/money/accounts",
   "/money/bill-payments/bills",

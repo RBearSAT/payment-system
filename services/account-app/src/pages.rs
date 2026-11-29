@@ -52,7 +52,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 /// How many accounts the list shows (newest first).
-const LIST_LIMIT: i64 = 50;
+pub(crate) const LIST_LIMIT: i64 = 50;
 
 /// The kinds the Bank opens.
 const KINDS: [AccountKind; 2] = [AccountKind::Deposit, AccountKind::CreditCard];
@@ -108,35 +108,35 @@ struct AccountsPage {
 }
 
 /// One account, formatted for display, with the actions its status allows.
-struct Row {
-    id: i64,
-    account_ref: String,
-    name: String,
-    kind: String,
+pub(crate) struct Row {
+    pub(crate) id: i64,
+    pub(crate) account_ref: String,
+    pub(crate) name: String,
+    pub(crate) kind: String,
     /// Deposit: the routing number; credit card: its expiry.
-    detail_label: &'static str,
-    detail: String,
+    pub(crate) detail_label: &'static str,
+    pub(crate) detail: String,
     /// Always masked, e.g. "XXXXXX0007".
-    number: String,
+    pub(crate) number: String,
     /// A credit card's limit, e.g. "5,000.00"; "" for deposits.
-    limit: String,
+    pub(crate) limit: String,
     /// "Balance" (a deposit) or "Owed" (a card).
-    balance_label: &'static str,
+    pub(crate) balance_label: &'static str,
     /// What's in it, or owed on it, e.g. "10,000.00".
-    balance: String,
+    pub(crate) balance: String,
     /// A deposit with payments out on their way: what it may spend; else "".
-    available: String,
-    is_card: bool,
-    currency: String,
-    status: AccountStatus,
-    opened: String,
+    pub(crate) available: String,
+    pub(crate) is_card: bool,
+    pub(crate) currency: String,
+    pub(crate) status: AccountStatus,
+    pub(crate) opened: String,
     /// Who it belongs to (shown to admins).
-    owner: String,
-    can_freeze: bool,
-    can_unfreeze: bool,
-    can_close: bool,
+    pub(crate) owner: String,
+    pub(crate) can_freeze: bool,
+    pub(crate) can_unfreeze: bool,
+    pub(crate) can_close: bool,
     /// Admins: the owner's heading, on their first row.
-    head: Option<OwnerHead>,
+    pub(crate) head: Option<OwnerHead>,
 }
 
 impl From<Account> for Row {
@@ -224,14 +224,14 @@ fn list_url(filter: Option<AccountStatus>) -> String {
     }
 }
 
-fn parse_filter(raw: Option<&str>) -> Result<Option<AccountStatus>, PageError> {
+pub(crate) fn parse_filter(raw: Option<&str>) -> Result<Option<AccountStatus>, PageError> {
     match raw {
         None | Some("") => Ok(None),
         Some(s) => s.parse().map(Some).map_err(PageError::BadRequest),
     }
 }
 
-fn parse_kind(raw: &str) -> Result<AccountKind, PageError> {
+pub(crate) fn parse_kind(raw: &str) -> Result<AccountKind, PageError> {
     let kind: AccountKind = raw.parse().map_err(PageError::BadRequest)?;
     if KINDS.contains(&kind) {
         Ok(kind)
@@ -345,7 +345,7 @@ async fn list_page(
 }
 
 /// An admin's list, each owner's accounts together under a heading; a user's as it is.
-fn grouped(accounts: Vec<Account>, admin: bool) -> Vec<(Option<OwnerHead>, Account)> {
+pub(crate) fn grouped(accounts: Vec<Account>, admin: bool) -> Vec<(Option<OwnerHead>, Account)> {
     if admin {
         owner_groups::group(accounts, "account")
     } else {
@@ -406,7 +406,7 @@ async fn list(
 #[derive(Deserialize)]
 pub struct OpenForm {
     #[serde(default)]
-    kind: String,
+    pub(crate) kind: String,
     #[serde(default)]
     name: String,
     #[serde(default)]
@@ -452,7 +452,7 @@ impl OpenForm {
         }
     }
 
-    fn to_new_account(&self, kind: AccountKind) -> Result<NewBankAccount, String> {
+    pub(crate) fn to_new_account(&self, kind: AccountKind) -> Result<NewBankAccount, String> {
         let details = match kind {
             AccountKind::CreditCard => NewBankAccountDetails::CreditCard {
                 credit_limit_minor: parse_amount(&self.credit_limit, CURRENCY)
@@ -533,23 +533,7 @@ async fn change_status(
         // E.g. it was closed in the meantime: re-show the list with the reason.
         Err(BrokerError::Rejected(_)) => {
             let account = ctx.broker.get_account(AccountFamily::Bank, id).await?;
-            let notice = Notice::error(if account.status == next {
-                format!(
-                    "Account {} is already {}.",
-                    account.account_ref, account.status
-                )
-            } else {
-                format!(
-                    "Account {} is {} and can't be {}.",
-                    account.account_ref,
-                    account.status,
-                    match next {
-                        AccountStatus::Active => "unfrozen",
-                        AccountStatus::Frozen => "frozen",
-                        AccountStatus::Closed => "closed",
-                    }
-                )
-            });
+            let notice = Notice::error(refusal(&account, next));
             list_page(
                 &ctx,
                 filter,
@@ -562,6 +546,27 @@ async fn change_status(
             .await
         }
         Err(e) => Err(e.into()),
+    }
+}
+
+/// Why a status change was refused, in words (the API says the same).
+pub(crate) fn refusal(account: &Account, next: AccountStatus) -> String {
+    if account.status == next {
+        format!(
+            "Account {} is already {}.",
+            account.account_ref, account.status
+        )
+    } else {
+        format!(
+            "Account {} is {} and can't be {}.",
+            account.account_ref,
+            account.status,
+            match next {
+                AccountStatus::Active => "unfrozen",
+                AccountStatus::Frozen => "frozen",
+                AccountStatus::Closed => "closed",
+            }
+        )
     }
 }
 

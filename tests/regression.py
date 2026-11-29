@@ -4318,6 +4318,34 @@ def api_tests():
         check("... a merge into nothing: a 400 naming the biller",
               s == 400 and js["message"].startswith(f"Biller {priv}: "), f"{s} {js}")
 
+    # Account Management, as the frontend reads and writes it.
+    am = "/accounts/api/accounts"
+    s, js, _, _ = req(b, "POST", am, body={"kind": "deposit", "name": "API Deposit", "account_type": "savings",
+                                           "credit_limit": "", "owner": ""}, headers=bob_h)
+    dep = (js or {}).get("id")
+    check(f"POST {am} as bob: a deposit opened, and it says so",
+          s == 200 and dep and re.fullmatch(r"Account ACC-\d+ opened\.", js["message"]), f"{s} {js}")
+    s, js, _, _ = req(b, "POST", am, body={"kind": "credit_card", "name": "API Card", "credit_limit": "lots",
+                                           "owner": ""}, headers=bob_h)
+    check("... a card with a limit that isn't a number: a 400 that says why",
+          s == 400 and "credit limit" in js["message"].lower(), f"{s} {js}")
+    s, js, _, _ = req(b, "GET", am, headers=bob_h)
+    mine = [r for r in (js or {}).get("rows", []) if r["id"] == dep]
+    check("... bob's list has it at 0.00, masked, with no admin actions",
+          s == 200 and js["admin"] is False and js["currency"] == "USD" and len(mine) == 1
+          and mine[0]["balance"] == "0.00" and mine[0]["number"].startswith("X")
+          and not (mine[0]["can_freeze"] or mine[0]["can_close"]), f"{s} {str(js)[:300]}")
+    if dep:
+        s, js, _, _ = req(b, "POST", f"{am}/{dep}/deposit", body={"amount": "25.00", "text": "API cash"})
+        check("... alice deposits 25.00 cash: it says what it now holds",
+              s == 200 and js["message"].endswith(" now holds 25.00 USD."), f"{s} {js}")
+        s, js, _, _ = req(b, "POST", f"{am}/{dep}/deposit", body={"amount": "lots", "text": ""})
+        check("... an amount that isn't one: a 400", s == 400 and "amount" in js["message"].lower(), f"{s} {js}")
+        s, js, _, _ = req(b, "POST", f"{am}/{dep}/status", body={"status": "frozen"})
+        check("... and freezes it", s == 200 and js["message"].endswith(" is now frozen."), f"{s} {js}")
+        s, js, _, _ = req(b, "POST", f"{am}/{dep}/status", body={"status": "frozen"})
+        check("... again: a 400, already frozen", s == 400 and "already frozen" in js["message"], f"{s} {js}")
+
     # An account's statement, as the frontend reads it: one with lines, not bob's.
     row = psql("SELECT b.id || ' ' || b.account_ref FROM bank_accounts b WHERE b.kind = 'deposit' "
                "AND b.owner <> 'bob' AND EXISTS (SELECT 1 FROM ledger_lines l WHERE l.account = b.account_ref) "
