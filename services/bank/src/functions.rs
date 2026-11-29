@@ -463,6 +463,7 @@ old_prefixes = ["/money/payments"]
             );
             assert_eq!(f.moved_from("users.localhost").unwrap().prefix, "/identity");
             assert!(f.drawn_by_web("/web-check"));
+            assert!(f.drawn_by_web("/money/activity"));
             let cards: Vec<_> = f
                 .cards(Role::User)
                 .iter()
@@ -478,6 +479,29 @@ old_prefixes = ["/money/payments"]
                     "Money"
                 ]
             );
+        }
+    }
+
+    /// Each page the Bank sends to the frontend has a route there (`PAGES` in
+    /// frontend/src/App.tsx). One without would go back to the Bank, which would send it
+    /// to the frontend again, for good.
+    #[test]
+    fn the_frontend_draws_every_listed_page() {
+        let app = include_str!("../../../frontend/src/App.tsx");
+        let table = &app[app.find("export const PAGES").expect("PAGES in App.tsx")..];
+        let table = &table[..table.find("};").expect("the end of PAGES")];
+        for text in [
+            include_str!("../../../k8s/bank/functions.toml"),
+            include_str!("../functions.compose.toml"),
+        ] {
+            let web = Functions::parse(text).unwrap().web.unwrap();
+            assert!(!web.pages.is_empty());
+            for page in &web.pages {
+                assert!(
+                    table.contains(&format!("\"{page}\":")),
+                    "{page} is in a function list but not in App.tsx's PAGES"
+                );
+            }
         }
     }
 

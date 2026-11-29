@@ -30,5 +30,5 @@ argon2 = { version = "0.6", features = ["zeroize"] }
 pasetors = { version = "0.8", default-features = false, features = ["std", "v4"] }
 serde_json = "1"
 # The JSON API's types, written as TypeScript for the frontend by `cargo test` (webapi.rs).
-ts-rs = "12"
+ts-rs.workspace = true
 

@@ -4143,6 +4143,26 @@ def api_tests():
     check("the pages are unchanged: /money/activity is still Money's page", s == 200 and "app-badge\">Money<" in page,
           str(s))
 
+    # Money's Activity, as the frontend reads it.
+    s, js, _, _ = req(b, "GET", "/money/api/activity")
+    rows = (js or {}).get("rows", [])
+    check("/money/api/activity for alice (an admin): everyone's changes, newest first",
+          s == 200 and js["admin"] is True and js["actor"] is None and len({r["actor"] for r in rows}) > 1
+          and [int(r["id"]) for r in rows] == sorted((int(r["id"]) for r in rows), reverse=True), f"{s} {len(rows)}")
+    check("... each with when (UTC), who, from where, what and to what",
+          rows and re.fullmatch(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d", rows[0]["at"])
+          and all(rows[0][k] for k in ("actor", "via", "action", "target")), str(rows[:1]))
+    s, js, _, _ = req(b, "GET", "/money/api/activity?actor=bob")
+    check("... ?actor=bob: only bob's", s == 200 and js["actor"] == "bob" and js["rows"]
+          and all(r["actor"] == "bob" for r in js["rows"]), f"{s} {js and js.get('actor')}")
+    s, js, _, _ = req(b, "GET", "/money/api/activity?actor=alice", headers={"cookie": f"__Host-session={bob}"})
+    check("as bob (a user): only his own, whoever he asks for",
+          s == 200 and js["admin"] is False and js["actor"] is None and js["rows"]
+          and all(r["actor"] == "bob" for r in js["rows"]), f"{s} {js and js.get('actor')}")
+    s, js, _, _ = req(b, "GET", "/money/api/activity?actor=no%20good")
+    check("a name that isn't one: 400 bad_request, in the page's words",
+          s == 400 and js["error"] == "bad_request" and js["message"] == "That isn't a user name.", f"{s} {js}")
+
 
 def ident(method, path, form=None, cookie=None, headers=None, port=None, body=None):
     """A request to Identity: (status, headers (lower-cased), text). No Basic sign-in."""

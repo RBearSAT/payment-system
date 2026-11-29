@@ -2,13 +2,24 @@
 // paths in its function list's [web] pages; any other path reaching this router is one
 // the Bank doesn't know the frontend draws, so a full page load lets the Bank route it.
 import { Route, Routes, useLocation } from "react-router";
-import { useEffect } from "react";
+import { useEffect, type JSX } from "react";
+import { Activity } from "./pages/Activity";
 import { WebCheck } from "./pages/WebCheck";
+
+/** Every page, by its path on the Bank. Each one the Bank's function lists name in
+ * [web] pages must be here (the Bank's tests check, in functions.rs): otherwise the Bank would send the
+ * browser here, and ToTheBank back, for good. */
+export const PAGES: Record<string, () => JSX.Element> = {
+  "/web-check": WebCheck,
+  "/money/activity": Activity,
+};
 
 export function App() {
   return (
     <Routes>
-      <Route path="/web-check" element={<WebCheck />} />
+      {Object.entries(PAGES).map(([path, Page]) => (
+        <Route key={path} path={path} element={<Page />} />
+      ))}
       <Route path="*" element={<ToTheBank />} />
     </Routes>
   );

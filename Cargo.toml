@@ -38,6 +38,8 @@ sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio",
 tokio = { version = "1", features = ["full"] }
 tower-http = { version = "0.6", features = ["trace", "set-header", "timeout"] }
 tracing = "0.1"
+# The JSON API's types, written as TypeScript for the frontend (crates/common/src/webapi.rs).
+ts-rs = "12"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 zeroize = "1"
 # Exchange rates: fixed-point decimals (NUMERIC in Postgres), never floats.

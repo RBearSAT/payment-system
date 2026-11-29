@@ -1491,6 +1491,7 @@ dependencies = [
  "serde",
  "tokio",
  "tracing",
+ "ts-rs",
 ]
 
 [[package]]
