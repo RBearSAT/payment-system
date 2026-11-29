@@ -65,8 +65,20 @@ browser ──▶ Traefik ──┬─ /assets/…  ─────────�
 - nginx sends the same security headers as the Rust services, CSP included, and serves
   nothing but the built files. It connects to nothing.
 - Sign-in stays a server-rendered page at Identity, for good.
+- **The JSON API** (`crates/common/src/webapi.rs`). Every component answers JSON under
+  `{base}/api/…`, on the same session as its pages. Signed out it's `401` (the frontend
+  sends the browser to sign in), never a redirect. Every error is
+  `{"error", "title", "message"}`, with the error pages' own words. Nothing is cached
+  (`no-store`). A write must be `Content-Type: application/json` and must come from the
+  Bank's own pages. Every app has `GET {base}/api/app` (its header: name, theme, links,
+  who's signed in), and the Bank has `GET /api/shell` (who's signed in and their
+  functions).
+- **Types.** The API's Rust types derive `ts_rs::TS`, and `cargo test` writes them as
+  TypeScript to `frontend/src/api/generated/` (`.cargo/config.toml`). Commit them: CI
+  fails if they're out of date.
 
-So far the frontend draws only `/web-check`, a page that shows it's wired up.
+So far the frontend draws only `/web-check`, a page that shows it's wired up: the shell,
+the script, and `/api/shell` answering as you.
 
 ```bash
 cd frontend

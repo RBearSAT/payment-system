@@ -50,6 +50,7 @@ use crate::{
     server::{self, VERSION},
     session::{self, Checked, SessionChecker},
     users::{self, Role},
+    webapi,
 };
 
 /// What makes each web app different.
@@ -98,6 +99,12 @@ pub struct AppContext {
     sessions: Arc<SessionChecker>,
 }
 
+impl AppContext {
+    pub(crate) fn sessions(&self) -> &SessionChecker {
+        &self.sessions
+    }
+}
+
 /// Set once in `run`, so error pages (which have no request state) can show the header.
 static CURRENT_APP: OnceLock<&'static AppInfo> = OnceLock::new();
 
@@ -110,6 +117,16 @@ pub fn base() -> &'static str {
 /// http://localhost:8080), PORT (default 3000), the app's Broker token, and IDENTITY_URL
 /// and SESSION_CHECK_TOKEN for the session check.
 pub async fn run(app: &'static AppInfo, pages: Router<AppContext>) -> anyhow::Result<()> {
+    run_with_api(app, pages, Router::new()).await
+}
+
+/// [`run`], plus the app's JSON API for the React frontend: `api`'s paths are under
+/// `{base}/api` (see [`crate::webapi`]).
+pub async fn run_with_api(
+    app: &'static AppInfo,
+    pages: Router<AppContext>,
+    api: Router<AppContext>,
+) -> anyhow::Result<()> {
     server::init_tracing();
     CURRENT_APP.set(app).ok();
     let token = env::var(app.broker_token).map_err(|_| {
@@ -133,7 +150,7 @@ pub async fn run(app: &'static AppInfo, pages: Router<AppContext>) -> anyhow::Re
         app.name
     );
 
-    let router = app_router(app, pages, ctx);
+    let router = app_router(app, pages, api, ctx);
 
     server::serve(
         server::security_headers(router),
@@ -144,8 +161,26 @@ pub async fn run(app: &'static AppInfo, pages: Router<AppContext>) -> anyhow::Re
 
 /// Everything an app serves: its pages and the shared ones under `app.base`, all behind
 /// the session check (unknown paths included, so a 404 doesn't tell anyone which pages
-/// exist), plus the open `/health` and stylesheet.
-fn app_router(app: &'static AppInfo, pages: Router<AppContext>, ctx: AppContext) -> Router {
+/// exist), its JSON API under `{base}/api` (the same, in JSON), plus the open `/health`
+/// and stylesheet.
+fn app_router(
+    app: &'static AppInfo,
+    pages: Router<AppContext>,
+    api: Router<AppContext>,
+    ctx: AppContext,
+) -> Router {
+    // Layers run outermost (last added) first: the cheap checks before Identity is asked.
+    let api = api
+        .route("/app", get(webapi::app_header))
+        .fallback(|| async { webapi::ApiError::Page(PageError::NotFound) })
+        .method_not_allowed_fallback(|| async { webapi::ApiError::MethodNotAllowed })
+        .layer(middleware::from_fn_with_state(
+            ctx.clone(),
+            webapi::require_session,
+        ))
+        .layer(middleware::from_fn(webapi::json_writes))
+        .layer(middleware::from_fn(webapi::same_origin))
+        .layer(middleware::from_fn(webapi::no_store));
     let signed_in = pages
         .route("/connectivity", get(connectivity))
         .route("/status", get(status_json))
@@ -154,6 +189,7 @@ fn app_router(app: &'static AppInfo, pages: Router<AppContext>, ctx: AppContext)
         .layer(middleware::from_fn_with_state(ctx.clone(), require_session));
     let base = app.base;
     Router::new()
+        .nest(&format!("{base}/api"), api)
         .nest(base, signed_in)
         // "/money/payments/" is the same page as "/money/payments".
         .route(
@@ -377,22 +413,38 @@ struct ErrorPage {
     message: String,
 }
 
-impl IntoResponse for PageError {
-    fn into_response(self) -> Response {
-        let (status, title, message) = match self {
+/// What a [`PageError`] says, as a page or as JSON ([`crate::webapi::ApiError`]).
+pub(crate) struct Described {
+    pub status: StatusCode,
+    /// For code: "not_found", "bad_request", …
+    pub code: &'static str,
+    pub title: &'static str,
+    pub message: String,
+}
+
+impl PageError {
+    /// Its status, code, title and message. Details meant only for the log are logged
+    /// here, so call it once per answer.
+    pub(crate) fn describe(self) -> Described {
+        let (status, code, title, message) = match self {
             PageError::NotFound => (
                 StatusCode::NOT_FOUND,
+                "not_found",
                 "Not found",
                 "That page or record doesn't exist.".to_string(),
             ),
-            PageError::BadRequest(msg) => (StatusCode::BAD_REQUEST, "Can't do that", msg),
+            PageError::BadRequest(msg) => {
+                (StatusCode::BAD_REQUEST, "bad_request", "Can't do that", msg)
+            }
             PageError::AdminsOnly => (
                 StatusCode::FORBIDDEN,
+                "admins_only",
                 "Admins only",
                 "Only admins may use this. Ask an admin if you need a user changed.".to_string(),
             ),
             PageError::IdentityUnavailable => (
                 StatusCode::SERVICE_UNAVAILABLE,
+                "identity_unavailable",
                 "Can't check your sign-in",
                 "Identity isn't responding, so this page can't tell whether you're signed in. \
                  Try again shortly."
@@ -400,6 +452,7 @@ impl IntoResponse for PageError {
             ),
             PageError::Forbidden => (
                 StatusCode::FORBIDDEN,
+                "forbidden",
                 "Not allowed",
                 "That form was sent from another site, so it was refused. Open this app's own \
                  page and try again."
@@ -410,6 +463,7 @@ impl IntoResponse for PageError {
                 tracing::error!("{detail}");
                 (
                     StatusCode::BAD_GATEWAY,
+                    "unavailable",
                     "Service unavailable",
                     "The Payment Broker isn't responding. Try again shortly, or check the \
                      Connectivity page."
@@ -418,15 +472,34 @@ impl IntoResponse for PageError {
             }
             PageError::TooManyAttempts(msg) => (
                 StatusCode::TOO_MANY_REQUESTS,
+                "too_many_attempts",
                 "Too many sign-in attempts",
                 format!("{}.", capitalize(&msg)),
             ),
             PageError::Internal => (
                 StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
                 "Something went wrong",
                 "An unexpected error occurred. It has been logged.".to_string(),
             ),
         };
+        Described {
+            status,
+            code,
+            title,
+            message,
+        }
+    }
+}
+
+impl IntoResponse for PageError {
+    fn into_response(self) -> Response {
+        let Described {
+            status,
+            title,
+            message,
+            ..
+        } = self.describe();
         let Some(app) = CURRENT_APP.get().copied() else {
             return (status, message).into_response();
         };
@@ -579,6 +652,7 @@ mod tests {
         let router = app_router(
             &TEST_APP,
             Router::new().route("/", get(|| async { "page" })),
+            Router::new(),
             ctx,
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -620,6 +694,64 @@ mod tests {
         );
         assert_eq!(location("/health").await, (200, None));
         assert_eq!(location("/money/payments/").await.0, 308);
+
+        // The API: JSON, never a redirect, never kept by the browser.
+        let api = |method: &'static str, path: &'static str, headers: &[(&str, &str)]| {
+            let client = client.clone();
+            let headers: Vec<(String, String)> = headers
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            async move {
+                let mut r = client.request(method.parse().unwrap(), format!("http://{addr}{path}"));
+                for (k, v) in headers {
+                    r = r.header(k, v);
+                }
+                let r = r.send().await.unwrap();
+                let status = r.status().as_u16();
+                let cache = r.headers()["cache-control"].to_str().unwrap().to_string();
+                let body: serde_json::Value = r.json().await.unwrap();
+                (status, body["error"].as_str().unwrap().to_string(), cache)
+            }
+        };
+        let json = [("content-type", "application/json")];
+        for path in [
+            "/money/payments/api/app",
+            "/money/payments/api",
+            "/money/payments/api/no-such-thing",
+        ] {
+            assert_eq!(
+                api("GET", path, &[]).await,
+                (401, "sign_in".into(), "no-store".into()),
+                "{path}"
+            );
+        }
+        assert_eq!(api("POST", "/money/payments/api/x", &json).await.0, 401);
+        // Checked before the session: a form, or a request from another site.
+        assert_eq!(
+            api(
+                "POST",
+                "/money/payments/api/x",
+                &[("content-type", "application/x-www-form-urlencoded")]
+            )
+            .await,
+            (415, "json_only".into(), "no-store".into())
+        );
+        assert_eq!(
+            api(
+                "POST",
+                "/money/payments/api/x",
+                &[
+                    ("content-type", "application/json"),
+                    ("sec-fetch-site", "cross-site")
+                ]
+            )
+            .await
+            .1,
+            "forbidden"
+        );
+        // A page called "api…" is still a page.
+        assert_eq!(location("/money/payments/apiary").await.0, 303);
     }
 
     fn headers(pairs: &[(&'static str, &'static str)]) -> HeaderMap {

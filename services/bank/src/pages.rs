@@ -13,7 +13,8 @@ use axum::{
 use common::{
     session::{self, Checked},
     users::Role,
-    webapp::HomeSummary,
+    webapi::{ApiError, HeaderLink, Shell, ShellFunction},
+    webapp::{HomeSummary, PageError as ComponentError},
 };
 
 use crate::{AppState, functions::Function};
@@ -156,6 +157,59 @@ pub async fn home(State(s): State<AppState>, request: Request) -> Response {
 }
 
 // ---- The React frontend ----
+
+/// `GET /api/shell`: who is signed in, and the functions they may use (the home page's
+/// cards), as JSON. Without a session it's a 401 (`sign_in`), not a redirect.
+pub async fn shell(State(s): State<AppState>, request: Request) -> Response {
+    let checked = match session::cookie_token(request.headers()) {
+        Some(token) => s.sessions.check(&token).await,
+        None => Checked::SignIn,
+    };
+    let who = match checked {
+        Checked::Valid(who) => who,
+        Checked::SignIn => return no_store(ApiError::SignIn.into_response()),
+        Checked::Unavailable(e) => {
+            tracing::error!("can't check the session: {e}");
+            return no_store(ApiError::Page(ComponentError::IdentityUnavailable).into_response());
+        }
+    };
+    let functions = s
+        .functions
+        .cards(who.role)
+        .into_iter()
+        .map(|f| ShellFunction {
+            name: f.name.clone(),
+            slug: f.slug.clone(),
+            href: f.prefix.clone(),
+            description: f.description.clone(),
+            links: f
+                .links
+                .iter()
+                .map(|l| HeaderLink {
+                    label: l.label.clone(),
+                    href: l.href.clone(),
+                })
+                .collect(),
+        })
+        .collect();
+    no_store(
+        axum::Json(Shell {
+            is_admin: who.role == Role::Admin,
+            user: who.user,
+            functions,
+        })
+        .into_response(),
+    )
+}
+
+/// Someone's data: no browser keeps it.
+fn no_store(mut response: Response) -> Response {
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    response
+}
 
 /// What the frontend is called in logs and the "not responding" page.
 pub const WEB_NAME: &str = "The web frontend";

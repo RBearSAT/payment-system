@@ -1,0 +1,4 @@
+# The JSON API's TypeScript types (crates/common/src/webapi.rs): `cargo test` writes
+# them here, for the frontend. CI checks the committed files are current.
+[env]
+TS_RS_EXPORT_DIR = { value = "frontend/src/api/generated", relative = true }

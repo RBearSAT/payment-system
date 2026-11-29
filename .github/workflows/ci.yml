@@ -41,6 +41,16 @@ jobs:
       - name: Tests
         run: cargo test --workspace --locked
 
+      # `cargo test` writes the JSON API's TypeScript types (crates/common/src/webapi.rs)
+      # for the frontend: the committed ones must be what it wrote.
+      - name: Frontend types are current
+        run: |
+          if [ -n "$(git status --porcelain frontend/src/api/generated)" ]; then
+            git status --porcelain frontend/src/api/generated
+            echo "::error::frontend/src/api/generated is out of date: run cargo test and commit it"
+            exit 1
+          fi
+
   # The React frontend (frontend/): types, unit tests, the production build, and known
   # vulnerabilities in its npm packages.
   frontend:

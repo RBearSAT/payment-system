@@ -18,7 +18,8 @@ export default defineConfig({
     // `npm run dev`: everything that isn't the frontend's own goes to the Bank in
     // Compose (http://localhost:8000), which checks the session as usual.
     proxy: {
-      "^/.+/api/": "http://localhost:8000",
+      "^/(.+/)?api/": "http://localhost:8000",
+      "/static/": "http://localhost:8000",
     },
   },
   test: {

@@ -75,6 +75,8 @@ async fn main() -> anyhow::Result<()> {
         .route("/", get(pages::home))
         .route("/static/style.css", get(pages::stylesheet))
         .route("/health", get(|| async { "ok" }))
+        // The frontend's view of the Bank: who is signed in, and their functions.
+        .route("/api/shell", get(pages::shell))
         .fallback(route)
         .layer(middleware::from_fn_with_state(state.clone(), old_hosts))
         .with_state(state);

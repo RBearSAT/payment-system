@@ -66,4 +66,5 @@ pub mod session;
 pub mod settlement;
 pub mod throttle;
 pub mod users;
+pub mod webapi;
 pub mod webapp;
