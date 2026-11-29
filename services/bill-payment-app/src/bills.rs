@@ -359,7 +359,10 @@ fn directory_url() -> String {
 
 /// Search the directory, as the bill and directory pages do: an error is the reason, to
 /// show (too short, say).
-async fn search(ctx: &AppContext, q: &str) -> Result<Result<Vec<BillerRow>, String>, PageError> {
+pub(crate) async fn search(
+    ctx: &AppContext,
+    q: &str,
+) -> Result<Result<Vec<BillerRow>, String>, PageError> {
     match ctx.broker.list_billers(BillerList::Search(q)).await {
         Ok(found) => Ok(Ok(found.into_iter().map(BillerRow::from).collect())),
         Err(BrokerError::Rejected(msg)) => Ok(Err(capitalize(&msg))),
@@ -560,14 +563,14 @@ struct DirectoryQuery {
 
 /// Which part of the directory an admin's list shows.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum DirectoryView {
+pub(crate) enum DirectoryView {
     All(Option<BillerStatus>),
     /// Private billers, waiting for review.
     Review,
 }
 
 impl DirectoryView {
-    fn parse(raw: Option<&str>) -> Result<Self, PageError> {
+    pub(crate) fn parse(raw: Option<&str>) -> Result<Self, PageError> {
         match raw {
             None | Some("") => Ok(Self::All(None)),
             Some("review") => Ok(Self::Review),
@@ -581,29 +584,29 @@ impl DirectoryView {
 #[derive(Deserialize, Default)]
 pub struct BillerForm {
     #[serde(default)]
-    name: String,
+    pub(crate) name: String,
     #[serde(default)]
-    category: String,
+    pub(crate) category: String,
     #[serde(default)]
-    line1: String,
+    pub(crate) line1: String,
     #[serde(default)]
-    line2: String,
+    pub(crate) line2: String,
     #[serde(default)]
-    city: String,
+    pub(crate) city: String,
     #[serde(default)]
-    state: String,
+    pub(crate) state: String,
     #[serde(default)]
-    postal_code: String,
+    pub(crate) postal_code: String,
     /// Admins only: the biller's bank details (all three, or none).
     #[serde(default)]
-    routing_number: String,
+    pub(crate) routing_number: String,
     #[serde(default)]
-    account_number: Sensitive,
+    pub(crate) account_number: Sensitive,
     #[serde(default)]
-    account_type: String,
+    pub(crate) account_type: String,
     /// The edit form only: `active` or `retired`.
     #[serde(default)]
-    status: String,
+    pub(crate) status: String,
 }
 
 /// What the add-biller form shows again: never the account number.
@@ -637,7 +640,7 @@ impl From<&BillerForm> for BillerValues {
 }
 
 impl BillerForm {
-    fn address(&self) -> MailingAddress {
+    pub(crate) fn address(&self) -> MailingAddress {
         MailingAddress {
             line1: self.line1.clone(),
             line2: self.line2.clone(),
@@ -648,7 +651,7 @@ impl BillerForm {
     }
 
     /// Bank details, if any were typed: all three are needed.
-    fn bank(&self) -> Result<Option<NewBillerBank>, String> {
+    pub(crate) fn bank(&self) -> Result<Option<NewBillerBank>, String> {
         let any = !self.routing_number.trim().is_empty()
             || !self.account_number.expose().trim().is_empty();
         if !any {
@@ -795,46 +798,12 @@ async fn directory(
     let view = DirectoryView::parse(q.status.as_deref())?;
     // Named by the Broker, not echoed from the URL.
     let notice = match (q.added, q.changed, q.merged) {
-        (Some(id), _, _) => match ctx.broker.get_biller(id).await {
-            Ok(b) if b.is_shared() => Some(Notice::info(format!(
-                "{} is in the directory for everyone, paid {}. Add your bill with it on the My bills tab.",
-                b.name,
-                b.paid_by.label()
-            ))),
-            Ok(b) => Some(Notice::info(format!(
-                "{} is added for you only, paid {}. Add your bill with it on the My bills tab. \
-                 Once the Bank has reviewed it and added its bank details, it's paid electronically \
-                 and everyone can find it.",
-                b.name,
-                b.paid_by.label()
-            ))),
-            Err(_) => None,
-        },
-        (_, Some(id), _) => match ctx.broker.get_biller(id).await {
-            Ok(b) => Some(Notice::info(format!(
-                "{} saved: paid {}{}.",
-                b.name,
-                b.paid_by.label(),
-                if b.status == BillerStatus::Retired {
-                    ", retired"
-                } else if b.is_shared() {
-                    ", shared with everyone"
-                } else {
-                    ""
-                }
-            ))),
-            Err(_) => None,
-        },
-        (_, _, Some(id)) => match ctx.broker.get_biller(id).await {
-            Ok(b) => Some(Notice::info(format!(
-                "Merged into {} (biller {id}): its bills are paid {} from now on.",
-                b.name,
-                b.paid_by.label()
-            ))),
-            Err(_) => None,
-        },
+        (Some(id), _, _) => ctx.broker.get_biller(id).await.ok().map(|b| added(&b)),
+        (_, Some(id), _) => ctx.broker.get_biller(id).await.ok().map(|b| saved(&b)),
+        (_, _, Some(id)) => ctx.broker.get_biller(id).await.ok().map(|b| merged(&b)),
         _ => None,
-    };
+    }
+    .map(Notice::info);
     directory_page(
         &ctx,
         q.q.as_deref(),
@@ -845,6 +814,51 @@ async fn directory(
         false,
     )
     .await
+}
+
+/// What to say once biller `b` is added (the API says the same).
+pub(crate) fn added(b: &Biller) -> String {
+    if b.is_shared() {
+        format!(
+            "{} is in the directory for everyone, paid {}. Add your bill with it on the My bills tab.",
+            b.name,
+            b.paid_by.label()
+        )
+    } else {
+        format!(
+            "{} is added for you only, paid {}. Add your bill with it on the My bills tab. \
+             Once the Bank has reviewed it and added its bank details, it's paid electronically \
+             and everyone can find it.",
+            b.name,
+            b.paid_by.label()
+        )
+    }
+}
+
+/// Once biller `b` is corrected or cleared.
+pub(crate) fn saved(b: &Biller) -> String {
+    format!(
+        "{} saved: paid {}{}.",
+        b.name,
+        b.paid_by.label(),
+        if b.status == BillerStatus::Retired {
+            ", retired"
+        } else if b.is_shared() {
+            ", shared with everyone"
+        } else {
+            ""
+        }
+    )
+}
+
+/// Once a private biller is merged into shared biller `b`.
+pub(crate) fn merged(b: &Biller) -> String {
+    format!(
+        "Merged into {} (biller {}): its bills are paid {} from now on.",
+        b.name,
+        b.id,
+        b.paid_by.label()
+    )
 }
 
 async fn create_directory_biller(
