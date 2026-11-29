@@ -88,6 +88,11 @@ pub struct Function {
     /// goes to this function's home page. The paths under them were different.
     #[serde(default)]
     pub old_prefixes: Vec<String>,
+    /// May its answers set cookies? Only Identity's, which owns the session: the Bank
+    /// drops `Set-Cookie` from every other function, so no other component can
+    /// overwrite or plant the session cookie.
+    #[serde(default)]
+    pub sets_cookies: bool,
     /// Where it stands in the file: home-page cards keep that order.
     #[serde(skip)]
     pub position: usize,
@@ -485,6 +490,14 @@ old_prefixes = ["/money/payments"]
                 "/money/transfers"
             );
             assert_eq!(f.moved_from("users.localhost").unwrap().prefix, "/identity");
+            // Only Identity, which owns the session, may set cookies.
+            let setters: Vec<&str> = f
+                .all
+                .iter()
+                .filter(|f| f.sets_cookies)
+                .map(|f| f.name.as_str())
+                .collect();
+            assert_eq!(setters, ["Identity"]);
             assert!(f.drawn_by_web("/"));
             assert!(f.drawn_by_web("/web-check"));
             assert!(f.drawn_by_web("/money/activity"));

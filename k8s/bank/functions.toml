@@ -10,6 +10,8 @@ description = "Your account, where you're signed in, and your password."
 links = [{ label = "Your account", href = "/identity/account" }]
 # The old Users app's host: admins now manage users at /identity/users.
 old_hosts = ["users.localhost"]
+# It owns the session cookie: the only function whose answers may set cookies.
+sets_cookies = true
 
 [[function]]
 name = "Account Management"

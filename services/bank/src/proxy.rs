@@ -94,8 +94,23 @@ pub fn forward_headers(incoming: &HeaderMap, client: Option<IpAddr>, https: bool
     h
 }
 
+/// The headers of a component's answer, for the browser. `Set-Cookie` stays only if
+/// the component may set cookies (Identity, which owns the session): from any other,
+/// a cookie could overwrite the session or plant one of the component's choosing.
+pub fn answer_headers(answer: &HeaderMap, sets_cookies: bool) -> HeaderMap {
+    let mut h = answer.clone();
+    strip_hop_by_hop(&mut h);
+    // The length may change if reqwest decoded anything; let hyper work it out.
+    h.remove(header::CONTENT_LENGTH);
+    if !sets_cookies {
+        // Removes every Set-Cookie, not just the first.
+        h.remove(header::SET_COOKIE);
+    }
+    h
+}
+
 /// Send `request` to `name` at `base_url` (a function, or the frontend's nginx) and
-/// stream its answer back.
+/// stream its answer back. `sets_cookies`: see [`answer_headers`].
 pub async fn pass(
     http: &reqwest::Client,
     name: &str,
@@ -103,6 +118,7 @@ pub async fn pass(
     request: Request,
     client: Option<IpAddr>,
     https: bool,
+    sets_cookies: bool,
 ) -> Response {
     let (parts, body) = request.into_parts();
     let path = parts.uri.path_and_query().map_or("/", |p| p.as_str());
@@ -124,12 +140,12 @@ pub async fn pass(
             return PageError::NotResponding(name.to_string()).into_response();
         }
     };
+    if !sets_cookies && answer.headers().contains_key(header::SET_COOKIE) {
+        tracing::warn!(function = %name, "{} {path}: dropped its Set-Cookie", parts.method);
+    }
     let mut response = Response::builder().status(answer.status());
     if let Some(h) = response.headers_mut() {
-        *h = answer.headers().clone();
-        strip_hop_by_hop(h);
-        // The length may change if reqwest decoded anything; let hyper work it out.
-        h.remove(header::CONTENT_LENGTH);
+        *h = answer_headers(answer.headers(), sets_cookies);
     }
     response
         .body(Body::from_stream(answer.bytes_stream()))
@@ -177,5 +193,27 @@ mod tests {
         ] {
             assert!(!out.contains_key(gone), "{gone}");
         }
+    }
+
+    #[test]
+    fn only_identity_sets_cookies() {
+        let mut h = HeaderMap::new();
+        for (k, v) in [
+            ("content-type", "text/html"),
+            ("content-length", "12"),
+            ("set-cookie", "__Host-session=planted; Path=/; Secure"),
+            ("set-cookie", "other=1"),
+            ("connection", "close"),
+        ] {
+            h.append(k, HeaderValue::from_static(v));
+        }
+        let other = answer_headers(&h, false);
+        assert!(!other.contains_key("set-cookie"));
+        assert_eq!(other["content-type"], "text/html");
+        assert!(!other.contains_key("content-length"));
+        assert!(!other.contains_key("connection"));
+
+        let identity = answer_headers(&h, true);
+        assert_eq!(identity.get_all("set-cookie").iter().count(), 2);
     }
 }

@@ -63,7 +63,42 @@ pub struct InstructionPages {
     /// Where to add an account the To picker could offer (absolute path), shown beside it.
     pub add_account: Option<NavLink>,
     /// The note under the form: what may be paid, and how. Fixed text, never user input.
+    /// Plain text, not HTML: a link is written `[label](/path)`, and the page draws it
+    /// as one (see [`note_is_plain`]).
     pub form_note: &'static str,
+}
+
+/// Whether a form note is plain text the page can draw safely: no HTML at all, and every
+/// `[label](target)` link going to one of the Bank's own paths.
+pub fn note_is_plain(note: &str) -> bool {
+    !note.contains(['<', '>'])
+        && note.split("](").skip(1).all(|rest| {
+            rest.split_once(')').is_some_and(|(target, _)| {
+                target.starts_with('/') && !target.starts_with("//") && !target.contains('\\')
+            })
+        })
+}
+
+#[cfg(test)]
+mod note_tests {
+    use super::note_is_plain;
+
+    #[test]
+    fn plain_notes() {
+        assert!(note_is_plain(
+            "Pay bills under [My bills](/money/bill-payments/bills)."
+        ));
+        assert!(note_is_plain("No links at all."));
+        for bad in [
+            "<a href=\"/x\">x</a>",
+            "[x](https://evil.example)",
+            "[x](//evil.example)",
+            "[x](javascript:alert(1))",
+            "[x](/unclosed",
+        ] {
+            assert!(!note_is_plain(bad), "{bad}");
+        }
+    }
 }
 
 /// Both pickers of Funds Transfer and Disbursements: deposit accounts only, the Bank's own

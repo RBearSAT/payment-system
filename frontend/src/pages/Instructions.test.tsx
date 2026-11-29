@@ -3,6 +3,7 @@ import { MemoryRouter } from "react-router";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, expect, test, vi } from "vitest";
 import { App } from "../App";
+import { Note } from "./Instructions";
 import type { AppHeader } from "../api/generated/AppHeader";
 import type { FxQuote } from "../api/generated/FxQuote";
 import type { InstructionRow } from "../api/generated/InstructionRow";
@@ -46,7 +47,7 @@ const list: Instructions = {
   to_label: "To",
   reference_placeholder: "e.g. rent",
   add_account: { label: "add one", href: "/money/accounts" },
-  form_note: 'Bills are paid in <a href="/money/bill-payments/bills">Bill Payment</a>.',
+  form_note: "Bills are paid in [Bill Payment](/money/bill-payments/bills).",
   filter: null,
   rows: [row],
   limit: 50,
@@ -157,4 +158,14 @@ test("a refusal: the form stays open with what was typed, and why", async () => 
   fireEvent.click(screen.getByRole("button", { name: "Create transfer" }));
   expect((await screen.findByText("Amount: not a number.")).className).toBe("form-error");
   expect((screen.getByLabelText("Amount") as HTMLInputElement).value).toBe("lots");
+});
+
+test("a note is text and links, never HTML", () => {
+  render(
+    <Note text={'See [My bills](/money/bill-payments/bills), <b>not bold</b>, [off-site](https://evil.example) and [x](//evil.example).'} />,
+  );
+  const links = screen.getAllByRole("link");
+  expect(links.map((a) => a.getAttribute("href"))).toEqual(["/money/bill-payments/bills"]);
+  expect(screen.getByText(/<b>not bold<\/b>/)).toBeTruthy();
+  expect(document.querySelector("b")).toBeNull();
 });

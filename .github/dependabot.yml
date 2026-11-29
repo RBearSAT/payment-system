@@ -1,5 +1,7 @@
-# Keeps the commit-pinned CI actions (.github/workflows/ci.yml) up to date: a weekly pull
-# request when a new release exists, which CI then checks like any other change.
+# Weekly pull requests when a new release exists, which CI then checks like any other
+# change: the commit-pinned CI actions (.github/workflows/ci.yml), the npm and Cargo
+# packages, and the digest-pinned base images (pinned digests never move on their own,
+# so without this the images' OS packages would never get security fixes).
 version: 2
 updates:
   - package-ecosystem: github-actions
@@ -9,5 +11,20 @@ updates:
   # The React frontend's npm packages (frontend/package-lock.json).
   - package-ecosystem: npm
     directory: /frontend
+    schedule:
+      interval: weekly
+  # The Rust services' crates (Cargo.lock). Minor and patch releases come as one pull
+  # request a week; a major release gets its own.
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      cargo-minor:
+        update-types: [minor, patch]
+  # The base images: Dockerfile (Rust build, Debian runtime) and frontend/Dockerfile
+  # (Node build, nginx).
+  - package-ecosystem: docker
+    directories: [/, /frontend]
     schedule:
       interval: weekly
