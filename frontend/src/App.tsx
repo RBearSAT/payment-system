@@ -4,6 +4,7 @@
 import { Route, Routes, useLocation } from "react-router";
 import { useEffect, type JSX } from "react";
 import { Activity } from "./pages/Activity";
+import { Overview } from "./pages/Overview";
 import { WebCheck } from "./pages/WebCheck";
 
 /** Every page, by its path on the Bank. Each one the Bank's function lists name in
@@ -11,6 +12,7 @@ import { WebCheck } from "./pages/WebCheck";
  * browser here, and ToTheBank back, for good. */
 export const PAGES: Record<string, () => JSX.Element> = {
   "/web-check": WebCheck,
+  "/money": Overview,
   "/money/activity": Activity,
 };
 

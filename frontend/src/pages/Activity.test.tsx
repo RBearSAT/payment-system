@@ -10,6 +10,7 @@ const header: AppHeader = {
   name: "Money",
   slug: "money",
   base: "/money",
+  description: "Every part of moving money in one place.",
   nav: [{ label: "Activity", href: "/money/activity" }],
   user: "alice",
   is_admin: true,

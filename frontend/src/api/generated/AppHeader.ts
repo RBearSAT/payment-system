@@ -19,6 +19,10 @@ slug: string,
  */
 base: string, 
 /**
+ * What it's for, in a sentence.
+ */
+description: string, 
+/**
  * Its own links; the frontend adds Connectivity, Your account and Sign out.
  */
 nav: Array<HeaderLink>, 

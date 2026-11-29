@@ -140,6 +140,8 @@ pub struct AppHeader {
     pub slug: String,
     /// "/money": every page and API is under it.
     pub base: String,
+    /// What it's for, in a sentence.
+    pub description: String,
     /// Its own links; the frontend adds Connectivity, Your account and Sign out.
     pub nav: Vec<HeaderLink>,
     /// Who is signed in.
@@ -153,6 +155,7 @@ pub(crate) async fn app_header(State(ctx): State<AppContext>) -> Json<AppHeader>
         name: app.name.into(),
         slug: app.slug.into(),
         base: app.base.into(),
+        description: app.description.into(),
         nav: app
             .nav
             .iter()

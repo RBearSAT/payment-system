@@ -16,7 +16,8 @@ export function Layout({
   base: string;
   /** The page's own title; the tab shows "{title} · Bank". */
   title?: string;
-  children: ReactNode;
+  /** The page, or a function of the app's header that draws it. */
+  children: ReactNode | ((app: AppHeader) => ReactNode);
 }) {
   const header = useQuery({
     queryKey: ["app", base],
@@ -59,7 +60,7 @@ export function Layout({
         {header.error ? (
           <ErrorCard error={header.error} back={{ href: "/", label: "the Bank" }} />
         ) : (
-          app && children
+          app && (typeof children === "function" ? children(app) : children)
         )}
       </main>
     </>
