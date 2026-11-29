@@ -4205,6 +4205,8 @@ def identity_tests():
     # Earlier sections sign alice in and change users too: count only what happens here.
     mark = ipsql("SELECT coalesce(max(id), 0) FROM audit_log")
     start("Identity: sign-in")
+    check("the sessions table is UNLOGGED (no WAL; emptied after a crash)",
+          ipsql("SELECT relpersistence FROM pg_class WHERE relname = 'sessions'") == "u")
     alice_pw = base64.b64decode(WEB_AUTH.split()[1]).decode().split(":", 1)[1]
     s, h, _ = ident("GET", "/identity/account")
     check("a page without a session sends the browser to sign in, and back after",
