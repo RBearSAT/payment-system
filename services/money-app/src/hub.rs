@@ -1,4 +1,7 @@
-//! The hub page (`GET /`).
+//! The hub page (`GET /money`), Money's overview, and the same as JSON
+//! (`GET /money/api/overview`, [`Overview`]) for the React frontend, which draws the
+//! page once the Bank's function list names `/money` in `[web] pages`. Both are built by
+//! [`load`].
 //!
 //! Each component card needs two addresses: the path on the Bank the browser opens (e.g.
 //! /money/transfers) and the **internal** one the hub uses to check it's up (e.g.
@@ -32,8 +35,11 @@ use common::{
     broker::{BrokerStatus, Summary},
     instructions::{InstructionKind, InstructionStatus},
     money,
+    webapi::ApiError,
     webapp::{AppContext, AppInfo, HomeLine, HomeSummary, PageError, render},
 };
+use serde::Serialize;
+use ts_rs::TS;
 
 /// One component the hub links to.
 struct Component {
@@ -62,7 +68,8 @@ struct Hub {
     http: reqwest::Client,
 }
 
-pub fn routes() -> anyhow::Result<Router<AppContext>> {
+/// The hub's pages, and its API (under `/money/api`): both need the same hub.
+pub fn routes() -> anyhow::Result<(Router<AppContext>, Router<AppContext>)> {
     let setting = |name: &str, default: &str| env::var(name).unwrap_or_else(|_| default.into());
     let component =
         |name, slug, description, prefix: &str, public: &str, internal: &str, shows| Component {
@@ -144,9 +151,15 @@ pub fn routes() -> anyhow::Result<Router<AppContext>> {
             c.health_url
         );
     }
-    Ok(Router::new()
+    let for_api = hub.clone();
+    let pages = Router::new()
         .route("/", get(move |State(ctx)| page(hub.clone(), ctx)))
-        .route("/summary.json", get(summary_json)))
+        .route("/summary.json", get(summary_json));
+    let api = Router::new().route(
+        "/overview",
+        get(move |State(ctx)| overview_json(for_api.clone(), ctx)),
+    );
+    Ok((pages, api))
 }
 
 /// Money's headline numbers for its card on the Bank's home page.
@@ -171,33 +184,89 @@ async fn summary_json(State(ctx): State<AppContext>) -> Result<Json<HomeSummary>
     }))
 }
 
-// ---- View model ----
+// ---- What the overview shows ----
+
+/// `GET /money/api/overview`: Money's overview, as the person signed in may see it.
+#[derive(Debug, Serialize, TS)]
+#[ts(export)]
+pub struct Overview {
+    /// One card per component (Settlement only for admins), in order.
+    pub cards: Vec<OverviewCard>,
+    /// The Broker and its database, if the Broker answered.
+    pub broker: Option<BrokerInfo>,
+    /// Set when the Broker couldn't give the numbers.
+    pub broker_error: Option<String>,
+}
+
+#[derive(Debug, Serialize, TS)]
+#[ts(export)]
+pub struct OverviewCard {
+    pub name: String,
+    /// Its colour theme.
+    pub slug: String,
+    pub description: String,
+    /// Its page on the Bank.
+    pub url: String,
+    pub up: bool,
+    /// "Up · 3 ms" or "Not responding".
+    pub health: String,
+    /// Headline numbers ("Pending": "2"). Empty when the Broker is unavailable.
+    pub stats: Vec<Stat>,
+    /// Completed volume per currency: "1,234.50 USD".
+    pub volumes: Vec<String>,
+}
+
+#[derive(Debug, Serialize, TS)]
+#[ts(export)]
+pub struct Stat {
+    pub label: String,
+    pub value: String,
+}
+
+#[derive(Debug, Serialize, TS)]
+#[ts(export)]
+pub struct BrokerInfo {
+    /// Its pod name in Kubernetes.
+    pub hostname: String,
+    pub version: String,
+    pub database_connected: bool,
+    /// Where it connects: "db:5432/payments".
+    pub database_target: String,
+}
+
+impl From<BrokerStatus> for BrokerInfo {
+    fn from(b: BrokerStatus) -> Self {
+        Self {
+            hostname: b.hostname,
+            version: b.version,
+            database_connected: b.database.connected,
+            database_target: b.database.target,
+        }
+    }
+}
 
 #[derive(Template)]
 #[template(path = "hub.html")]
 struct HubPage {
     app: &'static AppInfo,
-    cards: Vec<Card>,
-    broker: Option<BrokerStatus>,
-    /// Set when the Broker couldn't give us numbers.
-    broker_error: Option<String>,
-}
-
-struct Card {
-    name: &'static str,
-    slug: &'static str,
-    description: &'static str,
-    url: String,
-    up: bool,
-    /// e.g. "Up · 3 ms" or "Not responding".
-    health: String,
-    /// Headline numbers, e.g. ("Pending", "2"). Empty when the Broker is unavailable.
-    stats: Vec<(&'static str, String)>,
-    /// Completed volume per currency, e.g. "1,234.50 USD".
-    volumes: Vec<String>,
+    overview: Overview,
 }
 
 async fn page(hub: Arc<Hub>, ctx: AppContext) -> Result<Html<String>, PageError> {
+    render(HubPage {
+        app: ctx.app,
+        overview: load(&hub, &ctx).await,
+    })
+}
+
+async fn overview_json(hub: Arc<Hub>, ctx: AppContext) -> Result<Json<Overview>, ApiError> {
+    Ok(Json(load(&hub, &ctx).await))
+}
+
+/// Everything the overview shows. Each part degrades on its own, so it never fails: a
+/// component that's down is a card that says so, and a Broker that's down is cards
+/// without numbers.
+async fn load(hub: &Hub, ctx: &AppContext) -> Overview {
     // Ask everything at once: the health checks, the Broker's numbers and its status.
     let [c1, c2, c3, c4, c5, c6] = &hub.components;
     let (h1, h2, h3, h4, h5, h6, summary, status) = tokio::join!(
@@ -232,15 +301,14 @@ async fn page(hub: Arc<Hub>, ctx: AppContext) -> Result<Html<String>, PageError>
         .map(|(c, h)| card(c, h, summary.as_ref()))
         .collect();
 
-    render(HubPage {
-        app: ctx.app,
+    Overview {
         cards,
-        broker: status.ok(),
+        broker: status.ok().map(BrokerInfo::from),
         broker_error,
-    })
+    }
 }
 
-fn card(c: &Component, health: Option<Duration>, summary: Option<&Summary>) -> Card {
+fn card(c: &Component, health: Option<Duration>, summary: Option<&Summary>) -> OverviewCard {
     let (stats, volumes) = match (summary, &c.shows) {
         (Some(s), Shows::Instructions(kinds)) => {
             let count = |statuses: &[InstructionStatus]| -> String {
@@ -305,10 +373,10 @@ fn card(c: &Component, health: Option<Duration>, summary: Option<&Summary>) -> C
         ),
         (None, _) => (Vec::new(), Vec::new()),
     };
-    Card {
-        name: c.name,
-        slug: c.slug,
-        description: c.description,
+    OverviewCard {
+        name: c.name.into(),
+        slug: c.slug.into(),
+        description: c.description.into(),
         url: c.public_url.clone(),
         up: health.is_some(),
         health: match health {
@@ -316,7 +384,13 @@ fn card(c: &Component, health: Option<Duration>, summary: Option<&Summary>) -> C
             Some(d) => format!("Up · {} ms", d.as_millis()),
             None => "Not responding".into(),
         },
-        stats,
+        stats: stats
+            .into_iter()
+            .map(|(label, value)| Stat {
+                label: label.into(),
+                value,
+            })
+            .collect(),
         volumes,
     }
 }

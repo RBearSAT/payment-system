@@ -51,6 +51,7 @@ test("an app's page has the app's header and theme, from {base}/api/app", async 
     name: "Money",
     slug: "money",
     base: "/money",
+    description: "Every part of moving money in one place.",
     nav: [
       { label: "Overview", href: "/money" },
       { label: "Activity", href: "/money/activity" },

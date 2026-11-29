@@ -4159,6 +4159,25 @@ def api_tests():
     check("as bob (a user): only his own, whoever he asks for",
           s == 200 and js["admin"] is False and js["actor"] is None and js["rows"]
           and all(r["actor"] == "bob" for r in js["rows"]), f"{s} {js and js.get('actor')}")
+    # Money's overview, as the frontend reads it.
+    s, js, _, _ = req(b, "GET", "/money/api/overview")
+    cards = (js or {}).get("cards", [])
+    check("/money/api/overview for alice: a card per component, Settlement too (an admin)",
+          s == 200 and [c["name"] for c in cards] == ["Funds Transfer", "Disbursements", "Bill Payment", "Accounts",
+                                                      "External accounts", "Settlement"], f"{s} {[c['name'] for c in cards]}")
+    check("... each up, with numbers", all(c["up"] and c["health"].startswith("Up") and c["stats"] for c in cards),
+          str([(c["name"], c["health"], len(c["stats"])) for c in cards]))
+    check("... Funds Transfer's completed volume, per currency", any(v.endswith(" USD") for v in cards[0]["volumes"]),
+          str(cards[:1] and cards[0]["volumes"]))
+    check("... and the Broker and its database", js["broker"] and js["broker"]["database_connected"] is True
+          and js["broker_error"] is None, str(js.get("broker")))
+    s, js, _, _ = req(b, "GET", "/money/api/overview", headers={"cookie": f"__Host-session={bob}"})
+    check("as bob (a user): no Settlement card", s == 200 and "Settlement" not in [c["name"] for c in js["cards"]]
+          and len(js["cards"]) == 5, f"{s} {[c['name'] for c in js['cards']]}")
+    s, js, _, _ = req(b, "GET", "/money/api/app")
+    check("/money/api/app has Money's description", js["description"] == "Every part of moving money in one place.",
+          str(js.get("description")))
+
     s, js, _, _ = req(b, "GET", "/money/api/activity?actor=no%20good")
     check("a name that isn't one: 400 bad_request, in the page's words",
           s == 400 and js["error"] == "bad_request" and js["message"] == "That isn't a user name.", f"{s} {js}")
