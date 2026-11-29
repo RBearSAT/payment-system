@@ -14,4 +14,4 @@ reqwest = { workspace = true, features = ["stream"] }
 serde.workspace = true
 tokio.workspace = true
 tracing.workspace = true
-toml = "0.9"
+toml = "1.2"
