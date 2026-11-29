@@ -11,6 +11,7 @@
 //! Accounts at other banks (EXT-) are never offered here: they move money in Funds
 //! Transfer. It talks only to the Payment Broker, never to the database.
 
+mod api;
 mod bills;
 
 use common::{
@@ -65,9 +66,10 @@ static PAGES: InstructionPages = InstructionPages {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    webapp::run(
+    webapp::run_with_api(
         &APP,
         instruction_pages::routes(&PAGES).merge(bills::routes()),
+        api::routes(),
     )
     .await
 }
