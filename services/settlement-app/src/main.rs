@@ -338,51 +338,62 @@ fn keys_in(name: &str) -> Vec<Zeroizing<String>> {
         .unwrap_or_default()
 }
 
-/// `settlement-app keygen --rotate`: new seal and fingerprint keys for each service, with
-/// the current ones (`SEAL_PRIVATE_KEY` and `FINGERPRINT_KEY`, from the environment)
-/// carried as `*_OLD`.
+/// `settlement-app keygen --rotate`: new seal, fingerprint and binding keys for each
+/// service, with the current ones (`SEAL_PRIVATE_KEY`, `FINGERPRINT_KEY` and
+/// `BINDING_KEY`, from the environment) carried as `*_OLD`.
 fn print_rotation_keys() -> anyhow::Result<()> {
-    let old_private = env::var("SEAL_PRIVATE_KEY")
-        .map(Zeroizing::new)
-        .map_err(|_| {
+    let current = |name: &str| {
+        env::var(name).map(Zeroizing::new).map_err(|_| {
             anyhow::anyhow!(
-                "keygen --rotate needs the current SEAL_PRIVATE_KEY and FINGERPRINT_KEY set"
+                "keygen --rotate needs the current SEAL_PRIVATE_KEY, FINGERPRINT_KEY and \
+                 BINDING_KEY set"
             )
-        })?;
-    let old_fingerprint = env::var("FINGERPRINT_KEY")
-        .map(Zeroizing::new)
-        .map_err(|_| {
-            anyhow::anyhow!(
-                "keygen --rotate needs the current SEAL_PRIVATE_KEY and FINGERPRINT_KEY set"
-            )
-        })?;
+        })
+    };
+    let old_private = current("SEAL_PRIVATE_KEY")?;
+    let old_fingerprint = current("FINGERPRINT_KEY")?;
+    let old_binding = current("BINDING_KEY")?;
     // Checked, so a typo doesn't become a rotation no one can finish.
     let old = sealing::OpeningKey::from_base64(&old_private)?;
     let old_fp = sealing::Fingerprinter::from_base64(&old_fingerprint)?;
+    let old_bind = sealing::Binder::from_base64(&old_binding)?;
     let k = sealing::generate_keys();
     let new_fp = sealing::Fingerprinter::from_base64(&k.fingerprint_key)?;
     let new_seal = sealing::OpeningKey::from_base64(&k.seal_private_key)?;
+    let new_bind = sealing::Binder::from_base64(&k.binding_key)?;
     println!(
         "# Key rotation, generated {date}: seal key {old_seal} -> {new_seal_id}, fingerprint\n\
-         # key {old_fp_id} -> {new_fp_id}. Change the settings, then restart the Broker first,\n\
-         # then the Settlement app: it moves every number and fingerprint to the new keys and\n\
-         # its page says when it's done. Then remove every *_OLD line and restart both again.\n\
+         # key {old_fp_id} -> {new_fp_id}, binding key {old_bind_id} -> {new_bind_id}.\n\
+         # Change the settings, then restart the Broker first (at start-up it binds everything\n\
+         # again with the new binding key), then the Settlement app: it moves every number and\n\
+         # fingerprint to the new keys and its page says when it's done. Then remove every\n\
+         # *_OLD line and restart both again.\n\
          \n\
-         # Broker (k8s/broker-keys.env): replace SEAL_PUBLIC_KEY and FINGERPRINT_KEY, add\n\
+         # Broker (k8s/broker-keys.env): replace SEAL_PUBLIC_KEY, FINGERPRINT_KEY and\n\
+         # BINDING_KEY, add\n\
          SEAL_PUBLIC_KEY={public}\n\
          FINGERPRINT_KEY={fp}\n\
          FINGERPRINT_KEY_OLD={old_fp_key}\n\
+         BINDING_KEY={bind}\n\
+         BINDING_KEY_OLD={old_bind_key}\n\
          \n\
-         # Settlement app (k8s/settlement-keys.env): replace SEAL_PRIVATE_KEY, add\n\
+         # Settlement app (k8s/settlement-keys.env): replace SEAL_PRIVATE_KEY and\n\
+         # BINDING_KEY, add\n\
          SEAL_PRIVATE_KEY={private}\n\
          SEAL_PRIVATE_KEY_OLD={old_private_key}\n\
          FINGERPRINT_KEY={fp}\n\
-         FINGERPRINT_KEY_OLD={old_fp_key}",
+         FINGERPRINT_KEY_OLD={old_fp_key}\n\
+         BINDING_KEY={bind}\n\
+         BINDING_KEY_OLD={old_bind_key}",
         date = chrono::Utc::now().format("%Y-%m-%d"),
         old_seal = old.sealing_key().key_id_hex(),
         new_seal_id = new_seal.sealing_key().key_id_hex(),
         old_fp_id = old_fp.key_id(),
         new_fp_id = new_fp.key_id(),
+        old_bind_id = old_bind.key_id_hex(),
+        new_bind_id = new_bind.key_id_hex(),
+        bind = k.binding_key.as_str(),
+        old_bind_key = old_binding.trim(),
         public = k.seal_public_key,
         fp = k.fingerprint_key.as_str(),
         old_fp_key = old_fingerprint.trim(),

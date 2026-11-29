@@ -714,17 +714,19 @@ its amount or an account's routing details at all (column grants), and the datab
 logs every change to those columns itself (`database.change`, columns only), whoever
 makes it.
 
-To change `BINDING_KEY`: make a new one (`keygen` prints one), give both services the new
-one as `BINDING_KEY` and the old as `BINDING_KEY_OLD`, and restart the Broker, then the
-Settlement app. The Broker binds again with the new key everything that checks with the
-old; then remove `BINDING_KEY_OLD` from both.
+To change `BINDING_KEY`: `settlement-app keygen --rotate` makes a new one along with the
+seal and fingerprint keys, and prints it as `BINDING_KEY` with the current one as
+`BINDING_KEY_OLD`, for both services. Restart the Broker, then the Settlement app. At
+start-up the Broker binds again with the new key everything that checks with the old.
+Then remove `BINDING_KEY_OLD` from both and restart them again.
 
 ### Rotating keys
 
-The seal keys and the fingerprint key can be replaced without stopping anything:
+The seal keys, the fingerprint key and the binding key can be replaced without stopping
+anything:
 
 ```bash
-# With the current SEAL_PRIVATE_KEY and FINGERPRINT_KEY in the environment:
+# With the current SEAL_PRIVATE_KEY, FINGERPRINT_KEY and BINDING_KEY in the environment:
 cargo run -p settlement-app -- keygen --rotate
 ```
 
@@ -737,10 +739,14 @@ prints new keys for each service, with the current ones carried as `*_OLD`:
 | `SEAL_PRIVATE_KEY_OLD` | | the old one |
 | `FINGERPRINT_KEY` | new | new (only during a rotation) |
 | `FINGERPRINT_KEY_OLD` | the old one | the old one |
+| `BINDING_KEY` | new | new (the same) |
+| `BINDING_KEY_OLD` | the old one | the old one |
 
 1. Put them in `k8s/broker-keys.env` and `k8s/settlement-keys.env` (Compose: `.env`,
-   where `FINGERPRINT_KEY` and `FINGERPRINT_KEY_OLD` serve both), apply, and restart the
-   **Broker first**, then the Settlement app.
+   where `FINGERPRINT_KEY` and `FINGERPRINT_KEY_OLD` serve both, and so do `BINDING_KEY`
+   and `BINDING_KEY_OLD`), apply, and restart the **Broker first**, then the Settlement
+   app. At start-up the Broker binds every account and instruction again with the new
+   binding key (only those that check with the old).
 2. The Settlement app opens every sealed number with the old key and seals it again with
    the new one, and works out each fingerprint again with the new key. It checks each
    against the old fingerprint, so nothing it writes is a guess. The Broker swaps them all
