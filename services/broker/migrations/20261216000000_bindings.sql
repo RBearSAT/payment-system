@@ -30,7 +30,7 @@ CREATE TABLE binding_backfills (
 -- never their values.
 ALTER TABLE audit_log DROP CONSTRAINT audit_log_via_check;
 ALTER TABLE audit_log ADD CONSTRAINT audit_log_via_check
-    CHECK (via IN ('web apps', 'settlement', 'users app', 'setup', 'database'));
+    CHECK (via IN ('web apps', 'settlement', 'users app', 'setup', 'broker', 'database'));
 
 CREATE FUNCTION audit_protected_change() RETURNS trigger
     LANGUAGE plpgsql AS
