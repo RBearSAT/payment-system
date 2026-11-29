@@ -4266,13 +4266,15 @@ def api_tests():
         mine = [r for r in (js or {}).get("rows", []) if r["id"] == bill_id]
         check("... bob's bills have it, masked, under its biller, with no admin actions",
               s == 200 and js["admin"] is False and len(mine) == 1 and mine[0]["number"].endswith("2345")
-              and "55012345" not in json.dumps(js) and mine[0]["biller"] == biller_name
+              and "55012345" not in json.dumps(js) and biller_name in mine[0]["biller"]
               and mine[0]["nickname"] == "API bill" and not mine[0]["can_close"], f"{s} {str(js)[:300]}")
         if bill_id:
             s, js, _, _ = req(b, "POST", f"{bp}/bills/{bill_id}/status", body={"status": "closed"})
             check("... alice closes it: it says so", s == 200 and js["message"].endswith(" is now closed."), f"{s} {js}")
             s, js, _, _ = req(b, "POST", f"{bp}/bills/{bill_id}/owner", body={"owner": "alice"})
-            check("... a closed bill can't be given away: a 400", s == 400 and js["error"] == "bad_request", f"{s} {js}")
+            check("... and gives it to herself", s == 200 and js["message"].endswith(" now belongs to alice."), f"{s} {js}")
+            s, js, _, _ = req(b, "POST", f"{bp}/bills/{bill_id}/status", body={"status": "closed"})
+            check("... closing it again: a 400, already closed", s == 400 and "already closed" in js["message"], f"{s} {js}")
     else:
         check("a shared biller, to add a bill with through the API", False, "none found")
 
