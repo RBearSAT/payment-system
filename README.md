@@ -688,7 +688,9 @@ Sign-in lives in **Identity** (`services/identity`), at https://bank.localhost/i
   only their SHA-256. A session ends **20 minutes after it was last used**, when its user
   signs out, is disabled or has their password changed, or from their account page ("End"
   or "Sign out everywhere"). Every 30 minutes (and at start-up) a sweep deletes expired
-  and stale rows; one replica at a time sweeps.
+  and stale rows; one replica at a time sweeps. The table is `UNLOGGED` (no WAL), so
+  Postgres empties it after a crash or unclean shutdown: everyone signs in again. A clean
+  restart keeps it.
 - **Back where you were.** A page without a session sends the browser to
   `/identity/sign-in?return=<path>`, and back afterwards. Only paths on this host under
   `RETURN_PREFIXES` (default `/`) are followed. A form sent after the session ended isn't
