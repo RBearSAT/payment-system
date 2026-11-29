@@ -4,11 +4,12 @@
 
 # Base images are pinned by digest, so a rebuild uses exactly the images that were
 # tested. To upgrade: pull the new tag, take its digest
-# (docker image inspect --format '{{index .RepoDigests 0}}' rust:1.97-bookworm) and
-# change it here.
+# (docker image inspect --format '{{index .RepoDigests 0}}' rust:1.100-trixie) and
+# change it here. Dependabot proposes new ones weekly. Both stages are on the same Debian
+# release (13, trixie), so a binary never needs a newer glibc than the one it runs with.
 
 # ---- Build stage: full Rust toolchain ----
-FROM rust:1.100-bookworm@sha256:75d26c23c24cc6ea1cdabf0714a6bff8fd7bf3248716043fd7ae86dac7f41b94 AS build
+FROM rust:1.100-trixie@sha256:e84068000361bf3d4a5ba2b7647f62893528b1eb9f847d7a23b493f5ce8ea254 AS build
 ARG SERVICE
 WORKDIR /src
 COPY . .
@@ -22,7 +23,7 @@ RUN --mount=type=cache,id=paysys-cargo-registry,target=/usr/local/cargo/registry
     && cp "target/release/${SERVICE}" /usr/local/bin/service
 
 # ---- Runtime stage: small image with just the binary ----
-FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 # The services never run as root. /outbox is the Settlement app's outbox and /state the
 # mock correspondent's; a fresh volume mounted on either takes this ownership.
 RUN groupadd --system --gid 10001 app \
