@@ -3,6 +3,7 @@
 // the Bank doesn't know the frontend draws, so a full page load lets the Bank route it.
 import { Route, Routes, useLocation } from "react-router";
 import { useEffect, type JSX } from "react";
+import { Accounts } from "./pages/Accounts";
 import { Activity } from "./pages/Activity";
 import { Connectivity } from "./pages/Connectivity";
 import { Billers } from "./pages/Billers";
@@ -21,6 +22,7 @@ export const PAGES: Record<string, () => JSX.Element> = {
   "/web-check": WebCheck,
   "/money": Overview,
   "/money/activity": Activity,
+  "/accounts": Accounts,
   "/accounts/accounts/:id": Statement,
   "/money/accounts": Funding,
   "/money/bill-payments/bills": Bills,

@@ -1,0 +1,301 @@
+//! Account Management's JSON API for the React frontend's accounts page (under
+//! `/accounts/api`; the statement is in `pages`):
+//!
+//! | Method | Path                      | What                                              |
+//! |--------|---------------------------|---------------------------------------------------|
+//! | GET    | `/accounts?status=`       | The accounts ([`BankAccounts`]), as the page shows them |
+//! | POST   | `/accounts`               | Open one (`{kind, name, account_type, credit_limit, owner}`) → `Done` |
+//! | POST   | `/accounts/{id}/status`   | `{status}`: freeze / unfreeze / close (admins)     |
+//! | POST   | `/accounts/{id}/owner`    | `{owner}`: give it to someone else (admins)        |
+//! | POST   | `/accounts/{id}/deposit`  | `{amount, text}`: a cash deposit (admins)          |
+//! | POST   | `/accounts/{id}/charge`   | `{amount, text}`: a card charge (admins)           |
+//!
+//! The same rules and words as the form pages.
+
+use axum::{
+    Json, Router,
+    extract::{Path, Query, State},
+    routing::{get, post},
+};
+use common::{
+    accounts::{Account, AccountFamily, AccountKind, AccountStatus},
+    bank_identity::CURRENCY,
+    broker::BrokerError,
+    ledger::{CardCharge, CashDeposit},
+    money::{format_amount, parse_amount},
+    webapi::{ApiError, Done},
+    webapp::{AppContext, PageError, capitalize},
+};
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
+
+use crate::pages::{LIST_LIMIT, OpenForm, Row, grouped, parse_filter, parse_kind, refusal};
+
+pub fn routes() -> Router<AppContext> {
+    Router::new()
+        .route("/accounts", get(list).post(create))
+        .route("/accounts/{id}/status", post(change_status))
+        .route("/accounts/{id}/owner", post(change_owner))
+        .route("/accounts/{id}/deposit", post(deposit))
+        .route("/accounts/{id}/charge", post(charge))
+}
+
+/// `GET /accounts/api/accounts`.
+#[derive(Debug, Serialize, TS)]
+#[ts(export)]
+pub struct BankAccounts {
+    /// An admin: everyone's, with owners, and the admin's actions.
+    pub admin: bool,
+    pub filter: Option<String>,
+    /// Newest first, at most `limit`; an admin's grouped by owner.
+    pub rows: Vec<BankRow>,
+    pub limit: i32,
+    /// What every account here is in.
+    pub currency: String,
+}
+
+#[derive(Debug, Serialize, TS)]
+#[ts(export)]
+pub struct BankRow {
+    pub head: Option<AccountOwnerHeading>,
+    pub id: String,
+    pub account_ref: String,
+    pub name: String,
+    pub kind: String,
+    /// "Routing" (a deposit) or "Expires" (a card).
+    pub detail_label: String,
+    pub detail: String,
+    /// Always masked: "XXXXXX0007".
+    pub number: String,
+    /// A card's limit; "" for deposits.
+    pub limit: String,
+    /// What's in it, or owed on it.
+    pub balance: String,
+    /// A deposit with payments out on their way: what it may spend; else "".
+    pub available: String,
+    pub is_card: bool,
+    pub currency: String,
+    pub status: String,
+    pub opened: String,
+    pub owner: String,
+    pub can_freeze: bool,
+    pub can_unfreeze: bool,
+    pub can_close: bool,
+}
+
+#[derive(Debug, Serialize, TS)]
+#[ts(export)]
+pub struct AccountOwnerHeading {
+    pub owner: String,
+    pub count: String,
+    /// "Balance 12,000.00 USD · owed 300.00 USD".
+    pub totals: String,
+}
+
+impl From<Row> for BankRow {
+    fn from(r: Row) -> Self {
+        Self {
+            head: r.head.map(|h| AccountOwnerHeading {
+                owner: h.owner,
+                count: h.count,
+                totals: h.totals,
+            }),
+            id: r.id.to_string(),
+            account_ref: r.account_ref,
+            name: r.name,
+            kind: r.kind,
+            detail_label: r.detail_label.into(),
+            detail: r.detail,
+            number: r.number,
+            limit: r.limit,
+            balance: r.balance,
+            available: r.available,
+            is_card: r.is_card,
+            currency: r.currency,
+            status: r.status.as_str().into(),
+            opened: r.opened,
+            owner: r.owner,
+            can_freeze: r.can_freeze,
+            can_unfreeze: r.can_unfreeze,
+            can_close: r.can_close,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct ListQuery {
+    status: Option<String>,
+}
+
+async fn list(
+    State(ctx): State<AppContext>,
+    Query(q): Query<ListQuery>,
+) -> Result<Json<BankAccounts>, ApiError> {
+    let filter = parse_filter(q.status.as_deref())?;
+    let accounts = ctx
+        .broker
+        .list_accounts(&[AccountFamily::Bank], filter, LIST_LIMIT)
+        .await?;
+    let admin = common::users::acting_is_admin();
+    let rows = grouped(accounts, admin)
+        .into_iter()
+        .map(|(head, a)| {
+            let mut r = Row::from(a);
+            r.head = head;
+            // Only admins freeze or close.
+            if !admin {
+                r.can_freeze = false;
+                r.can_unfreeze = false;
+                r.can_close = false;
+            }
+            BankRow::from(r)
+        })
+        .collect();
+    Ok(Json(BankAccounts {
+        admin,
+        filter: filter.map(|s| s.as_str().into()),
+        rows,
+        limit: LIST_LIMIT as i32,
+        currency: CURRENCY.into(),
+    }))
+}
+
+fn refused(msg: String) -> ApiError {
+    PageError::BadRequest(capitalize(&msg)).into()
+}
+
+fn done(a: &Account, message: String) -> Json<Done> {
+    Json(Done {
+        message,
+        id: a.id.to_string(),
+    })
+}
+
+async fn create(
+    State(ctx): State<AppContext>,
+    Json(form): Json<OpenForm>,
+) -> Result<Json<Done>, ApiError> {
+    let kind = parse_kind(&form.kind)?;
+    let new = form.to_new_account(kind).map_err(refused)?;
+    new.clone().validate().map_err(refused)?;
+    match ctx.broker.create_bank_account(&new).await {
+        Ok(a) => Ok(done(&a, format!("Account {} opened.", a.account_ref))),
+        Err(BrokerError::Rejected(msg)) => Err(refused(msg)),
+        Err(e) => Err(e.into()),
+    }
+}
+
+#[derive(Deserialize)]
+struct StatusChange {
+    status: String,
+}
+
+async fn change_status(
+    State(ctx): State<AppContext>,
+    Path(id): Path<i64>,
+    Json(body): Json<StatusChange>,
+) -> Result<Json<Done>, ApiError> {
+    let next: AccountStatus = body.status.parse().map_err(refused)?;
+    match ctx
+        .broker
+        .change_account_status(AccountFamily::Bank, id, next)
+        .await
+    {
+        Ok(a) => Ok(done(
+            &a,
+            format!("Account {} is now {next}.", a.account_ref),
+        )),
+        Err(BrokerError::Rejected(_)) => {
+            let account = ctx.broker.get_account(AccountFamily::Bank, id).await?;
+            Err(PageError::BadRequest(refusal(&account, next)).into())
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+#[derive(Deserialize)]
+struct OwnerChange {
+    #[serde(default)]
+    owner: String,
+}
+
+async fn change_owner(
+    State(ctx): State<AppContext>,
+    Path(id): Path<i64>,
+    Json(body): Json<OwnerChange>,
+) -> Result<Json<Done>, ApiError> {
+    match ctx
+        .broker
+        .change_account_owner(AccountFamily::Bank, id, body.owner.trim())
+        .await
+    {
+        Ok(a) => Ok(done(
+            &a,
+            format!("Account {} now belongs to {}.", a.account_ref, a.owner),
+        )),
+        Err(BrokerError::Rejected(msg)) => Err(refused(msg)),
+        Err(e) => Err(e.into()),
+    }
+}
+
+#[derive(Deserialize)]
+struct Posting {
+    #[serde(default)]
+    amount: String,
+    /// A deposit's memo, or where a card purchase was made.
+    #[serde(default)]
+    text: String,
+}
+
+/// What a deposit or charge says, from the account as it now is.
+fn posted(result: Result<Account, BrokerError>) -> Result<Json<Done>, ApiError> {
+    match result {
+        Ok(a) => {
+            let message = match a.kind {
+                AccountKind::CreditCard => format!(
+                    "Charge posted: {} {} now owed on {}.",
+                    format_amount(a.owed_minor().unwrap_or(0), &a.currency),
+                    a.currency,
+                    a.account_ref
+                ),
+                _ => format!(
+                    "Deposit posted: {} now holds {} {}.",
+                    a.account_ref,
+                    format_amount(a.balance_minor.unwrap_or(0), &a.currency),
+                    a.currency
+                ),
+            };
+            Ok(done(&a, message))
+        }
+        Err(BrokerError::Rejected(msg)) => Err(refused(msg)),
+        Err(e) => Err(e.into()),
+    }
+}
+
+async fn deposit(
+    State(ctx): State<AppContext>,
+    Path(id): Path<i64>,
+    Json(body): Json<Posting>,
+) -> Result<Json<Done>, ApiError> {
+    let amount_minor =
+        parse_amount(&body.amount, CURRENCY).map_err(|e| refused(format!("amount: {e}")))?;
+    let deposit = CashDeposit {
+        amount_minor,
+        memo: body.text.trim().to_string(),
+    };
+    posted(ctx.broker.cash_deposit(id, &deposit).await)
+}
+
+async fn charge(
+    State(ctx): State<AppContext>,
+    Path(id): Path<i64>,
+    Json(body): Json<Posting>,
+) -> Result<Json<Done>, ApiError> {
+    let amount_minor =
+        parse_amount(&body.amount, CURRENCY).map_err(|e| refused(format!("amount: {e}")))?;
+    let charge = CardCharge {
+        amount_minor,
+        merchant: body.text.trim().to_string(),
+    };
+    posted(ctx.broker.card_charge(id, &charge).await)
+}
