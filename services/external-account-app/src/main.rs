@@ -5,6 +5,7 @@
 //! are in `pages.rs` and `templates/`; the header, connectivity and error pages come
 //! from the shared shell in `common::webapp`.
 
+mod api;
 mod pages;
 
 use common::webapp::{self, AppInfo, NavLink};
@@ -24,5 +25,5 @@ static APP: AppInfo = AppInfo {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    webapp::run(&APP, pages::routes()).await
+    webapp::run_with_api(&APP, pages::routes(), api::routes()).await
 }

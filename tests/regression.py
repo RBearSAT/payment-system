@@ -4210,6 +4210,41 @@ def api_tests():
     s, js, _, _ = req(b, "GET", "/api/home", headers={"cookie": f"__Host-session={bob}"})
     check("... bob (a user): not an admin", s == 200 and js["user"] == "bob" and js["is_admin"] is False, f"{s} {js}")
 
+    # External accounts, as the frontend reads and writes them.
+    ext = "/money/accounts/api/accounts"
+    bob_h = {"cookie": f"__Host-session={bob}"}
+    s, js, _, _ = req(b, "POST", ext, body={"kind": "us_bank", "name": "API Check", "routing_number": "021000021",
+                                            "account_number": "987654321", "account_type": "savings",
+                                            "currency": "USD"}, headers=bob_h)
+    new_id = (js or {}).get("id")
+    check(f"POST {ext} as bob: opened, and it says so",
+          s == 200 and new_id and re.fullmatch(r"Account EXT-\d+ opened\.", js["message"]), f"{s} {js}")
+    s, js, _, _ = req(b, "GET", ext, headers=bob_h)
+    mine = [r for r in (js or {}).get("rows", []) if r["id"] == new_id]
+    check("... bob's list has it, masked (never the number), with no admin actions",
+          s == 200 and js["admin"] is False and len(mine) == 1 and mine[0]["number"].endswith("4321")
+          and "987654321" not in json.dumps(js) and mine[0]["bank_code"] == "021000021"
+          and not (mine[0]["can_freeze"] or mine[0]["can_close"]) and all(r["owner"] == "bob" for r in js["rows"]),
+          f"{s} {str(js)[:300]}")
+    s, js, _, _ = req(b, "POST", ext, body={"kind": "us_bank", "name": "API Check", "routing_number": "021000022",
+                                            "account_number": "987654321", "account_type": "checking",
+                                            "currency": "USD"}, headers=bob_h)
+    check("... a bad routing number: a 400 that says why",
+          s == 400 and js["error"] == "bad_request" and "routing" in js["message"].lower(), f"{s} {js}")
+    s, js, _, _ = req(b, "GET", ext + "?status=frozen")
+    check("as alice (an admin): ?status=frozen, everyone's",
+          s == 200 and js["admin"] is True and js["filter"] == "frozen"
+          and all(r["status"] == "frozen" for r in js["rows"]), f"{s} {str(js)[:200]}")
+    if new_id:
+        s, js, _, _ = req(b, "POST", f"{ext}/{new_id}/status", body={"status": "frozen"})
+        check("... alice freezes bob's: it says so", s == 200 and js["message"].endswith(" is now frozen."), f"{s} {js}")
+        s, js, _, _ = req(b, "POST", f"{ext}/{new_id}/status", body={"status": "frozen"})
+        check("... again: a 400, already frozen", s == 400 and "already frozen" in js["message"], f"{s} {js}")
+        s, js, _, _ = req(b, "POST", f"{ext}/{new_id}/owner", body={"owner": "alice"})
+        check("... and gives it to herself", s == 200 and js["message"].endswith(" now belongs to alice."), f"{s} {js}")
+        s, js, _, _ = req(b, "POST", f"{ext}/{new_id}/status", body={"status": "closed"})
+        check("... and closes it", s == 200 and js["message"].endswith(" is now closed."), f"{s} {js}")
+
     # An account's statement, as the frontend reads it: one with lines, not bob's.
     row = psql("SELECT b.id || ' ' || b.account_ref FROM bank_accounts b WHERE b.kind = 'deposit' "
                "AND b.owner <> 'bob' AND EXISTS (SELECT 1 FROM ledger_lines l WHERE l.account = b.account_ref) "

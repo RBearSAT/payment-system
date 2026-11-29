@@ -5,6 +5,7 @@ import { Route, Routes, useLocation } from "react-router";
 import { useEffect, type JSX } from "react";
 import { Activity } from "./pages/Activity";
 import { Connectivity } from "./pages/Connectivity";
+import { Funding } from "./pages/Funding";
 import { Home } from "./pages/Home";
 import { Overview } from "./pages/Overview";
 import { Statement } from "./pages/Statement";
@@ -19,6 +20,7 @@ export const PAGES: Record<string, () => JSX.Element> = {
   "/money": Overview,
   "/money/activity": Activity,
   "/accounts/accounts/:id": Statement,
+  "/money/accounts": Funding,
   // Every component's: one page, which reads the component from its path.
   "/accounts/connectivity": Connectivity,
   "/money/connectivity": Connectivity,

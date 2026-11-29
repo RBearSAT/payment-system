@@ -90,6 +90,7 @@ pages = [
   "/money",
   "/money/activity",
   "/accounts/accounts/:id",
+  "/money/accounts",
   "/accounts/connectivity",
   "/money/connectivity",
   "/money/transfers/connectivity",

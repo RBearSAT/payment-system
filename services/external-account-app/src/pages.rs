@@ -41,7 +41,7 @@ use common::{
 use serde::Deserialize;
 
 /// How many accounts the list shows (newest first).
-const LIST_LIMIT: i64 = 50;
+pub(crate) const LIST_LIMIT: i64 = 50;
 
 pub fn routes() -> Router<AppContext> {
     Router::new()
@@ -151,26 +151,26 @@ struct FundingPage {
 }
 
 /// One account, formatted for display, with the actions its status allows.
-struct Row {
+pub(crate) struct Row {
     /// Admins: the owner's heading, on their first row.
-    head: Option<OwnerHead>,
-    id: i64,
-    account_ref: String,
-    name: String,
-    kind: String,
+    pub(crate) head: Option<OwnerHead>,
+    pub(crate) id: i64,
+    pub(crate) account_ref: String,
+    pub(crate) name: String,
+    pub(crate) kind: String,
     /// Routing number, sort code or BIC, in full ("" for cards).
-    bank_code: String,
-    bank_code_label: &'static str,
+    pub(crate) bank_code: String,
+    pub(crate) bank_code_label: &'static str,
     /// Always masked, e.g. "XXXXX6789".
-    number: String,
-    currency: String,
-    status: AccountStatus,
-    opened: String,
+    pub(crate) number: String,
+    pub(crate) currency: String,
+    pub(crate) status: AccountStatus,
+    pub(crate) opened: String,
     /// Who it belongs to (shown to admins).
-    owner: String,
-    can_freeze: bool,
-    can_unfreeze: bool,
-    can_close: bool,
+    pub(crate) owner: String,
+    pub(crate) can_freeze: bool,
+    pub(crate) can_unfreeze: bool,
+    pub(crate) can_close: bool,
 }
 
 impl From<Account> for Row {
@@ -241,7 +241,7 @@ fn with_filter(base: String, filter: Option<AccountStatus>) -> String {
     }
 }
 
-fn parse_filter(raw: Option<&str>) -> Result<Option<AccountStatus>, PageError> {
+pub(crate) fn parse_filter(raw: Option<&str>) -> Result<Option<AccountStatus>, PageError> {
     match raw {
         None | Some("") => Ok(None),
         Some(s) => s.parse().map(Some).map_err(PageError::BadRequest),
@@ -257,7 +257,7 @@ enum Done {
 
 /// The rows a person may act on: only admins freeze or close, so a user's page offers
 /// neither.
-fn rows(accounts: Vec<Account>, admin: bool) -> Vec<Row> {
+pub(crate) fn rows(accounts: Vec<Account>, admin: bool) -> Vec<Row> {
     // An admin's: each owner's together, under a heading.
     let grouped = if admin {
         owner_groups::group(accounts, "account")
@@ -407,7 +407,7 @@ async fn list(
 #[derive(Deserialize)]
 pub struct OpenForm {
     #[serde(default)]
-    kind: String,
+    pub(crate) kind: String,
     #[serde(default)]
     name: String,
     #[serde(default)]
@@ -494,7 +494,7 @@ impl OpenForm {
         }
     }
 
-    fn to_new_account(&self, kind: FormKind) -> Result<NewExternalAccount, String> {
+    pub(crate) fn to_new_account(&self, kind: FormKind) -> Result<NewExternalAccount, String> {
         let details = match kind {
             FormKind::UsBank => NewAccountDetails::UsBank {
                 routing_number: self.routing_number.clone(),
@@ -569,7 +569,7 @@ struct StatusForm {
 }
 
 /// Why a status change was refused, in words.
-fn refusal(account: &Account, next: AccountStatus) -> Notice {
+pub(crate) fn refusal(account: &Account, next: AccountStatus) -> Notice {
     Notice::error(if account.status == next {
         format!(
             "Account {} is already {}.",
