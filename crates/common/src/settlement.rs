@@ -152,6 +152,9 @@ pub struct Batch {
     /// The outbox of the app that claimed it, if it named one.
     #[serde(default)]
     pub outbox: Option<String>,
+    /// Finished by an admin, for an outbox that was gone (no file details then).
+    #[serde(default)]
+    pub by_hand: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -183,6 +186,35 @@ pub struct BatchReleased {
     /// The caller's outbox, as for [`BatchWritten`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outbox: Option<String>,
+}
+
+/// How long a batch must have been claimed before an admin may finish it by hand: far
+/// longer than writing and sending a file takes, so its outbox isn't still at work.
+pub const FINISH_BY_HAND_AFTER_MINUTES: i64 = 10;
+
+/// Body of `POST /settlement/batches/{id}/finish`: an admin finishes, by hand, a batch
+/// claimed by another outbox (one that's gone, so nothing else can).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BatchFinish {
+    pub action: FinishAction,
+    /// The outbox it was claimed by: it must still be, so nothing changed meanwhile.
+    pub claimed_by: String,
+    /// Why, in the admin's words (required).
+    pub reason: String,
+    /// Written, abroad: the file the correspondent has, and its id there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correspondent_file_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FinishAction {
+    /// Nothing was sent: its instructions go back to pending.
+    Release,
+    /// It was sent: the bank's answers are recorded as for any written batch.
+    Written,
 }
 
 /// `GET /settlement/batches/{id}`: one batch and what's in it.

@@ -257,6 +257,7 @@ mod tests {
             error: None,
             correspondent_file_id: None,
             outbox: Some(outbox.into()),
+            by_hand: false,
             created_at: now - chrono::TimeDelta::minutes(minutes),
             updated_at: now - chrono::TimeDelta::minutes(minutes),
         };

@@ -7,6 +7,7 @@
 //! | POST   | `/files`                | `{rail}`: write that rail's file → [`FileWritten`]     |
 //! | POST   | `/results/{id}`         | `{status}`: `completed` or `failed` → `Done`           |
 //! | GET    | `/batches/{id}`         | One batch and its entries, masked ([`SettlementBatch`]) |
+//! | POST   | `/batches/{id}/finish`  | `{action, reason, confirmed}`: finish another outbox's batch by hand (`finish.rs`) → `Done` |
 //!
 //! The same steps and words as the pages (see [`crate::pages`]). File contents and
 //! account numbers are never sent: names, counts, totals, hashes and masked accounts.
@@ -27,12 +28,20 @@ use common::{
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+use common::settlement::FinishAction;
+
+use crate::finish;
 use crate::pages::{
     self, AwaitingRow, BatchRow, EntryRow, NostroRow, NostroView, RailCard, Settlement,
 };
 
 pub fn routes(settlement: Arc<Settlement>) -> Router<AppContext> {
-    let (s1, s2, s3) = (settlement.clone(), settlement.clone(), settlement.clone());
+    let (s1, s2, s3, s4) = (
+        settlement.clone(),
+        settlement.clone(),
+        settlement.clone(),
+        settlement.clone(),
+    );
     Router::new()
         .route("/overview", get(move || overview(s1.clone())))
         .route("/files", post(move |Json(f)| write_file(s2.clone(), f)))
@@ -40,9 +49,10 @@ pub fn routes(settlement: Arc<Settlement>) -> Router<AppContext> {
             "/results/{id}",
             post(move |Path(id), Json(f)| record_result(s3.clone(), id, f)),
         )
+        .route("/batches/{id}", get(move |Path(id)| batch(s4.clone(), id)))
         .route(
-            "/batches/{id}",
-            get(move |Path(id)| batch(settlement.clone(), id)),
+            "/batches/{id}/finish",
+            post(move |Path(id), Json(f)| finish_by_hand(settlement.clone(), id, f)),
         )
 }
 
@@ -164,6 +174,8 @@ pub struct SettlementBatch {
     /// abroad, where the correspondent reports).
     pub can_record: bool,
     pub abroad: bool,
+    /// Claimed by another outbox: what an admin may do to finish it by hand.
+    pub finish: Option<FinishOptions>,
 }
 
 #[derive(Debug, Serialize, TS)]
@@ -339,6 +351,9 @@ async fn batch(s: Arc<Settlement>, id: i64) -> Result<Json<SettlementBatch>, Api
         Err(BrokerError::NotFound) => return Err(PageError::NotFound.into()),
         Err(e) => return Err(e.into()),
     };
+    let finish = finish::options_for(&s, &detail.batch)
+        .await
+        .map(FinishOptions::from);
     let v = pages::batch_view(detail);
     Ok(Json(SettlementBatch {
         batch: v.batch.into(),
@@ -346,5 +361,78 @@ async fn batch(s: Arc<Settlement>, id: i64) -> Result<Json<SettlementBatch>, Api
         entries: v.entries.into_iter().map(BatchEntry::from).collect(),
         can_record: v.can_record,
         abroad: v.abroad,
+        finish,
+    }))
+}
+
+/// Another outbox's batch, which an admin may finish by hand (see `finish.rs`).
+#[derive(Debug, Serialize, TS)]
+#[ts(export)]
+pub struct FinishOptions {
+    pub claimed_by: String,
+    pub can_release: bool,
+    pub can_write: bool,
+    /// ACH, checks: the admin must confirm they checked whether the file was sent.
+    pub needs_confirm: bool,
+    /// Abroad: the file the correspondent has for it ("" if none).
+    pub found_file: String,
+    pub note: String,
+}
+
+impl From<finish::Options> for FinishOptions {
+    fn from(o: finish::Options) -> Self {
+        Self {
+            claimed_by: o.claimed_by,
+            can_release: o.release,
+            can_write: o.written,
+            needs_confirm: o.needs_confirm,
+            found_file: o.found.map(|f| f.file_name).unwrap_or_default(),
+            note: o.note,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct FinishForm {
+    /// "release" or "written".
+    action: String,
+    reason: String,
+    #[serde(default)]
+    confirmed: bool,
+}
+
+async fn finish_by_hand(
+    s: Arc<Settlement>,
+    id: i64,
+    form: FinishForm,
+) -> Result<Json<Done>, ApiError> {
+    let action = match form.action.as_str() {
+        "release" => FinishAction::Release,
+        "written" => FinishAction::Written,
+        _ => return Err(PageError::BadRequest("action must be release or written".into()).into()),
+    };
+    let detail = match s.client.batch(id).await {
+        Ok(d) => d,
+        Err(BrokerError::NotFound) => return Err(PageError::NotFound.into()),
+        Err(e) => return Err(e.into()),
+    };
+    // Worked out again (the correspondent asked again), not taken from the page.
+    let Some(options) = finish::options_for(&s, &detail.batch).await else {
+        return Err(PageError::BadRequest(format!(
+            "Batch #{id} isn't one to finish by hand: it isn't claimed by another outbox."
+        ))
+        .into());
+    };
+    let body = finish::request(&options, action, &form.reason, form.confirmed)
+        .map_err(PageError::BadRequest)?;
+    let batch = s.client.finish(id, &body).await?;
+    Ok(Json(Done {
+        message: match action {
+            FinishAction::Release => {
+                format!("Batch #{id} released by hand: its instructions are pending again.")
+            }
+            FinishAction::Written => format!("Batch #{id} marked written by hand."),
+        },
+        id: batch.id.to_string(),
     }))
 }
