@@ -11,3 +11,6 @@ k8s/correspondent-keys.env
 certs/
 k8s/certs/
 __pycache__/
+
+# Reports from scripts/scan-images.sh
+/trivy-reports/

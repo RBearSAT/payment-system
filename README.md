@@ -1024,6 +1024,11 @@ from anywhere.
 - **Weekly, CI scans** those base stages with Trivy (`.github/workflows/images.yml`). It
   fails on a HIGH or CRITICAL finding that has a fix, and reports Postgres's findings
   without failing. A red scan means rebuild and redeploy.
+- **Any time, locally:** `scripts/scan-images.sh` (from WSL or any Linux shell) scans the
+  images the cluster actually runs (`paysys-*:latest`) and the pinned Postgres, with the
+  same Trivy as CI. It prints a summary and saves reports under `./trivy-reports/`.
+  `--all` includes unfixed findings, `--severity` changes the levels, and naming images
+  scans just those (`--help` for the rest). It exits 1 if one of our images has findings.
 - **Redeploy at least monthly**, and soon after a red scan: merging changes nothing on
   the cluster until the images are rebuilt and the pods restarted.
 - **Debian's next release** (14, "forky", expected around 2027): move within about a year.
