@@ -97,6 +97,8 @@ pages = [
   "/money/bill-payments",
   "/money/bill-payments/bills",
   "/money/bill-payments/billers",
+  "/money/settlement",
+  "/money/settlement/batches/:id",
   "/identity/account",
   "/identity/users",
   "/accounts/connectivity",

@@ -495,6 +495,9 @@ old_prefixes = ["/money/payments"]
             assert!(f.drawn_by_web("/money/transfers"));
             assert!(f.drawn_by_web("/money/bill-payments"));
             assert!(f.drawn_by_web("/identity/account"));
+            assert!(f.drawn_by_web("/money/settlement"));
+            assert!(f.drawn_by_web("/money/settlement/batches/7"));
+            assert!(!f.drawn_by_web("/money/settlement/files"));
             assert!(f.drawn_by_web("/identity/users"));
             assert!(!f.drawn_by_web("/identity/users/3"));
             assert!(!f.drawn_by_web("/identity/sign-in"));

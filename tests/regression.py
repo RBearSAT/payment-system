@@ -3258,6 +3258,55 @@ def access_tests(R):
     s, _, page, _ = req(P["settlement"], "POST", f"/results/{a['id']}", form={"status": "failed"})
     check("recording it again shows why it can't change", s == 200 and "already completed" in page, page[-300:])
 
+    # The same through Settlement's JSON API, as the frontend uses it (admins only).
+    s, js, _, loc = req(P["settlement"], "GET", "/api/overview", anon=True)
+    check("Settlement's API without a session: 401 sign_in", s == 401 and not loc and (js or {}).get("error") == "sign_in",
+          f"{s} {loc} {js}")
+    s, js, _, _ = req(P["settlement"], "GET", "/api/overview", headers={"authorization": BOB_AUTH})
+    check("... as bob (a user): 403 admins_only", s == 403 and (js or {}).get("error") == "admins_only", f"{s} {js}")
+    s, a2, _, _ = instr("payment", 444, "USD", R["Jane Doe"], R["Acme Supplies"], "bank-result-api")
+    s, js, _, _ = req(P["settlement"], "GET", "/api/overview")
+    ach = next((r for r in (js or {}).get("rails", []) if r["rail"] == "ach"), {})
+    check("the overview: each rail with its pending count, the outbox, not kept",
+          s == 200 and ach.get("pending", 0) >= 1 and ach.get("label") == "ACH" and js["outbox"]
+          and LAST_HEADERS.get("cache-control") == "no-store", f"{s} {ach}")
+    s, js, _, _ = req(P["settlement"], "POST", "/api/files", form={"rail": "ach"})
+    check("... writing a file with a form post: 415", s == 415 and js["error"] == "json_only", f"{s} {js}")
+    s, js, _, _ = req(P["settlement"], "POST", "/api/files", body={"rail": "nowhere"})
+    check("... a rail that isn't one: 400", s == 400 and js["error"] == "bad_request", f"{s} {js}")
+    s, js, _, _ = req(P["settlement"], "POST", "/api/files", body={"rail": "ach"})
+    api_batch = (js or {}).get("batch_id")
+    check("... the ACH file written, in the page's words",
+          s == 200 and js["is_error"] is False and api_batch and js["message"].startswith(f"Batch #{api_batch}: ")
+          and "written with" in js["message"], f"{s} {js}")
+    s, js, _, _ = req(P["settlement"], "POST", "/api/files", body={"rail": "ach"})
+    check("... again: nothing to send", s == 200 and js["message"].startswith("Nothing to send on ACH")
+          and js["batch_id"] is None, f"{s} {js}")
+    s, js, _, _ = req(P["settlement"], "GET", "/api/overview")
+    aw = next((x for x in (js or {}).get("awaiting", []) if x["id"] == str(a2["id"])), {})
+    bt = next((x for x in (js or {}).get("batches", []) if x["id"] == api_batch), {})
+    check("... it awaits the bank, its file written; the batch has a name and hash",
+          aw.get("file_written") is True and aw.get("from_correspondent") is False and aw.get("batch_id") == api_batch
+          and bt.get("status") == "written" and bt.get("file_name") and len(bt.get("sha", "")) == 64, f"{aw} {bt}")
+    s, js, _, _ = req(P["settlement"], "GET", f"/api/batches/{api_batch}")
+    e = next((x for x in (js or {}).get("entries", []) if x["id"] == str(a2["id"])), {})
+    check("the batch: its entry masked, awaiting, with Complete / Fail allowed",
+          s == 200 and js["can_record"] is True and js["abroad"] is False and e.get("awaiting") is True
+          and e.get("status") == "submitted" and "444" in e.get("amount", ""), f"{s} {js}")
+    s, js, _, _ = req(P["settlement"], "GET", "/api/batches/999999")
+    check("... no such batch: 404 not_found", s == 404 and js["error"] == "not_found", f"{s} {js}")
+    s, js, _, _ = req(P["settlement"], "POST", f"/api/results/{a2['id']}", body={"status": "cancelled"})
+    check("a bank result can't be 'cancelled' (400)", s == 400, f"{s} {js}")
+    s, js, _, _ = req(P["settlement"], "POST", f"/api/results/{a2['id']}", body={"status": "completed"},
+                      headers={"sec-fetch-site": "cross-site", "authorization": WEB_AUTH})
+    check("... a cross-site one is refused (403)", s == 403, f"{s} {js}")
+    s, js, _, _ = req(P["settlement"], "POST", f"/api/results/{a2['id']}", body={"status": "completed"})
+    check("... recorded Complete", s == 200 and js["message"] == f"Instruction #{a2['id']} recorded as completed.",
+          f"{s} {js}")
+    check("... it's completed", broker("GET", f"/v1/transactions/{a2['id']}")[1]["status"] == "completed")
+    s, js, _, _ = req(P["settlement"], "POST", f"/api/results/{a2['id']}", body={"status": "failed"})
+    check("... again: a 400 that says why", s == 400 and "already completed" in js["message"].lower(), f"{s} {js}")
+
 
 def tls_tests():
     start("TLS")

@@ -13,6 +13,7 @@
 //! `settlement-app keygen` prints a fresh set of keys for the Broker and this app, and
 //! `settlement-app certgen <dir>` writes the TLS certificates (see `certgen.rs`).
 
+mod api;
 mod certgen;
 mod client;
 mod correspondent;
@@ -217,7 +218,12 @@ async fn main() -> anyhow::Result<()> {
             }
         }
     });
-    webapp::run(&APP, pages::routes(settlement)).await
+    webapp::run_with_api(
+        &APP,
+        pages::routes(settlement.clone()),
+        api::routes(settlement),
+    )
+    .await
 }
 
 /// Delete the outbox's expired files, logging each one; a failure is logged and retried

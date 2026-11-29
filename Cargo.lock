@@ -2244,6 +2244,7 @@ dependencies = [
  "sha2",
  "tokio",
  "tracing",
+ "ts-rs",
  "zeroize",
 ]
 
