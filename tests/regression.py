@@ -5402,6 +5402,29 @@ def main():
     CERTS = os.path.join(WORK, "certs")
     certgen(CERTS)
     certgen(os.path.join(WORK, "other-certs"))  # a second CA, which must not be trusted
+    # The CA's key is kept: the Broker's and the Ingress's certificates are issued again
+    # from it before anything starts, so every test after this runs on renewed ones.
+    renew = lambda folder, *names: subprocess.run(
+        [os.path.join(BIN, "settlement-app" + EXE), "certgen", "renew", folder, *names],
+        capture_output=True, text=True)
+    ca_before = open(os.path.join(CERTS, "ca.crt"), encoding="utf-8").read()
+    broker_before = open(os.path.join(CERTS, "broker.crt"), encoding="utf-8").read()
+    out = renew(CERTS, "broker", "web")
+    check("certgen keeps the CA's key, and `certgen renew` issues certificates again from it",
+          os.path.exists(os.path.join(CERTS, "ca.key")) and out.returncode == 0
+          and open(os.path.join(CERTS, "broker.crt"), encoding="utf-8").read() != broker_before
+          and open(os.path.join(CERTS, "ca.crt"), encoding="utf-8").read() == ca_before, out.stderr[-200:])
+    out = renew(CERTS, "nope")
+    check("... a name it doesn't know is refused", out.returncode != 0 and "no certificate called nope" in out.stderr)
+    other = os.path.join(WORK, "other-certs")
+    shutil.copy(os.path.join(CERTS, "ca.key"), os.path.join(other, "ca.key"))
+    out = renew(other)
+    check("... and so is a ca.key that isn't ca.crt's", out.returncode != 0 and "isn't the key of" in out.stderr,
+          out.stderr[-200:])
+    os.remove(os.path.join(other, "ca.key"))
+    out = renew(other)
+    check("... and a folder from an older certgen (no ca.key)", out.returncode != 0 and "older certgen" in out.stderr,
+          out.stderr[-200:])
     ca_url = urllib.parse.quote(os.path.join(CERTS, "ca.crt").replace(os.sep, "/"), safe="/:")
     ADMIN_URL = (f"postgres://payments:regress@localhost:{DB_PORT}/payments"
                  f"?sslmode=verify-full&sslrootcert={ca_url}")
