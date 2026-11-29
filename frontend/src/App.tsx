@@ -5,6 +5,7 @@ import { Route, Routes, useLocation } from "react-router";
 import { useEffect, type JSX } from "react";
 import { Activity } from "./pages/Activity";
 import { Connectivity } from "./pages/Connectivity";
+import { Home } from "./pages/Home";
 import { Overview } from "./pages/Overview";
 import { Statement } from "./pages/Statement";
 import { WebCheck } from "./pages/WebCheck";
@@ -13,6 +14,7 @@ import { WebCheck } from "./pages/WebCheck";
  * [web] pages must be here (the Bank's tests check, in functions.rs): otherwise the Bank would send the
  * browser here, and ToTheBank back, for good. */
 export const PAGES: Record<string, () => JSX.Element> = {
+  "/": Home,
   "/web-check": WebCheck,
   "/money": Overview,
   "/money/activity": Activity,

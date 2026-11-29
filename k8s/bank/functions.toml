@@ -85,6 +85,7 @@ old_hosts = ["settlement.localhost"]
 [web]
 url = "https://frontend:8443"
 pages = [
+  "/",
   "/web-check",
   "/money",
   "/money/activity",

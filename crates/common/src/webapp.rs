@@ -79,7 +79,8 @@ pub struct HomeSummary {
     pub lines: Vec<HomeLine>,
 }
 
-#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize, ts_rs::TS)]
+#[ts(export)]
 pub struct HomeLine {
     pub label: String,
     pub value: String,

@@ -220,6 +220,32 @@ pub struct DatabaseHop {
     pub error: Option<String>,
 }
 
+/// The Bank's `GET /api/home`: its home page, one card per function the person may use,
+/// each with its health and headline numbers.
+#[derive(Debug, Serialize, TS)]
+#[ts(export)]
+pub struct Home {
+    pub user: String,
+    pub is_admin: bool,
+    pub cards: Vec<HomeCard>,
+}
+
+#[derive(Debug, Serialize, TS)]
+#[ts(export)]
+pub struct HomeCard {
+    pub name: String,
+    /// Its theme: `theme-{slug}`.
+    pub slug: String,
+    pub href: String,
+    pub description: String,
+    pub up: bool,
+    /// "Up · 3 ms" or "Not responding".
+    pub health: String,
+    /// Its headline numbers (none when it's down or has none).
+    pub lines: Vec<crate::webapp::HomeLine>,
+    pub links: Vec<HeaderLink>,
+}
+
 /// The Bank's `GET /api/shell`: who is signed in, and the functions they may use (the
 /// home page's cards).
 #[derive(Debug, Serialize, TS)]
