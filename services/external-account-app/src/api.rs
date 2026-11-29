@@ -7,8 +7,7 @@
 //! | POST   | `/accounts/{id}/status`  | `{status}`: freeze / unfreeze / close (admins)      |
 //! | POST   | `/accounts/{id}/owner`   | `{owner}`: give it to someone else (admins)         |
 //!
-//! The same rules as the form pages, and the same words when something's refused (a 400
-//! `bad_request` whose message says why). The account number or IBAN goes in and is
+//! A refusal is a 400 `bad_request` whose message says why. The account number or IBAN goes in and is
 //! never sent back: the list only has masked numbers.
 
 use axum::{

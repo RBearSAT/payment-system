@@ -27,7 +27,6 @@ publish = false
 common = { path = "crates/common" }
 sealing = { path = "crates/sealing" }
 anyhow = "1"
-askama = "0.14"
 axum = "0.8"
 chrono = { version = "0.4", features = ["serde"] }
 # TLS everywhere uses rustls with the ring backend (no C toolchain needed for aws-lc).

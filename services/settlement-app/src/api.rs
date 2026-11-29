@@ -297,7 +297,7 @@ struct FileForm {
 async fn write_file(s: Arc<Settlement>, form: FileForm) -> Result<Json<FileWritten>, ApiError> {
     let rail: Rail = form.rail.parse().map_err(PageError::BadRequest)?;
     let written = pages::write_step(&s, rail).await?;
-    // Said from the batch as the Broker now has it, as the page does after its redirect.
+    // Said from the batch as the Broker now has it.
     let batches = s.client.overview().await?.batches;
     let notice = pages::query_notice(&written.as_query(), &batches);
     let (message, is_error) = match notice {

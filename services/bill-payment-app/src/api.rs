@@ -10,7 +10,7 @@
 //! | GET    | `/billers?q=`           | Search the directory ([`BillerHit`]s; a 400 says why, too short say) |
 //! | GET    | `/billers/{id}`         | One biller, to add a bill with                       |
 //!
-//! The same rules and words as the form pages. The customer number goes in and is never
+//! The customer number goes in and is never
 //! sent back: bills only have masked numbers.
 
 use axum::{

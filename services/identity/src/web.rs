@@ -1,26 +1,24 @@
-//! Identity's pages, all under `/identity`:
+//! Identity's pages and the steps behind its API, all under `/identity`:
 //!
 //! | Path | Who | What |
 //! |---|---|---|
 //! | `GET/POST /identity/sign-in` | anyone | the sign-in form; `?return=` says where to go after |
 //! | `POST /identity/sign-out` | anyone | end this browser's session |
-//! | `GET /identity/account` | signed in | who you are, your sessions, change your password |
-//! | `GET /identity/users` | admins | add people, change roles, disable, set passwords |
+//! | `/identity/api/…` | signed in | Your account, and the admins' Users ([`crate::api`]) |
 //!
-//! Only Identity sets or clears the session cookie. A page that needs a session and
-//! doesn't have one redirects to sign-in, which brings the browser back afterwards. A form
-//! sent after the session expired isn't carried out: the browser comes back to the form's
-//! page with a notice instead. Forms sent from another site are refused (403).
+//! Sign-in is the one page drawn here (the React frontend draws Your account and Users,
+//! from the API); its HTML is written out in [`sign_in_html`], every value escaped. Only
+//! Identity sets or clears the session cookie. Forms sent from another site are refused
+//! (403).
 
 use std::net::IpAddr;
 
-use askama::Template;
 use axum::{
     Extension, Form, Router,
-    extract::{Path, Query, Request, State},
+    extract::{Query, Request, State},
     http::{
         HeaderMap, HeaderValue, Method, StatusCode,
-        header::{CACHE_CONTROL, CONTENT_TYPE, LOCATION, SET_COOKIE, USER_AGENT},
+        header::{LOCATION, SET_COOKIE, USER_AGENT},
     },
     middleware::{self, Next},
     response::{Html, IntoResponse, Redirect, Response},
@@ -28,9 +26,9 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use common::{
-    session::{cookie_token, sign_in_redirect},
+    session::cookie_token,
     throttle::Throttle,
-    users::{MAX_PASSWORD_LEN, MIN_PASSWORD_LEN, Role, valid_name},
+    users::{MAX_PASSWORD_LEN, Role, valid_name},
     webapp::{client_address, is_cross_origin},
 };
 use serde::Deserialize;
@@ -44,7 +42,6 @@ use crate::{
     users::{self, Change, Refused},
 };
 
-const STYLE: &str = include_str!("../../../crates/common/static/style.css");
 const HOME: &str = "/identity/account";
 /// Where sign-in goes when it wasn't told where (or was told somewhere it won't go).
 const ELSEWHERE: &str = "/";
@@ -53,31 +50,10 @@ const SIGN_IN: &str = "/identity/sign-in";
 static THROTTLE: LazyLock<Throttle> = LazyLock::new(Throttle::default);
 
 pub fn routes(state: AppState) -> Router<AppState> {
-    let signed_in = Router::new()
-        .route("/identity", get(|| async { Redirect::to(HOME) }))
-        .route("/identity/account", get(account_page))
-        .route("/identity/account/password", post(change_password))
-        .route("/identity/account/sessions/{id}/end", post(end_session))
-        .route(
-            "/identity/account/sign-out-everywhere",
-            post(sign_out_everywhere),
-        )
-        .merge(
-            Router::new()
-                .route("/identity/users", get(users_page).post(add_user))
-                .route("/identity/users/{id}", post(change_user))
-                .route("/identity/users/{id}/password", post(reset_password))
-                .route_layer(middleware::from_fn(admins_only)),
-        )
-        .route_layer(middleware::from_fn_with_state(
-            state.clone(),
-            require_session,
-        ));
     Router::new()
+        .route("/identity", get(|| async { Redirect::to(HOME) }))
         .route("/identity/sign-in", get(sign_in_page).post(sign_in))
         .route("/identity/sign-out", post(sign_out))
-        .route("/identity/static/style.css", get(stylesheet))
-        .merge(signed_in)
         .nest("/identity/api", crate::api::routes(state.clone()))
         .fallback(|| async { PageError::NotFound })
         .layer(middleware::from_fn(same_origin_forms))
@@ -137,48 +113,6 @@ pub fn safe_return(wanted: Option<&str>, prefixes: &[String]) -> String {
 #[derive(Clone)]
 pub(crate) struct Me(pub(crate) Session);
 
-async fn require_session(State(s): State<AppState>, mut request: Request, next: Next) -> Response {
-    let found = match cookie_token(request.headers()) {
-        Some(token) => sessions::find(&s.db, &token).await,
-        None => Ok(None),
-    };
-    match found {
-        Ok(Some(session)) => {
-            let span = tracing::info_span!("signed_in", user = %session.user);
-            request.extensions_mut().insert(Me(session));
-            use tracing::Instrument;
-            next.run(request).instrument(span).await
-        }
-        Ok(None) => {
-            // A form sent without a session isn't carried out: go back to the page it was
-            // on (its first two path segments), once signed in again.
-            let path = request.uri().path();
-            if request.method() == Method::GET {
-                let back = request.uri().path_and_query().map_or(path, |p| p.as_str());
-                sign_in_redirect(back, false)
-            } else {
-                let page = path.split('/').take(3).collect::<Vec<_>>().join("/");
-                sign_in_redirect(&page, true)
-            }
-        }
-        Err(e) => {
-            tracing::error!("can't check the session: {e}");
-            PageError::Unavailable.into_response()
-        }
-    }
-}
-
-async fn admins_only(request: Request, next: Next) -> Response {
-    match request.extensions().get::<Me>() {
-        Some(Me(s)) if s.role == Role::Admin => next.run(request).await,
-        Some(Me(s)) => {
-            tracing::warn!(user = %s.user, "refused: only admins may manage users");
-            PageError::AdminsOnly.into_response()
-        }
-        None => PageError::Forbidden.into_response(),
-    }
-}
-
 /// Refuse anything but GET / HEAD that a browser says came from another site.
 async fn same_origin_forms(request: Request, next: Next) -> Response {
     let safe = matches!(
@@ -193,13 +127,6 @@ async fn same_origin_forms(request: Request, next: Next) -> Response {
 }
 
 // ---- Errors ----
-
-#[derive(Template)]
-#[template(path = "error.html")]
-struct ErrorPage<'a> {
-    title: &'a str,
-    message: &'a str,
-}
 
 #[derive(Debug)]
 pub(crate) enum PageError {
@@ -235,9 +162,14 @@ impl IntoResponse for PageError {
                 "That didn't work. It has been logged.",
             ),
         };
-        let body = ErrorPage { title, message }
-            .render()
-            .unwrap_or_else(|_| message.to_string());
+        let body = common::html::error_page(
+            status.as_u16(),
+            title,
+            message,
+            "users",
+            Some("Identity"),
+            ("/identity/account", "your account"),
+        );
         (status, Html(body)).into_response()
     }
 }
@@ -247,23 +179,6 @@ impl From<sqlx::Error> for PageError {
         tracing::error!("database: {e}");
         Self::Unavailable
     }
-}
-
-fn render(page: impl Template) -> Result<Html<String>, PageError> {
-    page.render().map(Html).map_err(|e| {
-        tracing::error!("template error: {e}");
-        PageError::Internal
-    })
-}
-
-async fn stylesheet() -> impl IntoResponse {
-    (
-        [
-            (CONTENT_TYPE, "text/css; charset=utf-8"),
-            (CACHE_CONTROL, "max-age=300"),
-        ],
-        STYLE,
-    )
 }
 
 /// A one-line message at the top of a page.
@@ -302,12 +217,44 @@ pub(crate) fn utc(t: DateTime<Utc>) -> String {
 
 // ---- Sign-in and sign-out ----
 
-#[derive(Template)]
-#[template(path = "sign_in.html")]
-struct SignInPage {
-    back_to: String,
-    name: String,
-    notice: Option<Notice>,
+/// The sign-in page: the only page Identity draws itself (see [`common::html`]).
+fn sign_in_html(back_to: &str, name: &str, notice: Option<Notice>) -> Html<String> {
+    use common::html::escape;
+    let notice = notice
+        .map(|n| {
+            format!(
+                r#"<p class="notice{}" role="status">{}</p>"#,
+                if n.is_error { " error" } else { "" },
+                escape(&n.text)
+            )
+        })
+        .unwrap_or_default();
+    let content = format!(
+        r#"<h1>Sign in</h1>
+<p class="muted">Sign in once for every part of the Bank. You stay signed in until you sign out, or for 20 minutes after you last use it.</p>
+{notice}
+<section class="card">
+  <form method="post" action="/identity/sign-in" class="form-grid">
+    <input type="hidden" name="return" value="{back_to}">
+    <label>Name
+      <input name="name" value="{name}" maxlength="64" required autocomplete="username" autofocus>
+    </label>
+    <label>Password
+      <input type="password" name="password" maxlength="256" required autocomplete="current-password">
+    </label>
+    <div class="wide"><button type="submit">Sign in</button></div>
+  </form>
+</section>"#,
+        back_to = escape(back_to),
+        name = escape(name),
+    );
+    Html(common::html::page(
+        "Sign in",
+        "users",
+        Some("Identity"),
+        "",
+        &content,
+    ))
 }
 
 #[derive(Deserialize)]
@@ -339,12 +286,7 @@ async fn sign_in_page(
     } else {
         None
     };
-    Ok(render(SignInPage {
-        back_to,
-        name: String::new(),
-        notice,
-    })?
-    .into_response())
+    Ok(sign_in_html(&back_to, "", notice).into_response())
 }
 
 #[derive(Deserialize)]
@@ -364,11 +306,7 @@ async fn sign_in(
     let password = Zeroizing::new(form.password);
     let back_to = safe_return(Some(&form.back_to), &s.return_prefixes);
     let again = |status: StatusCode, text: &str, name: &str| -> Result<Response, PageError> {
-        let page = render(SignInPage {
-            back_to: back_to.clone(),
-            name: name.to_string(),
-            notice: Some(Notice::error(text)),
-        })?;
+        let page = sign_in_html(&back_to, name, Some(Notice::error(text)));
         Ok((status, page).into_response())
     };
     let wrong = "That name and password don't match an active user.";
@@ -453,18 +391,6 @@ async fn sign_out(State(s): State<AppState>, headers: HeaderMap) -> Result<Respo
 
 // ---- Your account ----
 
-#[derive(Template)]
-#[template(path = "account.html")]
-struct AccountPage {
-    me: String,
-    role: Role,
-    is_admin: bool,
-    expires: String,
-    sessions: Vec<SessionRow>,
-    notice: Option<Notice>,
-    min_len: usize,
-}
-
 pub(crate) struct SessionRow {
     pub(crate) id: i64,
     pub(crate) current: bool,
@@ -493,41 +419,6 @@ pub(crate) async fn session_rows(s: &AppState, me: &Session) -> Result<Vec<Sessi
             browser: l.user_agent.unwrap_or_else(|| "unknown".into()),
         })
         .collect())
-}
-
-#[derive(Deserialize)]
-struct Done {
-    done: Option<String>,
-}
-
-async fn account_view(
-    s: &AppState,
-    me: &Session,
-    notice: Option<Notice>,
-) -> Result<Html<String>, PageError> {
-    let rows = session_rows(s, me).await?;
-    render(AccountPage {
-        me: me.user.clone(),
-        role: me.role,
-        is_admin: me.role == Role::Admin,
-        expires: utc(me.expires_at),
-        sessions: rows,
-        notice,
-        min_len: MIN_PASSWORD_LEN,
-    })
-}
-
-async fn account_page(
-    State(s): State<AppState>,
-    Extension(Me(me)): Extension<Me>,
-    Query(q): Query<Done>,
-) -> Result<Html<String>, PageError> {
-    let notice = match q.done.as_deref() {
-        Some("password") => Some(Notice::info(PASSWORD_CHANGED)),
-        Some("ended") => Some(Notice::info(SESSION_ENDED)),
-        _ => None,
-    };
-    account_view(&s, &me, notice).await
 }
 
 #[derive(Deserialize)]
@@ -591,49 +482,6 @@ pub(crate) async fn end_everywhere(s: &AppState, me: &Session) -> Result<(), Pag
     Ok(())
 }
 
-async fn change_password(
-    State(s): State<AppState>,
-    Extension(Me(me)): Extension<Me>,
-    Extension(Browser(ip)): Extension<Browser>,
-    headers: HeaderMap,
-    Form(form): Form<PasswordForm>,
-) -> Result<Response, PageError> {
-    match change_own(&s, &me, ip, &headers, form).await? {
-        // Every session ended with the change; this browser gets a fresh one.
-        Ok(token) => Ok(see_other(
-            "/identity/account?done=password",
-            Some(set_cookie(&token)),
-        )),
-        Err(why) => Ok(account_view(&s, &me, Some(Notice::error(why)))
-            .await?
-            .into_response()),
-    }
-}
-
-async fn end_session(
-    State(s): State<AppState>,
-    Extension(Me(me)): Extension<Me>,
-    Path(id): Path<i64>,
-) -> Result<Response, PageError> {
-    if id == me.id {
-        // This browser's own session: that's signing out.
-        return Ok(Redirect::to(HOME).into_response());
-    }
-    sessions::end_one(&s.db, me.user_id, &me.user, id).await?;
-    Ok(see_other("/identity/account?done=ended", None))
-}
-
-async fn sign_out_everywhere(
-    State(s): State<AppState>,
-    Extension(Me(me)): Extension<Me>,
-) -> Result<Response, PageError> {
-    end_everywhere(&s, &me).await?;
-    Ok(see_other(
-        &format!("{SIGN_IN}?signed_out=1"),
-        Some(clear_cookie()),
-    ))
-}
-
 /// The words for a refused change, or an error page for what isn't the person's doing.
 fn refusal_notice(refused: Refused) -> Result<Notice, PageError> {
     match refused {
@@ -652,20 +500,6 @@ fn refusal_notice(refused: Refused) -> Result<Notice, PageError> {
 }
 
 // ---- Users (admins) ----
-
-#[derive(Template)]
-#[template(path = "users.html")]
-struct UsersPage {
-    me: String,
-    /// For the nav: only admins see this page.
-    is_admin: bool,
-    rows: Vec<UserRow>,
-    notice: Option<Notice>,
-    new_name: String,
-    new_admin: bool,
-    form_error: Option<String>,
-    min_len: usize,
-}
 
 pub(crate) struct UserRow {
     pub(crate) id: i64,
@@ -710,51 +544,6 @@ pub(crate) fn password_set(name: &str) -> String {
 }
 const PASSWORDS_DIFFER: &str = "The password and its confirmation don't match.";
 
-async fn users_view(
-    s: &AppState,
-    me: &Session,
-    notice: Option<Notice>,
-    form: Option<(&str, bool, String)>,
-) -> Result<Html<String>, PageError> {
-    let rows = user_rows(s, me).await?;
-    let (new_name, new_admin, form_error) = match form {
-        Some((name, admin, error)) => (name.to_string(), admin, Some(error)),
-        None => (String::new(), false, None),
-    };
-    render(UsersPage {
-        me: me.user.clone(),
-        is_admin: true,
-        rows,
-        notice,
-        new_name,
-        new_admin,
-        form_error,
-        min_len: MIN_PASSWORD_LEN,
-    })
-}
-
-#[derive(Deserialize)]
-struct UsersQuery {
-    done: Option<String>,
-    name: Option<String>,
-}
-
-async fn users_page(
-    State(s): State<AppState>,
-    Extension(Me(me)): Extension<Me>,
-    Query(q): Query<UsersQuery>,
-) -> Result<Html<String>, PageError> {
-    // Names in the URL are shown only if they're valid names (nothing else gets in).
-    let name = q.name.filter(|n| valid_name(n)).unwrap_or_default();
-    let notice = match q.done.as_deref() {
-        Some("added") => Some(Notice::info(added(&name))),
-        Some("changed") => Some(Notice::info(changed(&name))),
-        Some("password") => Some(Notice::info(password_set(&name))),
-        _ => None,
-    };
-    users_view(&s, &me, notice, None).await
-}
-
 #[derive(Deserialize)]
 pub(crate) struct NewUserForm {
     name: String,
@@ -786,29 +575,6 @@ pub(crate) async fn add_step(
     }
 }
 
-async fn add_user(
-    State(s): State<AppState>,
-    Extension(Me(me)): Extension<Me>,
-    Form(form): Form<NewUserForm>,
-) -> Result<Response, PageError> {
-    let admin = form.role == "admin";
-    let typed = form.name.trim().to_string();
-    let shown_name = if valid_name(&typed) {
-        typed.as_str()
-    } else {
-        ""
-    };
-    match add_step(&s, &me, form).await? {
-        Ok(name) => Ok(see_other(
-            &format!("/identity/users?done=added&name={name}"),
-            None,
-        )),
-        Err(why) => Ok(users_view(&s, &me, None, Some((shown_name, admin, why)))
-            .await?
-            .into_response()),
-    }
-}
-
 #[derive(Deserialize)]
 pub(crate) struct ChangeForm {
     to: String,
@@ -834,23 +600,6 @@ pub(crate) async fn change_step(
     }
 }
 
-async fn change_user(
-    State(s): State<AppState>,
-    Extension(Me(me)): Extension<Me>,
-    Path(id): Path<i64>,
-    Form(form): Form<ChangeForm>,
-) -> Result<Response, PageError> {
-    match change_step(&s, &me, id, form).await? {
-        Ok(name) => Ok(see_other(
-            &format!("/identity/users?done=changed&name={name}"),
-            None,
-        )),
-        Err(why) => Ok(users_view(&s, &me, Some(Notice::error(why)), None)
-            .await?
-            .into_response()),
-    }
-}
-
 #[derive(Deserialize)]
 pub(crate) struct ResetForm {
     password: String,
@@ -872,23 +621,6 @@ pub(crate) async fn reset_step(
     match users::reset_password(&s.db, &me.user, id, password.to_string()).await {
         Ok(name) => Ok(Ok(name)),
         Err(refused) => Ok(Err(refusal_notice(refused)?.text)),
-    }
-}
-
-async fn reset_password(
-    State(s): State<AppState>,
-    Extension(Me(me)): Extension<Me>,
-    Path(id): Path<i64>,
-    Form(form): Form<ResetForm>,
-) -> Result<Response, PageError> {
-    match reset_step(&s, &me, id, form).await? {
-        Ok(name) => Ok(see_other(
-            &format!("/identity/users?done=password&name={name}"),
-            None,
-        )),
-        Err(why) => Ok(users_view(&s, &me, Some(Notice::error(why)), None)
-            .await?
-            .into_response()),
     }
 }
 

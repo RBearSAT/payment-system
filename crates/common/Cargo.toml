@@ -7,7 +7,6 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-askama.workspace = true
 base64 = "0.23"
 axum.workspace = true
 axum-server = { version = "0.9", features = ["tls-rustls-ring"] }

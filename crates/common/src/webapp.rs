@@ -1,26 +1,21 @@
-//! The shell every component (Payments, Transfers, Accounts, Settlement, Money) runs on.
+//! The shell every component (Funds Transfer, Account Management, Settlement, Money, …)
+//! runs on.
 //!
 //! Each component lives under its own path on the Bank (`AppInfo::base`, e.g.
-//! `/money/payments`), and the Bank passes it every request under that path. Every app
-//! gets, for free: the shared layout (`templates/base.html`) with the Bank's header, the
-//! connectivity page at `{base}/connectivity` (app → Broker → database), the stylesheet,
-//! `/health`, error pages and security headers. Each app passes in its own pages as a
-//! [`Router<AppContext>`] (with paths relative to its base) when it calls [`run`].
+//! `/money/transfers`), and the Bank passes it every request under that path. The React
+//! frontend (`frontend/`) draws every page; a component answers its JSON API under
+//! `{base}/api` (see [`crate::webapi`]): its own endpoints, passed as a
+//! [`Router<AppContext>`] to [`run_with_api`], plus the header (`/app`) and the live
+//! connectivity check (`/connectivity`) for free. Besides that it serves `{base}/status`
+//! (the check as JSON, for scripts), anything else an app passes to [`run`] (e.g. its
+//! home card's `summary.json`), the open `/health`, error pages and security headers.
 //!
-//! Every page needs a session: the browser's `__Host-session` cookie, checked with
-//! Identity (see [`crate::session`]). Without one, a page sends the browser to
-//! `/identity/sign-in` and back; a form sent without one isn't carried out. Only `/health`
-//! (for probes and the Bank's home page) and the stylesheet are open. Who signed in goes to
-//! the Broker with each call (their name and Identity's token), for its audit log. Forms
-//! only work when sent from the Bank's own pages: a `POST` from another site is refused
-//! (see [`is_cross_origin`]), so a page elsewhere can't use a signed-in browser to create
+//! Everything but `/health` needs a session: the browser's `__Host-session` cookie,
+//! checked with Identity (see [`crate::session`]). Who signed in goes to the Broker with
+//! each call (their name and Identity's token), for its audit log. A write only works
+//! when sent from the Bank's own pages: one from another site is refused (see
+//! [`is_cross_origin`]), so a page elsewhere can't use a signed-in browser to create
 //! payments or write files.
-//!
-//! For a list of one instruction kind, use [`crate::instruction_pages`] (as the Payments
-//! and Transfers apps do). For pages of its own, an app's templates can extend the shared
-//! layout with `{% extends "base.html" %}` once the app has an `askama.toml` containing
-//! `[general] dirs = ["templates", "../../crates/common/templates"]`. The page struct
-//! then needs an `app: &'static AppInfo` field for the header.
 
 use std::{
     env,
@@ -29,13 +24,12 @@ use std::{
     time::Instant,
 };
 
-use askama::Template;
 use axum::{
     Json, Router,
     extract::{ConnectInfo, Request, State},
     http::{
         HeaderMap, HeaderValue, Method, StatusCode,
-        header::{CACHE_CONTROL, CONTENT_TYPE, HOST, ORIGIN, RETRY_AFTER},
+        header::{HOST, ORIGIN, RETRY_AFTER},
     },
     middleware::{self, Next},
     response::{Html, IntoResponse, Redirect, Response},
@@ -121,6 +115,11 @@ pub async fn run(app: &'static AppInfo, pages: Router<AppContext>) -> anyhow::Re
     run_with_api(app, pages, Router::new()).await
 }
 
+/// An app that is only its JSON API (under `{base}/api`, see [`crate::webapi`]).
+pub async fn run_api(app: &'static AppInfo, api: Router<AppContext>) -> anyhow::Result<()> {
+    run_with_api(app, Router::new(), api).await
+}
+
 /// [`run`], plus the app's JSON API for the React frontend: `api`'s paths are under
 /// `{base}/api` (see [`crate::webapi`]).
 pub async fn run_with_api(
@@ -160,10 +159,9 @@ pub async fn run_with_api(
     .await
 }
 
-/// Everything an app serves: its pages and the shared ones under `app.base`, all behind
-/// the session check (unknown paths included, so a 404 doesn't tell anyone which pages
-/// exist), its JSON API under `{base}/api` (the same, in JSON), plus the open `/health`
-/// and stylesheet.
+/// Everything an app serves: its own routes and `{base}/status` under `app.base`, behind
+/// the session check (unknown paths included, so a 404 doesn't tell anyone what exists),
+/// its JSON API under `{base}/api` (the same, in JSON), plus the open `/health`.
 fn app_router(
     app: &'static AppInfo,
     pages: Router<AppContext>,
@@ -184,7 +182,6 @@ fn app_router(
         .layer(middleware::from_fn(webapi::same_origin))
         .layer(middleware::from_fn(webapi::no_store));
     let signed_in = pages
-        .route("/connectivity", get(connectivity))
         .route("/status", get(status_json))
         .fallback(|| async { PageError::NotFound })
         .layer(middleware::from_fn(same_origin_forms))
@@ -199,32 +196,8 @@ fn app_router(
             get(move || async move { Redirect::permanent(base) }),
         )
         .route("/health", get(|| async { "ok" }))
-        .route(&format!("{base}/static/style.css"), get(stylesheet))
         .fallback(|| async { PageError::NotFound })
         .with_state(ctx)
-}
-
-/// For apps with no pages of their own yet: send the home page to the connectivity page.
-pub fn connectivity_home() -> Router<AppContext> {
-    Router::new().route(
-        "/",
-        get(|| async { Redirect::to(&format!("{}/connectivity", base())) }),
-    )
-}
-
-/// Render a template, turning a template failure into an error page.
-pub fn render(page: impl Template) -> Result<Html<String>, PageError> {
-    page.render().map(Html).map_err(|e| {
-        tracing::error!("template error: {e}");
-        PageError::Internal
-    })
-}
-
-/// One link in a row of filter tabs ("All", "Pending", …).
-pub struct Tab {
-    pub label: &'static str,
-    pub href: String,
-    pub active: bool,
 }
 
 /// The Broker's messages are lowercase ("amount must be…"); start sentences with a capital.
@@ -406,15 +379,6 @@ impl From<BrokerError> for PageError {
     }
 }
 
-#[derive(Template)]
-#[template(path = "error.html")]
-struct ErrorPage {
-    app: &'static AppInfo,
-    status: u16,
-    title: &'static str,
-    message: String,
-}
-
 /// What a [`PageError`] says, as a page or as JSON ([`crate::webapi::ApiError`]).
 pub(crate) struct Described {
     pub status: StatusCode,
@@ -505,16 +469,15 @@ impl IntoResponse for PageError {
         let Some(app) = CURRENT_APP.get().copied() else {
             return (status, message).into_response();
         };
-        let page = ErrorPage {
-            app,
-            status: status.as_u16(),
+        let page = crate::html::error_page(
+            status.as_u16(),
             title,
-            message,
-        };
-        let mut response = match page.render() {
-            Ok(html) => (status, Html(html)).into_response(),
-            Err(_) => (status, "error").into_response(),
-        };
+            &message,
+            app.slug,
+            Some(app.name),
+            (app.base, app.name),
+        );
+        let mut response = (status, Html(page)).into_response();
         if status == StatusCode::TOO_MANY_REQUESTS {
             response
                 .headers_mut()
@@ -594,20 +557,6 @@ async fn check(ctx: &AppContext) -> SystemStatus {
     }
 }
 
-#[derive(Template)]
-#[template(path = "connectivity.html")]
-struct ConnectivityPage {
-    app: &'static AppInfo,
-    status: SystemStatus,
-}
-
-async fn connectivity(State(ctx): State<AppContext>) -> Result<Html<String>, PageError> {
-    render(ConnectivityPage {
-        app: ctx.app,
-        status: check(&ctx).await,
-    })
-}
-
 /// The same check for the React frontend (`{base}/api/connectivity`).
 async fn connectivity_json(State(ctx): State<AppContext>) -> Json<webapi::Connectivity> {
     Json(check(&ctx).await.into())
@@ -657,18 +606,6 @@ impl From<SystemStatus> for webapi::Connectivity {
 /// The same check as JSON, for curl and scripts.
 async fn status_json(State(ctx): State<AppContext>) -> Json<SystemStatus> {
     Json(check(&ctx).await)
-}
-
-/// The stylesheet is compiled into the binary, so there's no static folder to deploy.
-async fn stylesheet() -> impl IntoResponse {
-    (
-        [
-            (CONTENT_TYPE, "text/css; charset=utf-8"),
-            // Re-check on every load, so CSS changes show up right away.
-            (CACHE_CONTROL, "no-cache"),
-        ],
-        include_str!("../static/style.css"),
-    )
 }
 
 #[cfg(test)]

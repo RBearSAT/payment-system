@@ -10,7 +10,7 @@
 //! | POST   | `/accounts/{id}/deposit`  | `{amount, text}`: a cash deposit (admins)          |
 //! | POST   | `/accounts/{id}/charge`   | `{amount, text}`: a card charge (admins)           |
 //!
-//! The same rules and words as the form pages.
+//! A refusal is a 400 saying why.
 
 use axum::{
     Json, Router,

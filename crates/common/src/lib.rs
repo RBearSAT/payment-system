@@ -6,16 +6,14 @@
 //! - [`billers`]: the biller directory, and how each biller is paid (check or ACH).
 //! - [`broker`]: the types the Broker returns and a typed client the web apps use to call it.
 //! - [`instructions`]: payment instructions (payments, transfers, disbursements) and their rules.
-//! - [`instruction_pages`]: ready-made list / create / status pages for one instruction kind.
+//! - [`instruction_pages`] and [`instruction_api`]: the list / create / cancel API for one
+//!   collection of instructions.
+//! - [`html`]: the few pages still drawn on the server (sign-in, errors).
 //! - [`money`]: parsing and formatting amounts with each currency's decimals.
 //! - [`sensitive`]: [`sensitive::Sensitive`] for plain-text numbers, and masking.
 //! - [`settlement`]: what the Broker and the Settlement app exchange to write
 //!   transaction files.
-//! - [`webapp`]: the web app shell every web app (Payments, Transfers, Accounts, Settlement, Money) runs on.
-
-// Lets shared templates call `common::…` functions even when they're compiled inside
-// this crate (e.g. base.html's `common::webapp::hub_url()`).
-extern crate self as common;
+//! - [`webapp`] and [`webapi`]: the shell every web component runs on, and its JSON API.
 
 /// Generates Display and FromStr for a status-like enum from its `ALL` list and `as_str`,
 /// so each name is written once. Defined before the modules so they can all use it.
@@ -54,6 +52,7 @@ pub mod billers;
 pub mod broker;
 pub mod correspondent;
 pub mod fx;
+pub mod html;
 pub mod identity_token;
 pub mod instruction_api;
 pub mod instruction_pages;

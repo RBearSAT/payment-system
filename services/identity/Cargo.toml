@@ -10,7 +10,6 @@ common.workspace = true
 ts-rs.workspace = true
 zeroize.workspace = true
 anyhow.workspace = true
-askama.workspace = true
 axum.workspace = true
 sqlx.workspace = true
 tokio.workspace = true

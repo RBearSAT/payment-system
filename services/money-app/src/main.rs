@@ -29,10 +29,5 @@ static APP: AppInfo = AppInfo {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let (hub_pages, hub_api) = hub::routes()?;
-    webapp::run_with_api(
-        &APP,
-        hub_pages.merge(activity::routes()),
-        hub_api.merge(activity::api_routes()),
-    )
-    .await
+    webapp::run_with_api(&APP, hub_pages, hub_api.merge(activity::api_routes())).await
 }

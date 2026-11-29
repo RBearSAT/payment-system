@@ -218,12 +218,7 @@ async fn main() -> anyhow::Result<()> {
             }
         }
     });
-    webapp::run_with_api(
-        &APP,
-        pages::routes(settlement.clone()),
-        api::routes(settlement),
-    )
-    .await
+    webapp::run_api(&APP, api::routes(settlement)).await
 }
 
 /// Delete the outbox's expired files, logging each one; a failure is logged and retried

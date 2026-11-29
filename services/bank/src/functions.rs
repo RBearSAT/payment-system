@@ -18,8 +18,8 @@
 //! old_prefixes = ["/money/payments"]   # paths it had before: a GET for one comes to its home
 //! ```
 //!
-//! And optionally the React frontend (`frontend/`, served by nginx), which draws some
-//! pages itself:
+//! And the React frontend (`frontend/`, served by nginx), which draws every page (the
+//! components only answer their JSON APIs; sign-in is Identity's own page):
 //!
 //! ```toml
 //! [web]
@@ -28,9 +28,9 @@
 //! ```
 //!
 //! A GET for one of `pages` is answered with the shell (after the session check, like
-//! every page); a form sent to the same path still goes to the function that owns it.
+//! every page); anything else under a function's prefix (its API) goes to the function.
 //! `/assets/…` goes to nginx (in Kubernetes Traefik sends it there first, so only Compose
-//! reaches the Bank with it). Moving a page back to its component is taking it off `pages`.
+//! reaches the Bank with it).
 //!
 //! A request goes to the function with the longest prefix that matches it whole
 //! (`/money/payments/x` → `/money/payments`, not `/money`), in one hop. Adding a function

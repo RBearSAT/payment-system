@@ -2,31 +2,22 @@
 //! when; `?actor=<name>` shows one person's changes. An admin sees everyone's; a user
 //! only their own (the Broker keeps to that).
 //!
-//! Two ways to see it, built from the same [`load`]:
-//! - `GET /money/activity`: the page. The React frontend draws it (the Bank's function
-//!   list names it in `[web] pages`); the askama page here stays until that's settled,
-//!   so taking it off the list brings this one back.
-//! - `GET /money/api/activity`: the same as JSON ([`Activity`]), for the frontend.
+//! `GET /money/api/activity` ([`Activity`]): the React frontend draws it at
+//! `/money/activity`.
 
-use askama::Template;
 use axum::{
     Json, Router,
     extract::{Query, State},
-    response::Html,
     routing::get,
 };
 use common::{
     broker::AuditEntry,
     users::valid_name,
     webapi::ApiError,
-    webapp::{AppContext, AppInfo, PageError, render},
+    webapp::{AppContext, PageError},
 };
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
-
-pub fn routes() -> Router<AppContext> {
-    Router::new().route("/activity", get(page))
-}
 
 /// Under `/money/api`.
 pub fn api_routes() -> Router<AppContext> {
@@ -103,26 +94,4 @@ async fn json(
     Query(p): Query<Params>,
 ) -> Result<Json<Activity>, ApiError> {
     Ok(Json(load(&ctx, p.actor).await?))
-}
-
-#[derive(Template)]
-#[template(path = "activity.html")]
-struct ActivityPage {
-    app: &'static AppInfo,
-    actor: Option<String>,
-    rows: Vec<ActivityRow>,
-    admin: bool,
-}
-
-async fn page(
-    State(ctx): State<AppContext>,
-    Query(p): Query<Params>,
-) -> Result<Html<String>, PageError> {
-    let a = load(&ctx, p.actor).await?;
-    render(ActivityPage {
-        app: ctx.app,
-        actor: a.actor,
-        rows: a.rows,
-        admin: a.admin,
-    })
 }

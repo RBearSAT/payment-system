@@ -79,9 +79,10 @@ url = "http://settlement-app:3000"
 card = false
 old_hosts = ["settlement.localhost"]
 
-# The React frontend (frontend/, compose.yaml): its nginx, and the pages it draws
-# (exact paths, where a :name segment stands for any one segment; a GET for one is the frontend's shell, after the session check). Taking a
-# page off this list gives it back to its component.
+# The React frontend (frontend/, compose.yaml): its nginx, and the pages it draws (exact
+# paths, where a :name segment stands for any one segment). A GET for one is the
+# frontend's shell, after the session check. The components draw no pages of their own
+# (only their JSON APIs), so every page must be listed here.
 [web]
 url = "http://frontend:8080"
 pages = [
