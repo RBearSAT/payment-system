@@ -252,6 +252,13 @@ spec:
                 values: [identity, instruction-app, disbursement-app, bill-payment-app, account-app, external-account-app, money-app, settlement-app]
       ports:
         - port: 3000
+    # The frontend's page shell (and /assets/…, if Traefik ever doesn't take them first).
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: frontend
+      ports:
+        - port: 8443
     - to:
         - namespaceSelector:
             matchLabels:
@@ -262,6 +269,32 @@ spec:
       ports:
         - { port: 53, protocol: UDP }
         - { port: 53, protocol: TCP }
+---
+# The frontend's nginx: Traefik (/assets/…) and the Bank (the page shell) may connect,
+# and it connects to nothing at all, not even DNS: it only serves files.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: frontend
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: frontend
+  policyTypes: ["Ingress", "Egress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: traefik
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: bank
+      ports:
+        - port: 8443
+  egress: []
 ---
 # The Settlement app also sends Bacs, SEPA and wire files to the correspondent bank and
 # fetches their results (policies add up: this is on top of web-apps above).

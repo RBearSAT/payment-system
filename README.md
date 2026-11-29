@@ -36,8 +36,44 @@ Broker**, the only thing that talks to the Postgres database:
 | `money-app` | `services/money-app/` | **Money**: the overview of its components, with live status and headline numbers, and the Activity page. |
 | `common` | `crates/common/` | Shared code: server setup, the Broker client and its API types, account rules, and the web app shell. |
 | `sealing` | `crates/sealing/` | Encrypts ("seals") account numbers to a public key and opens them with the private key. |
+| `frontend` | `frontend/` | **The React frontend** (Vite, TypeScript), served by nginx. Pages are moving to it one at a time (see [The React frontend](#the-react-frontend)). |
 
-All of it is Rust (axum, sqlx, askama) in one Cargo workspace.
+All of it is Rust (axum, sqlx, askama) in one Cargo workspace, except the React frontend
+(`frontend/`).
+
+### The React frontend
+
+The pages are moving, one at a time, from server-rendered askama templates to a React
+app (`frontend/`: Vite, TypeScript, React Router, TanStack Query), served by its own
+nginx. The Bank stays the one router:
+
+```
+browser ──▶ Traefik ──┬─ /assets/…  ───────────▶ frontend (nginx): the built JS and CSS
+                      └─ everything else ─▶ Bank ─┬─ a page the frontend draws → its shell
+                                                  │    (index.html from nginx), after the
+                                                  │    session check
+                                                  └─ everything else → its component
+```
+
+- The function list's `[web]` section (`k8s/bank/functions.toml`) names nginx and the
+  pages the frontend draws, as exact paths. A GET for one is answered with the shell once
+  the session is checked, so signing in works as everywhere else; a form sent to the same
+  path still goes to its component. Giving a page back to its component is taking it off
+  `pages`.
+- `/assets/…` is hashed by Vite, so browsers keep it for good. In Kubernetes Traefik
+  sends it straight to nginx; in Compose (no Traefik) the Bank passes it on.
+- nginx sends the same security headers as the Rust services, CSP included, and serves
+  nothing but the built files. It connects to nothing.
+- Sign-in stays a server-rendered page at Identity, for good.
+
+So far the frontend draws only `/web-check`, a page that shows it's wired up.
+
+```bash
+cd frontend
+npm ci
+npm test              # unit tests (Vitest)
+npm run build         # type-check, then dist/
+```
 
 **Start at the Bank** (https://bank.localhost). Its home page has a card for each function
 you may use (Identity, Account Management, Funds Transfer, Bill Payment, Money), each with
@@ -809,11 +845,17 @@ cargo run -p identity -- keygen                             # Identity's own key
 cp k8s/identity-keys.env.example k8s/identity-keys.env      # paste all four
 docker compose build                         # the cluster uses these locally built images
 kubectl apply -k k8s/                        # create / update everything
-kubectl -n payment-system get pods           # all twelve should be Running
+kubectl -n payment-system get pods           # all thirteen should be Running
 # First time only: the first admin (see Sign-ins and the audit log)
 kubectl -n payment-system exec -it deploy/identity -c identity -- service add-admin <your-name>
 ```
 
+> **The React frontend:** nginx needs its own certificate, `k8s/certs/frontend.crt` and
+> `.key`, and `certgen` can't add one to an existing CA (its key is gone): generate a
+> fresh `k8s/certs/` folder, trust the new `ca.crt` (see *Replacing the certificates*),
+> then `docker compose build` and re-apply. https://bank.localhost/web-check should say
+> the frontend is working.
+>
 > **Cards as bills (phase 8, step 4):** nothing to add: rebuild, re-apply and restart. The
 > Broker's `migrate` step closes every external card still open or frozen, and cancels any
 > instruction still waiting on the card rail (it could never be filed now), logging each.

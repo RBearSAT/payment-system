@@ -6,3 +6,8 @@ updates:
     directory: /
     schedule:
       interval: weekly
+  # The React frontend's npm packages (frontend/package-lock.json).
+  - package-ecosystem: npm
+    directory: /frontend
+    schedule:
+      interval: weekly

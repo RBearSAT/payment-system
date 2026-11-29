@@ -7,7 +7,9 @@
 # browser, or accept the warning once.
 # *.localhost always points at your own machine, so no hosts-file edits are needed.
 # Traefik connects to the Bank over HTTPS too (its Service's annotations and
-# traefik-backend-tls.yaml). Nothing else is exposed.
+# traefik-backend-tls.yaml). Nothing else is exposed, except the React frontend's built
+# files: /assets/… goes straight to its nginx (frontend.yaml), not through the Bank. The
+# longer path wins, so everything else still reaches the Bank.
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
@@ -31,6 +33,9 @@ spec:
     - host: bank.localhost
       http:
         paths:
+          - path: /assets/
+            pathType: Prefix
+            backend: { service: { name: frontend, port: { name: https } } }
           - path: /
             pathType: Prefix
             backend: { service: { name: bank, port: { name: http } } }

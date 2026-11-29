@@ -23,7 +23,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 
-use crate::{functions::Function, pages::PageError};
+use crate::pages::PageError;
 
 /// Largest request body passed on (forms here are a few kilobytes).
 pub const MAX_BODY: usize = 1024 * 1024;
@@ -94,17 +94,19 @@ pub fn forward_headers(incoming: &HeaderMap, client: Option<IpAddr>, https: bool
     h
 }
 
-/// Send `request` to `to` and stream its answer back.
+/// Send `request` to `name` at `base_url` (a function, or the frontend's nginx) and
+/// stream its answer back.
 pub async fn pass(
     http: &reqwest::Client,
-    to: &Function,
+    name: &str,
+    base_url: &str,
     request: Request,
     client: Option<IpAddr>,
     https: bool,
 ) -> Response {
     let (parts, body) = request.into_parts();
     let path = parts.uri.path_and_query().map_or("/", |p| p.as_str());
-    let url = format!("{}{path}", to.url);
+    let url = format!("{base_url}{path}");
     let Ok(body) = axum::body::to_bytes(body, MAX_BODY).await else {
         return PageError::TooLarge.into_response();
     };
@@ -118,8 +120,8 @@ pub async fn pass(
     let answer = match sent {
         Ok(answer) => answer,
         Err(e) => {
-            tracing::warn!(function = %to.name, "{} {path}: no answer: {e}", parts.method);
-            return PageError::NotResponding(to.name.clone()).into_response();
+            tracing::warn!(function = %name, "{} {path}: no answer: {e}", parts.method);
+            return PageError::NotResponding(name.to_string()).into_response();
         }
     };
     let mut response = Response::builder().status(answer.status());
@@ -131,7 +133,7 @@ pub async fn pass(
     }
     response
         .body(Body::from_stream(answer.bytes_stream()))
-        .unwrap_or_else(|_| PageError::NotResponding(to.name.clone()).into_response())
+        .unwrap_or_else(|_| PageError::NotResponding(name.to_string()).into_response())
 }
 
 #[cfg(test)]

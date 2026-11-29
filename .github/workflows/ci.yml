@@ -41,6 +41,32 @@ jobs:
       - name: Tests
         run: cargo test --workspace --locked
 
+  # The React frontend (frontend/): types, unit tests, the production build, and known
+  # vulnerabilities in its npm packages.
+  frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - run: npm ci
+      - name: Types
+        run: npm run typecheck
+      - name: Tests
+        run: npm test
+      - name: Build
+        run: npx vite build
+      - name: npm audit
+        run: npm audit --audit-level=high
+
   # Known security advisories (RustSec) for every crate in Cargo.lock. Fails on a
   # vulnerability; "unmaintained" notices (chrono, basic-toml today) are shown but don't
   # fail. Runs on a schedule too, since new advisories appear without any change here.
