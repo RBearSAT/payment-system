@@ -1,5 +1,5 @@
 //! My bills and the biller directory: the rules behind Bill Payment's API
-//! ([`crate::api`]; the React frontend draws the pages at `/money/bill-payments/bills`
+//! ([`crate::bill_api`]; the React frontend draws the pages at `/money/bill-payments/bills`
 //! and `/money/bill-payments/billers`).
 //!
 //! Everyone sees only their own bills, and adds them for themselves; an admin sees them

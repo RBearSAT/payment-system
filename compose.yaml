@@ -2,8 +2,7 @@
 # system locally without Kubernetes (`docker compose up -d`).
 #
 #   browser -> bank (http://localhost:8000) -> identity, money-app, instruction-app,
-#              disbursement-app, bill-payment-app, account-app,
-#              external-account-app, settlement-app -> broker -> db
+#              account-app, external-account-app, settlement-app -> broker -> db
 #
 # Only the Bank publishes a port (on 127.0.0.1, so it's reachable from this machine but
 # not from the rest of the network); it routes each path to its component
@@ -88,8 +87,8 @@ services:
       IDENTITY_URL: http://identity:3000
       SESSION_CHECK_TOKEN: ${SESSION_CHECK_TOKEN}
       INSTRUCTIONS_INTERNAL_URL: http://instruction-app:3000
-      DISBURSEMENTS_INTERNAL_URL: http://disbursement-app:3000
-      BILL_PAYMENTS_INTERNAL_URL: http://bill-payment-app:3000
+      DISBURSEMENTS_INTERNAL_URL: http://instruction-app:3000
+      BILL_PAYMENTS_INTERNAL_URL: http://instruction-app:3000
       EXTERNAL_ACCOUNTS_INTERNAL_URL: http://external-account-app:3000
       ACCOUNTS_INTERNAL_URL: http://account-app:3000
       SETTLEMENT_INTERNAL_URL: http://settlement-app:3000
@@ -102,7 +101,8 @@ services:
       - broker
       - identity
 
-  # Payments and transfers (it replaced payment-app and transfer-app).
+  # Funds Transfer, Disbursements and Bill Payment (it replaced payment-app,
+  # transfer-app, disbursement-app and bill-payment-app).
   instruction-app:
     <<: *web-app
     build: { context: ., args: { SERVICE: instruction-app } }
@@ -117,16 +117,6 @@ services:
     <<: *web-app
     build: { context: ., args: { SERVICE: external-account-app } }
     image: paysys-external-account-app:latest
-
-  disbursement-app:
-    <<: *web-app
-    build: { context: ., args: { SERVICE: disbursement-app } }
-    image: paysys-disbursement-app:latest
-
-  bill-payment-app:
-    <<: *web-app
-    build: { context: ., args: { SERVICE: bill-payment-app } }
-    image: paysys-bill-payment-app:latest
 
   # The only holder of the private key; writes transaction files to its own volume.
   settlement-app:

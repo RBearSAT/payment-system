@@ -353,7 +353,7 @@ old_prefixes = ["/money/payments", "/money/instructions"]
 [[function]]
 name = "Bill payments"
 prefix = "/money/bill-payments"
-url = "http://bill-payment-app:3000"
+url = "http://instruction-app:3000"
 "#,
         )
         .unwrap();

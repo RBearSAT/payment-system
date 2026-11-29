@@ -9,8 +9,8 @@
 //! | Component | Link (`*_URL`)      | Health check (`*_INTERNAL_URL`) |
 //! |-----------|---------------------|---------------------------------|
 //! | Funds Transfer | `/money/transfers` | `http://instruction-app:3000` |
-//! | Disbursements | `/money/disbursements` | `http://disbursement-app:3000` |
-//! | Bill Payment | `/money/bill-payments` | `http://bill-payment-app:3000` |
+//! | Disbursements | `/money/disbursements` | `http://instruction-app:3000` |
+//! | Bill Payment | `/money/bill-payments` | `http://instruction-app:3000` |
 //! | Accounts  | `/accounts`         | `http://account-app:3000`       |
 //! | External accounts | `/money/accounts` | `http://external-account-app:3000` |
 //! | Settlement | `/money/settlement` | `http://settlement-app:3000`   |
@@ -96,7 +96,7 @@ pub fn routes() -> anyhow::Result<(Router<AppContext>, Router<AppContext>)> {
             "Pay money out: refunds, payroll, loan payouts.",
             "DISBURSEMENTS",
             "/money/disbursements",
-            "http://disbursement-app:3000",
+            "http://instruction-app:3000",
             Shows::Instructions(&[InstructionKind::Disbursement]),
         ),
         component(
@@ -105,7 +105,7 @@ pub fn routes() -> anyhow::Result<(Router<AppContext>, Router<AppContext>)> {
             "Pay bills and credit cards, and add the bills and billers you pay.",
             "BILL_PAYMENTS",
             "/money/bill-payments",
-            "http://bill-payment-app:3000",
+            "http://instruction-app:3000",
             Shows::Instructions(&[InstructionKind::BillPayment]),
         ),
         component(

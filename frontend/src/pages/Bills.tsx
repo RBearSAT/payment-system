@@ -1,7 +1,7 @@
 // My bills (/money/bill-payments/bills): the bills, the status tabs, the add-bill form
 // (search the directory, choose a biller, then the account number with it) and an
 // admin's actions, from /money/bill-payments/api. The same page as
-// services/bill-payment-app/templates/bills.html.
+// services/bill-payment-app/templates/bills.html (that app is now part of instruction-app).
 //
 // The customer number is sent once and never shown again: after a refused add it's
 // cleared, as the askama page does, and the list only has masked numbers.

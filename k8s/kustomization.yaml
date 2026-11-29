@@ -16,8 +16,6 @@ resources:
   - broker.yaml
   - instruction-app.yaml
   - external-account-app.yaml
-  - disbursement-app.yaml
-  - bill-payment-app.yaml
   - account-app.yaml
   - money-app.yaml
   - settlement-app.yaml
@@ -80,14 +78,6 @@ secretGenerator:
     files:
       - certs/external-account-app.crt
       - certs/external-account-app.key
-  - name: disbursement-app-tls
-    files:
-      - certs/disbursement-app.crt
-      - certs/disbursement-app.key
-  - name: bill-payment-app-tls
-    files:
-      - certs/bill-payment-app.crt
-      - certs/bill-payment-app.key
   - name: account-app-tls
     files:
       - certs/account-app.crt

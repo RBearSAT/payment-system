@@ -9,7 +9,7 @@
 //! | `db.crt`, `db.key`       | Postgres                                                      |
 //! | `web.crt`, `web.key`     | the Kubernetes Ingress (bank.localhost and the old app hosts) |
 //! | `correspondent-mock.crt`, `.key` | the MOCK correspondent bank's HTTPS; the Broker and the Settlement app connect to it |
-//! | `<app>.crt`, `<app>.key` | each web app's own HTTPS in Kubernetes (`instruction-app`, `disbursement-app`, `bill-payment-app`, `external-account-app`, `account-app`, `money-app`, `settlement-app`, `identity`, `bank`, and `frontend`, the React frontend's nginx); the Bank, Traefik (to the Bank and the frontend) and the Money hub connect to them |
+//! | `<app>.crt`, `<app>.key` | each web app's own HTTPS in Kubernetes (`instruction-app`, `external-account-app`, `account-app`, `money-app`, `settlement-app`, `identity`, `bank`, and `frontend`, the React frontend's nginx); the Bank, Traefik (to the Bank and the frontend) and the Money hub connect to them |
 //!
 //! The CA lasts ten years and its key is kept, so `certgen renew <dir> [name ...]` issues
 //! the named certificates again (every one, if none is named) from the same CA: a new
@@ -32,10 +32,8 @@ const CA_VALID_MONTHS: u32 = 120;
 
 /// The web apps, by Kubernetes Service name. Each gets its own certificate, so one app's
 /// key can't impersonate another.
-pub const APPS: [&str; 10] = [
+pub const APPS: [&str; 8] = [
     "instruction-app",
-    "disbursement-app",
-    "bill-payment-app",
     "external-account-app",
     "account-app",
     "money-app",

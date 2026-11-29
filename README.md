@@ -27,9 +27,7 @@ Broker**, the only thing that talks to the Postgres database:
 | `bank` | `services/bank/` | **The Bank**: the one public address. Routes each path to its function (`k8s/bank/functions.toml`) and serves the home page. |
 | `identity` | `services/identity/` | Sign-in, sessions and users. |
 | `broker` | `services/broker/` | JSON API. The only service that talks to the database. Manages payment instructions (payments, transfers, disbursements, bill payments) and the three account families. |
-| `instruction-app` | `services/instruction-app/` | **Funds Transfer** (`/money/transfers`): payments and transfers between deposit accounts, in one place: the Broker says which each one is. It replaced `payment-app` and `transfer-app`, and was called Instructions (`/money/instructions`) until phase 9. |
-| `disbursement-app` | `services/disbursement-app/` | Web interface for disbursements (refunds, payroll, loan payouts). |
-| `bill-payment-app` | `services/bill-payment-app/` | **Bill Payment** (`/money/bill-payments`): the Bank's deposits paying bills and its own credit cards, the bills a person pays (BIL-, cards issued elsewhere among them), and the directory of billers. |
+| `instruction-app` | `services/instruction-app/` | Everything that makes payment instructions, as three apps in one service (`webapp::run_apps`), each with its own page and Bank home card: **Funds Transfer** (`/money/transfers`): payments and transfers between deposit accounts, the Broker saying which each one is; **Disbursements** (`/money/disbursements`): refunds, payroll, loan payouts; **Bill Payment** (`/money/bill-payments`): the Bank's deposits paying bills and its own credit cards, the bills a person pays (BIL-, cards issued elsewhere among them), and the directory of billers (`bills.rs`, `bill_api.rs`). It replaced `payment-app`, `transfer-app`, `disbursement-app` and `bill-payment-app`. |
 | `account-app` | `services/account-app/` | **Account Management**: the Bank's own accounts (ACC-): opens deposits, issues credit cards, freezes and closes them. |
 | `external-account-app` | `services/external-account-app/` | **External accounts** (`/money/accounts`): accounts at other banks (EXT-), in the US and abroad. |
 | `settlement-app` | `services/settlement-app/` | Writes the transaction files sent to the banks. The only holder of the private key. |
@@ -1115,6 +1113,16 @@ kubectl -n payment-system exec -it db-0 -- psql -U payments payments   # SQL she
 kubectl delete -k k8s/                                     # remove it all, INCLUDING the database volume
 ```
 
+`kubectl apply -k` doesn't remove what's no longer in `k8s/`. After the instruction apps
+were merged, a cluster from before still runs `disbursement-app` and `bill-payment-app`;
+once the Bank routes to `instruction-app`, remove them by hand:
+
+```bash
+kubectl -n payment-system delete deploy,svc disbursement-app bill-payment-app
+kubectl -n payment-system get secret -o name | grep -E 'disbursement-app-tls|bill-payment-app-tls' \
+  | xargs kubectl -n payment-system delete
+```
+
 ## Run with Docker Compose (no Kubernetes)
 
 ```bash
@@ -1245,7 +1253,7 @@ outbox files for a look afterwards; `--no-build` skips the build. Postgres uses 
 | Change how batches are claimed | `services/broker/src/settlement.rs` (types: `crates/common/src/settlement.rs`) |
 | Change Account Management (the Bank's own accounts) | `services/account-app/src/` (`api.rs`, `pages.rs`), `frontend/src/pages/` |
 | Change the External accounts page | `services/external-account-app/src/` (`api.rs`, `pages.rs`), `frontend/src/pages/` |
-| Change the My bills or Billers pages | `services/bill-payment-app/src/` (`api.rs`, `bills.rs`), `frontend/src/pages/` |
+| Change the My bills or Billers pages | `services/instruction-app/src/` (`bill_api.rs`, `bills.rs`), `frontend/src/pages/` |
 | Change a Bank home-page card | `k8s/bank/functions.toml` and `services/bank/functions.compose.toml` (cards show in the file's order) |
 | Change the Bank's routing number or card BIN, or how it numbers accounts | `crates/common/src/bank_identity.rs` (settings `BANK_ROUTING_NUMBER`, `BANK_CARD_BIN`) |
 | Change Money's overview | `services/money-app/src/hub.rs`, `frontend/src/pages/`; its numbers come from `services/broker/src/summary.rs` |

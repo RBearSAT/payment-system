@@ -100,12 +100,44 @@ impl AppContext {
     }
 }
 
-/// Set once in `run`, so error pages (which have no request state) can show the header.
-static CURRENT_APP: OnceLock<&'static AppInfo> = OnceLock::new();
+tokio::task_local! {
+    /// The app whose route is answering: error pages have no request state, so this is
+    /// how they show the right header when one process serves several apps.
+    static CURRENT_APP: &'static AppInfo;
+}
+
+/// The process's first app, for anything answered outside every app's routes.
+static FIRST_APP: OnceLock<&'static AppInfo> = OnceLock::new();
+
+fn current_app() -> Option<&'static AppInfo> {
+    CURRENT_APP
+        .try_with(|app| *app)
+        .ok()
+        .or_else(|| FIRST_APP.get().copied())
+}
 
 /// This app's base path, for templates and redirects ("" outside an app).
 pub fn base() -> &'static str {
-    CURRENT_APP.get().map_or("", |app| app.base)
+    current_app().map_or("", |app| app.base)
+}
+
+/// One app a process serves: its pages under `app.base`, its JSON API under
+/// `{base}/api` (see [`crate::webapi`]).
+pub struct Served {
+    pub app: &'static AppInfo,
+    pub pages: Router<AppContext>,
+    pub api: Router<AppContext>,
+}
+
+impl Served {
+    /// An app that is only its JSON API.
+    pub fn api(app: &'static AppInfo, api: Router<AppContext>) -> Self {
+        Self {
+            app,
+            pages: Router::new(),
+            api,
+        }
+    }
 }
 
 /// Start a web app with its own `pages` under `app.base`. Reads BROKER_URL (default
@@ -127,30 +159,60 @@ pub async fn run_with_api(
     pages: Router<AppContext>,
     api: Router<AppContext>,
 ) -> anyhow::Result<()> {
+    run_apps(vec![Served { app, pages, api }]).await
+}
+
+/// Several apps in one process, each under its own base with its own header and
+/// `{base}/status`, sharing one Broker client and session check (so they must use the
+/// same Broker token), and one `/health`.
+pub async fn run_apps(apps: Vec<Served>) -> anyhow::Result<()> {
     server::init_tracing();
-    CURRENT_APP.set(app).ok();
-    let token = env::var(app.broker_token).map_err(|_| {
+    let Some(first) = apps.first().map(|s| s.app) else {
+        anyhow::bail!("no app to serve");
+    };
+    if let Some(other) = apps
+        .iter()
+        .find(|s| s.app.broker_token != first.broker_token)
+    {
+        anyhow::bail!(
+            "{} and {} use different Broker tokens, so can't share a process",
+            first.name,
+            other.app.name
+        );
+    }
+    FIRST_APP.set(first).ok();
+    let token = env::var(first.broker_token).map_err(|_| {
         anyhow::anyhow!(
             "{} must be set (generate keys with `settlement-app keygen`)",
-            app.broker_token
+            first.broker_token
         )
     })?;
     let token = Some(Zeroizing::new(token.trim().to_string()));
 
     // In Kubernetes and Compose this is http://broker:8080 (the service name).
     let broker_url = env::var("BROKER_URL").unwrap_or_else(|_| "http://localhost:8080".into());
-    let ctx = AppContext {
-        app,
-        broker: BrokerClient::new(&broker_url, token)?,
-        hostname: server::hostname().into(),
-        sessions: Arc::new(SessionChecker::from_env()?),
-    };
+    let broker = BrokerClient::new(&broker_url, token)?;
+    let hostname: Arc<str> = server::hostname().into();
+    let sessions = Arc::new(SessionChecker::from_env()?);
+    let names: Vec<&str> = apps.iter().map(|s| s.app.name).collect();
     tracing::info!(
-        "{} app starting, using the Broker at {broker_url}",
-        app.name
+        "{} starting, using the Broker at {broker_url}",
+        names.join(", ")
     );
 
-    let router = app_router(app, pages, api, ctx);
+    let router = apps_router(
+        apps.into_iter()
+            .map(|s| {
+                let ctx = AppContext {
+                    app: s.app,
+                    broker: broker.clone(),
+                    hostname: hostname.clone(),
+                    sessions: sessions.clone(),
+                };
+                (s, ctx)
+            })
+            .collect(),
+    );
 
     server::serve(
         server::security_headers(router),
@@ -162,12 +224,29 @@ pub async fn run_with_api(
 /// Everything an app serves: its own routes and `{base}/status` under `app.base`, behind
 /// the session check (unknown paths included, so a 404 doesn't tell anyone what exists),
 /// its JSON API under `{base}/api` (the same, in JSON), plus the open `/health`.
+#[cfg(test)]
 fn app_router(
     app: &'static AppInfo,
     pages: Router<AppContext>,
     api: Router<AppContext>,
     ctx: AppContext,
 ) -> Router {
+    apps_router(vec![(Served { app, pages, api }, ctx)])
+}
+
+/// [`app_routes`] for each app, then the open `/health` and a 404 for anything else.
+fn apps_router(apps: Vec<(Served, AppContext)>) -> Router {
+    apps.into_iter()
+        .fold(Router::new(), |router, (s, ctx)| {
+            router.merge(app_routes(s, ctx))
+        })
+        .route("/health", get(|| async { "ok" }))
+        .fallback(|| async { PageError::NotFound })
+}
+
+/// One app's routes, each answered with it as [`current_app`].
+fn app_routes(s: Served, ctx: AppContext) -> Router {
+    let Served { app, pages, api } = s;
     // Layers run outermost (last added) first: the cheap checks before Identity is asked.
     let api = api
         .route("/app", get(webapi::app_header))
@@ -195,8 +274,9 @@ fn app_router(
             &format!("{base}/"),
             get(move || async move { Redirect::permanent(base) }),
         )
-        .route("/health", get(|| async { "ok" }))
-        .fallback(|| async { PageError::NotFound })
+        .layer(middleware::from_fn(move |request: Request, next: Next| {
+            CURRENT_APP.scope(app, next.run(request))
+        }))
         .with_state(ctx)
 }
 
@@ -466,7 +546,7 @@ impl IntoResponse for PageError {
             message,
             ..
         } = self.describe();
-        let Some(app) = CURRENT_APP.get().copied() else {
+        let Some(app) = current_app() else {
             return (status, message).into_response();
         };
         let page = crate::html::error_page(
@@ -623,6 +703,83 @@ mod tests {
         broker_token: "APP_TOKEN",
         admins_only: false,
     };
+
+    static OTHER_APP: AppInfo = AppInfo {
+        name: "Bills",
+        slug: "bills",
+        base: "/money/bills",
+        description: "",
+        nav: &[],
+        broker_token: "APP_TOKEN",
+        admins_only: false,
+    };
+
+    fn test_ctx(app: &'static AppInfo) -> AppContext {
+        AppContext {
+            app,
+            broker: BrokerClient::new("http://127.0.0.1:9", None).unwrap(),
+            hostname: "test".into(),
+            sessions: Arc::new(SessionChecker::new("http://127.0.0.1:9", &"x".repeat(43)).unwrap()),
+        }
+    }
+
+    /// Several apps in one process: each answers under its own base, as itself.
+    #[tokio::test]
+    async fn one_process_serves_each_app_under_its_own_base() {
+        let router = apps_router(vec![
+            (Served::api(&TEST_APP, Router::new()), test_ctx(&TEST_APP)),
+            (Served::api(&OTHER_APP, Router::new()), test_ctx(&OTHER_APP)),
+        ]);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let get = |path: &'static str| {
+            let client = client.clone();
+            async move {
+                let r = client
+                    .get(format!("http://{addr}{path}"))
+                    .send()
+                    .await
+                    .unwrap();
+                let location = r
+                    .headers()
+                    .get("location")
+                    .map(|v| v.to_str().unwrap().to_string());
+                (r.status().as_u16(), location)
+            }
+        };
+        assert_eq!(
+            get("/money/bills/status").await,
+            (
+                303,
+                Some("/identity/sign-in?return=/money/bills/status".into())
+            )
+        );
+        assert_eq!(
+            get("/money/payments/status").await,
+            (
+                303,
+                Some("/identity/sign-in?return=/money/payments/status".into())
+            )
+        );
+        assert_eq!(get("/money/bills/").await.0, 308);
+        assert_eq!(get("/health").await, (200, None));
+    }
+
+    /// The app answering is the one error pages and `base()` speak for.
+    #[tokio::test]
+    async fn base_is_the_answering_app_s() {
+        FIRST_APP.set(&TEST_APP).ok();
+        assert_eq!(base(), "/money/payments");
+        assert_eq!(
+            CURRENT_APP.scope(&OTHER_APP, async { base() }).await,
+            "/money/bills"
+        );
+    }
 
     /// Without a session, a page under the base goes to sign in and comes back to the
     /// whole path, base included (the nested router sees it without the base).

@@ -1,20 +1,28 @@
-//! Funds Transfer: payments and transfers in one place. It talks only to the Payment
-//! Broker, never to the database. Its pages are the shared instruction pages
-//! (`common::instruction_pages`) set up for `/v1/instructions`, where the Broker works out
-//! which a new one is: a transfer when both accounts belong to one person, a payment
-//! otherwise. The header, connectivity and error pages come from `common::webapp`.
+//! Everything that makes payment instructions, in one service: three apps, each under its
+//! own base with its own page, header and Bank home card. It talks only to the Payment
+//! Broker, never to the database; the header, connectivity and error pages come from
+//! `common::webapp`, and the instruction pages from `common::instruction_pages`.
 //!
-//! It replaced the separate Payments and Transfers apps, and was called Instructions
-//! (at `/money/instructions`) before; the Bank sends those old paths here. Bills are paid
-//! in Bill Payment, not here.
+//! | App            | Base                    | What                                               |
+//! |----------------|-------------------------|----------------------------------------------------|
+//! | Funds Transfer | `/money/transfers`      | payments and transfers at `/v1/instructions`, where the Broker works out which a new one is: a transfer when both accounts belong to one person, a payment otherwise |
+//! | Disbursements  | `/money/disbursements`  | money the Bank pays out (refunds, payroll, loan payouts) |
+//! | Bill Payment   | `/money/bill-payments`  | paying bills, the bills people pay, and the directory of billers ([`bills`], [`bill_api`]) |
+//!
+//! Funds Transfer replaced the separate Payments and Transfers apps, and was called
+//! Instructions (at `/money/instructions`) before; the Bank sends those old paths here.
+//! Disbursements and Bill Payment were services of their own until they moved in here.
+
+mod bill_api;
+mod bills;
 
 use common::{
     instruction_pages::{self, InstructionPages},
-    instructions::Collection,
-    webapp::{self, AppInfo, NavLink},
+    instructions::{Collection, InstructionKind},
+    webapp::{self, AppInfo, NavLink, Served},
 };
 
-static APP: AppInfo = AppInfo {
+static TRANSFERS: AppInfo = AppInfo {
     name: "Funds Transfer",
     slug: "transfers",
     base: "/money/transfers",
@@ -27,7 +35,7 @@ static APP: AppInfo = AppInfo {
     admins_only: false,
 };
 
-static PAGES: InstructionPages = InstructionPages {
+static TRANSFER_PAGES: InstructionPages = InstructionPages {
     collection: Collection::Instructions,
     slug: "transfers",
     noun: "Transfer",
@@ -53,7 +61,89 @@ static PAGES: InstructionPages = InstructionPages {
         Payment.",
 };
 
+static DISBURSEMENTS: AppInfo = AppInfo {
+    name: "Disbursements",
+    slug: "disbursements",
+    base: "/money/disbursements",
+    description: "Pay money out: refunds, payroll, loan payouts.",
+    nav: &[NavLink {
+        label: "Disbursements",
+        href: "",
+    }],
+    broker_token: "APP_TOKEN",
+    admins_only: false,
+};
+
+static DISBURSEMENT_PAGES: InstructionPages = InstructionPages {
+    collection: Collection::Of(InstructionKind::Disbursement),
+    slug: "disbursements",
+    noun: "Disbursement",
+    plural: "Disbursements",
+    from_label: "Paid from",
+    to_label: "Paid to",
+    reference_placeholder: "e.g. Refund for order 1001",
+    from: instruction_pages::deposit_accounts,
+    to: instruction_pages::deposit_accounts,
+    add_account: None,
+    form_note: "Every disbursement involves at least one of this Bank's own accounts (ACC-). \
+        Between two of them it's booked at once; to or from a US bank it goes by ACH, in USD; to \
+        a bank account abroad by Bacs, SEPA or wire through the Bank's correspondent bank, in the \
+        payee's currency, at a rate you're shown and confirm first, for a flat fee \
+        (wire $25.00, Bacs or SEPA $5.00) on top. Only deposit accounts are \
+        offered, and both must be active.",
+};
+
+static BILL_PAYMENT: AppInfo = AppInfo {
+    name: "Bill Payment",
+    slug: "bill-payments",
+    base: "/money/bill-payments",
+    description: "Pay bills and credit cards from your accounts at this Bank.",
+    nav: &[
+        NavLink {
+            label: "Pay a bill",
+            href: "",
+        },
+        NavLink {
+            label: "My bills",
+            href: "/bills",
+        },
+        NavLink {
+            label: "Billers",
+            href: "/billers",
+        },
+    ],
+    broker_token: "APP_TOKEN",
+    admins_only: false,
+};
+
+static BILL_PAGES: InstructionPages = InstructionPages {
+    collection: Collection::Of(InstructionKind::BillPayment),
+    slug: "bill-payments",
+    noun: "Bill payment",
+    plural: "Pay a bill",
+    from_label: "Pay from",
+    to_label: "Bill",
+    reference_placeholder: "e.g. November electricity",
+    from: instruction_pages::pays_bills,
+    to: instruction_pages::is_a_bill,
+    add_account: Some(NavLink {
+        label: "Add a bill",
+        href: "/money/bill-payments/bills?add=1#open",
+    }),
+    form_note: "Bills are paid from your deposit accounts at this Bank (ACC-), in USD. A biller \
+        with bank details is paid by ACH; one with only a mailing address, by check. A credit \
+        card from this Bank is paid by book, at once. Add the bills you pay under \
+        <a href=\"/money/bill-payments/bills\">My bills</a>; to move money to or from another \
+        bank, use <a href=\"/money/transfers\">Funds Transfer</a>.",
+};
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    webapp::run_api(&APP, common::instruction_api::routes(&PAGES)).await
+    use common::instruction_api::routes;
+    webapp::run_apps(vec![
+        Served::api(&TRANSFERS, routes(&TRANSFER_PAGES)),
+        Served::api(&DISBURSEMENTS, routes(&DISBURSEMENT_PAGES)),
+        Served::api(&BILL_PAYMENT, bill_api::routes().merge(routes(&BILL_PAGES))),
+    ])
+    .await
 }

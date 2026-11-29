@@ -9,8 +9,6 @@ members = [
     "services/instruction-app",
     "services/account-app",
     "services/external-account-app",
-    "services/disbursement-app",
-    "services/bill-payment-app",
     "services/money-app",
     "services/settlement-app",
     "services/correspondent-mock",

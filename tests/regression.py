@@ -593,8 +593,8 @@ def to_sign_in(s, loc):
 
 # The web apps that are just a component on the Broker, by their key in P.
 WEB_APPS = {"accounts": "account-app", "instructions": "instruction-app",
-            "external": "external-account-app", "disbursements": "disbursement-app",
-            "billpay": "bill-payment-app"}
+            "external": "external-account-app", "disbursements": "instruction-app",
+            "billpay": "instruction-app"}
 # What the Money hub checks: its setting prefix -> the app.
 HUB_COMPONENTS = {"INSTRUCTIONS": "instructions", "DISBURSEMENTS": "disbursements",
                   "BILL_PAYMENTS": "billpay", "ACCOUNTS": "accounts", "EXTERNAL_ACCOUNTS": "external",
@@ -731,6 +731,11 @@ def boot():
                                 **web))
     for app in ("settlement", "wrongkey", "wrongbic", *WEB_APPS, "money", "othercak", "tlsapp", "tlshub", "noident", "bank"):
         check(f"{app} app starts", wait_up(P[app]))
+    names = {base: (req(P["instructions"], "GET", f"{base}/api/app", exact=True)[1] or {}).get("name")
+             for base in ("/money/transfers", "/money/disbursements", "/money/bill-payments")}
+    check("one instruction-app is Funds Transfer, Disbursements and Bill Payment, each under its own base",
+          names == {"/money/transfers": "Funds Transfer", "/money/disbursements": "Disbursements",
+                    "/money/bill-payments": "Bill Payment"}, str(names))
     ach = os.path.join(outbox, "ach")
     check("outbox: a file past 14 days is deleted at start-up",
           not os.path.exists(os.path.join(ach, "ach-expired.ach")))
@@ -3443,7 +3448,7 @@ def tls_tests():
     s, js, _, _ = req(P["tlsapp"], "GET", "/api/app")
     check("... and serves its API over HTTPS, trusted through our CA", s == 200 and js and js.get("name"), str(s))
     names = {}
-    for name in ("instruction-app", "instruction-app.payment-system.svc", "disbursement-app"):
+    for name in ("instruction-app", "instruction-app.payment-system.svc", "account-app"):
         try:
             with socket.create_connection(("127.0.0.1", P["tlsapp"]), timeout=10) as raw:
                 with ours.wrap_socket(raw, server_hostname=name):
@@ -3452,7 +3457,7 @@ def tls_tests():
             names[name] = "verify failed"
     check("each app's certificate carries its own name, not another app's",
           names == {"instruction-app": "ok", "instruction-app.payment-system.svc": "ok",
-                    "disbursement-app": "verify failed"},
+                    "account-app": "verify failed"},
           str(names))
     s, js, _, _ = req(P["tlshub"], "GET", "/api/overview")
     ups = [c["up"] for c in (js or {}).get("cards", [])]
