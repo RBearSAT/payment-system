@@ -4278,6 +4278,46 @@ def api_tests():
     else:
         check("a shared biller, to add a bill with through the API", False, "none found")
 
+    # The biller directory (the Billers page), as the frontend reads and writes it.
+    nonce = secrets.token_hex(3)
+    s, js, _, _ = req(b, "POST", f"{bp}/billers", headers=bob_h,
+                      body={"name": f"Api Water {nonce}", "category": "utility", "line1": "PO Box 9", "line2": "",
+                            "city": "Boise", "state": "ID", "postal_code": "83702"})
+    priv = (js or {}).get("id")
+    check(f"POST {bp}/billers as bob: private, paid by check, and it says so",
+          s == 200 and priv and "added for you only, paid by check" in js["message"], f"{s} {js}")
+    s, js, _, _ = req(b, "GET", f"{bp}/directory", headers=bob_h)
+    check(f"{bp}/directory for bob: his biller waiting for review, no directory list, the choices",
+          s == 200 and js["admin"] is False and js["rows"] == [] and any(m["id"] == priv for m in js["mine"])
+          and {"value": "checking", "label": "Checking"} in js["account_types"] and js["categories"], f"{s} {str(js)[:300]}")
+    s, js, _, _ = req(b, "GET", f"{bp}/directory?q=x", headers=bob_h)
+    check("... a one-letter search: a 400 that says why", s == 400 and js["error"] == "bad_request", f"{s} {js}")
+    s, js, _, _ = req(b, "GET", f"{bp}/directory?status=review")
+    mine = [r for r in (js or {}).get("rows", []) if r["id"] == priv]
+    check("alice's review list has it, with who added it",
+          s == 200 and js["reviewing"] is True and len(mine) == 1 and mine[0]["added_by"] == "bob"
+          and mine[0]["electronic"] is False, f"{s} {str(js)[:300]}")
+    if priv:
+        s, js, _, _ = req(b, "POST", f"{bp}/billers/{priv}/clear",
+                          body={"routing_number": "021000022", "account_number": "12345", "account_type": "checking"})
+        check("... clearing it with a bad routing number: a 400 naming the biller",
+              s == 400 and js["message"].startswith(f"Biller {priv}: "), f"{s} {js}")
+        s, js, _, _ = req(b, "POST", f"{bp}/billers/{priv}/clear",
+                          body={"routing_number": "021000021", "account_number": "12345", "account_type": "checking"})
+        check("... cleared: shared, paid electronically", s == 200 and "shared with everyone" in js["message"], f"{s} {js}")
+        s, js, _, _ = req(b, "GET", f"{bp}/directory?q={urllib.parse.quote(f'Api Water {nonce}')}")
+        hit = [r for r in (js or {}).get("rows", []) if r["id"] == priv]
+        check("... alice's search: electronic, its bank details masked",
+              len(hit) == 1 and hit[0]["electronic"] and "12345" not in hit[0]["bank"] and hit[0]["added_by"] == "",
+              str(hit)[:300])
+        s, js, _, _ = req(b, "POST", f"{bp}/billers/{priv}",
+                          body={"name": f"Api Water {nonce}", "category": "utility", "line1": "PO Box 9", "line2": "",
+                                "city": "Boise", "state": "ID", "postal_code": "83702", "status": "retired"})
+        check("... and retired by an edit", s == 200 and js["message"].endswith(", retired."), f"{s} {js}")
+        s, js, _, _ = req(b, "POST", f"{bp}/billers/{priv}/merge", body={"into": "nope"})
+        check("... a merge into nothing: a 400 naming the biller",
+              s == 400 and js["message"].startswith(f"Biller {priv}: "), f"{s} {js}")
+
     # An account's statement, as the frontend reads it: one with lines, not bob's.
     row = psql("SELECT b.id || ' ' || b.account_ref FROM bank_accounts b WHERE b.kind = 'deposit' "
                "AND b.owner <> 'bob' AND EXISTS (SELECT 1 FROM ledger_lines l WHERE l.account = b.account_ref) "
