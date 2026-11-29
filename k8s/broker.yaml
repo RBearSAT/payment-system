@@ -117,6 +117,10 @@ spec:
               valueFrom: { secretKeyRef: { name: broker-keys, key: SEAL_PUBLIC_KEY } }
             - name: FINGERPRINT_KEY
               valueFrom: { secretKeyRef: { name: broker-keys, key: FINGERPRINT_KEY } }
+            # Only during a key rotation (README: Rotating keys): the key the stored
+            # fingerprints still use.
+            - name: FINGERPRINT_KEY_OLD
+              valueFrom: { secretKeyRef: { name: broker-keys, key: FINGERPRINT_KEY_OLD, optional: true } }
             - name: SETTLEMENT_TOKEN
               valueFrom: { secretKeyRef: { name: broker-keys, key: SETTLEMENT_TOKEN } }
             - name: APP_TOKEN

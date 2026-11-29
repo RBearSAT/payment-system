@@ -32,6 +32,7 @@ const batchRow = {
 
 const overview: SettlementOverview = {
   key_mismatch: null,
+  rotation: null,
   rails: [
     { rail: "ach", label: "ACH", format: "NACHA", pending: 2 },
     { rail: "bacs", label: "Bacs", format: "Bacs Standard 18", pending: 0 },

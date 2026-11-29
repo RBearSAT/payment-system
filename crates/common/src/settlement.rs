@@ -257,6 +257,95 @@ pub struct Resealed {
     pub count: usize,
 }
 
+// ---- Key rotation (`GET` and `POST /settlement/rotation`) ----
+
+/// Where a sealed number lives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RotationTable {
+    /// ACC-: the Bank's own deposits and cards.
+    Bank,
+    /// EXT-: payees elsewhere.
+    External,
+    /// BIL-: bills (the customer number with the biller).
+    Billing,
+    /// A biller's own bank account.
+    Biller,
+}
+
+/// `GET /settlement/rotation`: what still uses a retired key. Every number sealed with a
+/// key other than `seal_key`; and, when the stored fingerprints use `fingerprint_active`
+/// but the Broker's key is `fingerprint_key`, every fingerprint (they all move at once).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RotationList {
+    /// The id of the key the Broker seals with (`SEAL_PUBLIC_KEY`).
+    pub seal_key: String,
+    /// The id of the key the stored fingerprints were made with.
+    pub fingerprint_active: String,
+    /// The id of the Broker's `FINGERPRINT_KEY`: where they're to move.
+    pub fingerprint_key: String,
+    pub items: Vec<RotationItem>,
+}
+
+impl RotationList {
+    pub fn fingerprints_move(&self) -> bool {
+        self.fingerprint_active != self.fingerprint_key
+    }
+}
+
+/// One sealed number, and what it needs.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RotationItem {
+    pub table: RotationTable,
+    /// The account reference, or the biller's id.
+    pub key: String,
+    /// What the seal is bound to: the account reference (an external account's may be an
+    /// older one), or `biller:<id>`.
+    pub sealed_for: String,
+    /// Base64, as stored.
+    pub number_sealed: String,
+    /// Sealed with a retired key: to be sealed again with `seal_key`.
+    pub reseal: bool,
+    /// When fingerprints move: the stored fingerprint (base64), and what the identity it
+    /// was taken of may start with (the number follows). Exactly one prefix gives the
+    /// stored fingerprint with the active key; that one makes the new fingerprint.
+    pub fingerprint: Option<String>,
+    #[serde(default)]
+    pub prefixes: Vec<String>,
+    /// A payee at this Bank: its book fingerprint (base64), taken of `bank:` + the number.
+    pub book_fingerprint: Option<String>,
+}
+
+/// `POST /settlement/rotation`: every item listed, done. The Broker checks it's exactly
+/// what's still waiting (else 409: fetch the list again) and swaps it all in at once.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RotationDone {
+    /// The keys it was done for, as listed.
+    pub seal_key: String,
+    pub fingerprint_active: String,
+    pub fingerprint_key: String,
+    pub items: Vec<RotatedItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RotatedItem {
+    pub table: RotationTable,
+    pub key: String,
+    /// The new seal (base64), bound to the account reference (or `biller:<id>`): when it
+    /// was to be sealed again.
+    pub number_sealed: Option<String>,
+    /// The new fingerprint (base64), when fingerprints move.
+    pub fingerprint: Option<String>,
+    pub book_fingerprint: Option<String>,
+}
+
+/// Response of `POST /settlement/rotation`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Rotated {
+    pub resealed: usize,
+    pub fingerprinted: usize,
+}
+
 /// `GET /settlement/nostro?since=`: what the ledger moved through the Bank's nostro
 /// accounts at the correspondent since then, to check against its statement.
 #[derive(Debug, Clone, Serialize, Deserialize)]

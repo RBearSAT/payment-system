@@ -8,7 +8,7 @@ use common::{
     instructions::{Instruction, InstructionStatus, Rail, StatusChange},
     settlement::{
         AUTH_SCHEME, Batch, BatchReleased, BatchWritten, Claim, ClaimRequest, Overview, ResealList,
-        Resealed,
+        Resealed, Rotated, RotationDone, RotationList,
     },
 };
 use reqwest::{RequestBuilder, StatusCode, header::AUTHORIZATION};
@@ -102,6 +102,18 @@ impl SettlementClient {
     /// Swap in the new seals for all of them, in one transaction.
     pub async fn reseal(&self, list: &ResealList) -> Result<Resealed, BrokerError> {
         self.send(self.http.post(self.url("/settlement/reseal")).json(list))
+            .await
+    }
+
+    /// What still uses a retired key (see rotate.rs).
+    pub async fn rotation_list(&self) -> Result<RotationList, BrokerError> {
+        self.send(self.http.get(self.url("/settlement/rotation")))
+            .await
+    }
+
+    /// Swap in the new seals and fingerprints, all in one transaction.
+    pub async fn rotate(&self, done: &RotationDone) -> Result<Rotated, BrokerError> {
+        self.send(self.http.post(self.url("/settlement/rotation")).json(done))
             .await
     }
 

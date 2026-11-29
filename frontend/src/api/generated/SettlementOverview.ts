@@ -12,7 +12,11 @@ export type SettlementOverview = {
  * Set when the Broker seals with a different key than this app opens: no file can
  * be written until they match.
  */
-key_mismatch: string | null, rails: Array<SettlementRail>, 
+key_mismatch: string | null, 
+/**
+ * A key rotation under way, or finished with retired keys still configured.
+ */
+rotation: string | null, rails: Array<SettlementRail>, 
 /**
  * Submitted instructions waiting for the bank's answer (the latest 200).
  */

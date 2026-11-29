@@ -143,6 +143,11 @@ services:
       OUTBOX_DIR: /outbox
       OUTBOX_KEEP_DAYS: ${OUTBOX_KEEP_DAYS:-14}
       SEAL_PRIVATE_KEY: ${SEAL_PRIVATE_KEY}
+      # Only during a key rotation (README: Rotating keys).
+      SEAL_PRIVATE_KEY_OLD: ${SEAL_PRIVATE_KEY_OLD:-}
+      # The Broker's fingerprint key, but only while FINGERPRINT_KEY_OLD is set.
+      FINGERPRINT_KEY: ${FINGERPRINT_KEY_OLD:+${FINGERPRINT_KEY}}
+      FINGERPRINT_KEY_OLD: ${FINGERPRINT_KEY_OLD:-}
       SETTLEMENT_TOKEN: ${SETTLEMENT_TOKEN}
       # Its own token instead of APP_TOKEN.
       # Bacs, SEPA and wire files go to the correspondent bank, over HTTPS.
@@ -226,6 +231,7 @@ services:
       # Public key only: the Broker can seal account numbers but not open them.
       SEAL_PUBLIC_KEY: ${SEAL_PUBLIC_KEY}
       FINGERPRINT_KEY: ${FINGERPRINT_KEY}
+      FINGERPRINT_KEY_OLD: ${FINGERPRINT_KEY_OLD:-}
       SETTLEMENT_TOKEN: ${SETTLEMENT_TOKEN}
       APP_TOKEN: ${APP_TOKEN}
       IDENTITY_PUBLIC_KEY: ${IDENTITY_PUBLIC_KEY}

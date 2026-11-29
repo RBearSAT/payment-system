@@ -153,9 +153,13 @@ impl SealingKey {
 }
 
 /// The private half: opens sealed numbers. Held only by the Settlement app.
+///
+/// It may also hold retired keys ([`OpeningKey::with_retired`]): a value sealed with one
+/// still opens, by its key id, until the Settlement app has sealed it again with this one.
 pub struct OpeningKey {
     private: <Kem as hpke::Kem>::PrivateKey,
     key_id: [u8; KEY_ID_LEN],
+    retired: Vec<OpeningKey>,
 }
 
 impl OpeningKey {
@@ -168,10 +172,54 @@ impl OpeningKey {
         Ok(Self {
             key_id: key_id(&public.to_bytes()),
             private,
+            retired: Vec::new(),
         })
     }
 
-    /// The matching public key.
+    /// This key, also opening what the `retired` keys sealed. A retired key the same as
+    /// this one, or given twice, is left out.
+    pub fn with_retired(mut self, retired: Vec<OpeningKey>) -> Self {
+        for mut old in retired {
+            if old.key_id != self.key_id && self.retired.iter().all(|r| r.key_id != old.key_id) {
+                old.retired.clear();
+                self.retired.push(old);
+            }
+        }
+        self
+    }
+
+    /// The retired keys' ids, as 16 hex digits each.
+    pub fn retired_key_ids(&self) -> Vec<String> {
+        self.retired
+            .iter()
+            .map(|k| k.sealing_key().key_id_hex())
+            .collect()
+    }
+
+    /// Whether `sealed` was sealed with this (the current) key; if not, it's to be sealed
+    /// again.
+    pub fn is_current(&self, sealed: &[u8]) -> bool {
+        sealed.len() > HEADER_LEN
+            && sealed[0] == VERSION
+            && sealed[1..1 + KEY_ID_LEN] == self.key_id
+    }
+
+    /// The key that sealed `sealed`: this one, or a retired one.
+    fn key_for(&self, sealed: &[u8]) -> Result<&OpeningKey, SealError> {
+        if sealed.len() <= HEADER_LEN || sealed[0] != VERSION {
+            return Err(SealError::Malformed);
+        }
+        let id = &sealed[1..1 + KEY_ID_LEN];
+        if id == self.key_id {
+            return Ok(self);
+        }
+        self.retired
+            .iter()
+            .find(|k| k.key_id == id)
+            .ok_or(SealError::WrongKey)
+    }
+
+    /// The matching public key (of the current key).
     pub fn sealing_key(&self) -> SealingKey {
         let public = <Kem as hpke::Kem>::sk_to_pk(&self.private);
         SealingKey {
@@ -182,19 +230,14 @@ impl OpeningKey {
 
     /// Open a value sealed for the account `account_ref`.
     pub fn open(&self, account_ref: &str, sealed: &[u8]) -> Result<Sensitive, SealError> {
-        if sealed.len() <= HEADER_LEN || sealed[0] != VERSION {
-            return Err(SealError::Malformed);
-        }
-        if sealed[1..1 + KEY_ID_LEN] != self.key_id {
-            return Err(SealError::WrongKey);
-        }
+        let key = self.key_for(sealed)?;
         let encapped =
             <Kem as hpke::Kem>::EncappedKey::from_bytes(&sealed[1 + KEY_ID_LEN..HEADER_LEN])
                 .map_err(|_| SealError::Malformed)?;
         let plain = Zeroizing::new(
             hpke::single_shot_open::<Aead, Kdf, Kem>(
                 &OpModeR::Base,
-                &self.private,
+                &key.private,
                 &encapped,
                 INFO,
                 &sealed[HEADER_LEN..],
@@ -209,18 +252,13 @@ impl OpeningKey {
     /// Open a transaction file sealed by [`SealingKey::seal_file`] under `name`. The
     /// contents are wiped when the result is dropped.
     pub fn open_file(&self, name: &str, sealed: &[u8]) -> Result<Zeroizing<Vec<u8>>, SealError> {
-        if sealed.len() <= HEADER_LEN || sealed[0] != VERSION {
-            return Err(SealError::Malformed);
-        }
-        if sealed[1..1 + KEY_ID_LEN] != self.key_id {
-            return Err(SealError::WrongKey);
-        }
+        let key = self.key_for(sealed)?;
         let encapped =
             <Kem as hpke::Kem>::EncappedKey::from_bytes(&sealed[1 + KEY_ID_LEN..HEADER_LEN])
                 .map_err(|_| SealError::Malformed)?;
         hpke::single_shot_open::<Aead, Kdf, Kem>(
             &OpModeR::Base,
-            &self.private,
+            &key.private,
             &encapped,
             FILE_INFO,
             &sealed[HEADER_LEN..],
@@ -238,11 +276,20 @@ impl OpeningKey {
 }
 
 /// Keyed hash of an account's identity (e.g. routing number + account number), used to
-/// refuse duplicates. Held by the Broker. Without the key it can't be reversed or
-/// guessed by trying numbers.
+/// refuse duplicates. Held by the Broker (and by the Settlement app while it makes
+/// fingerprints again with a new key). Without the key it can't be reversed or guessed by
+/// trying numbers.
+///
+/// Each key has an id ([`Fingerprinter::key_id`]), stored beside each fingerprint, and it
+/// may hold retired keys ([`Fingerprinter::with_retired`]) during a rotation.
 pub struct Fingerprinter {
     key: Zeroizing<Vec<u8>>,
+    key_id: String,
+    retired: Vec<Fingerprinter>,
 }
+
+/// What a fingerprint key's id is the keyed hash of (see [`Fingerprinter::key_id`]).
+const FINGERPRINT_KEY_ID_INFO: &[u8] = b"payment-system/fingerprint-key-id/v1";
 
 impl Fingerprinter {
     /// From the base64 in `FINGERPRINT_KEY` (at least 32 bytes).
@@ -255,16 +302,69 @@ impl Fingerprinter {
         if key.len() < 32 {
             return Err(SealError::BadKey("FINGERPRINT_KEY"));
         }
-        Ok(Self { key })
+        let key_id = hmac(&key, FINGERPRINT_KEY_ID_INFO)[..KEY_ID_LEN]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        Ok(Self {
+            key,
+            key_id,
+            retired: Vec::new(),
+        })
     }
 
-    pub fn fingerprint(&self, identity: &Sensitive) -> Vec<u8> {
-        // Can't fail: HMAC accepts a key of any length.
-        let mut mac =
-            <Hmac<Sha256> as KeyInit>::new_from_slice(&self.key).expect("HMAC takes any key size");
-        mac.update(identity.expose().as_bytes());
-        mac.finalize().into_bytes().to_vec()
+    /// This key, also recognizing fingerprints made with the `retired` keys. A retired
+    /// key the same as this one, or given twice, is left out.
+    pub fn with_retired(mut self, retired: Vec<Fingerprinter>) -> Self {
+        for mut old in retired {
+            if old.key_id != self.key_id && self.retired.iter().all(|r| r.key_id != old.key_id) {
+                old.retired.clear();
+                self.retired.push(old);
+            }
+        }
+        self
     }
+
+    /// Which key this is, as 16 hex digits. Safe to store and show: it's a keyed hash of
+    /// a fixed text, which tells nothing about the key.
+    pub fn key_id(&self) -> &str {
+        &self.key_id
+    }
+
+    /// The retired keys' ids.
+    pub fn retired_key_ids(&self) -> Vec<String> {
+        self.retired.iter().map(|k| k.key_id.clone()).collect()
+    }
+
+    /// The fingerprint, with the current key.
+    pub fn fingerprint(&self, identity: &Sensitive) -> Vec<u8> {
+        hmac(&self.key, identity.expose().as_bytes())
+    }
+
+    /// The fingerprint with each key held, the current one first: what an account
+    /// already open may have while a rotation is under way.
+    pub fn all_fingerprints(&self, identity: &Sensitive) -> Vec<Vec<u8>> {
+        std::iter::once(self)
+            .chain(&self.retired)
+            .map(|k| k.fingerprint(identity))
+            .collect()
+    }
+
+    /// The fingerprint with the key whose id is `key_id` (the current one or a retired
+    /// one), if it's held.
+    pub fn fingerprint_with(&self, key_id: &str, identity: &Sensitive) -> Option<Vec<u8>> {
+        std::iter::once(self)
+            .chain(&self.retired)
+            .find(|k| k.key_id == key_id)
+            .map(|k| k.fingerprint(identity))
+    }
+}
+
+fn hmac(key: &[u8], data: &[u8]) -> Vec<u8> {
+    // Can't fail: HMAC accepts a key of any length.
+    let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(key).expect("HMAC takes any key size");
+    mac.update(data);
+    mac.finalize().into_bytes().to_vec()
 }
 
 /// Base64 for sending a sealed value as JSON.
@@ -450,5 +550,79 @@ mod tests {
             f1.fingerprint(&id),
             f1.fingerprint(&Sensitive::new("us_bank:021000021:123456780"))
         );
+    }
+
+    #[test]
+    fn retired_keys_still_open_what_they_sealed() {
+        let (old, old_public) = keys();
+        let (new, new_public) = keys();
+        let number = Sensitive::new("123456789");
+        let by_old = old_public.seal("ACC-1", &number).unwrap();
+        let by_new = new_public.seal("ACC-1", &number).unwrap();
+        let file_by_old = old_public.seal_file("ach-1.ach", b"file").unwrap();
+
+        assert_eq!(new.open("ACC-1", &by_old), Err(SealError::WrongKey));
+        let old_id = old.sealing_key().key_id_hex();
+        let both = new.with_retired(vec![old]);
+        assert_eq!(both.retired_key_ids(), vec![old_id]);
+        assert_eq!(both.open("ACC-1", &by_old).unwrap(), number);
+        assert_eq!(both.open("ACC-1", &by_new).unwrap(), number);
+        assert_eq!(
+            &*both.open_file("ach-1.ach", &file_by_old).unwrap(),
+            b"file"
+        );
+        assert!(
+            both.open("ACC-2", &by_old).is_err(),
+            "still bound to its account"
+        );
+        assert!(both.is_current(&by_new));
+        assert!(!both.is_current(&by_old));
+        assert!(!both.is_current(b"x"));
+        assert_eq!(
+            both.sealing_key().key_id_hex(),
+            new_public.key_id_hex(),
+            "seals with the current key"
+        );
+    }
+
+    #[test]
+    fn a_retired_key_like_the_current_one_is_left_out() {
+        let g = generate_keys();
+        let key = || OpeningKey::from_base64(&g.seal_private_key).unwrap();
+        assert!(key().with_retired(vec![key()]).retired_key_ids().is_empty());
+        let f = || Fingerprinter::from_base64(&g.fingerprint_key).unwrap();
+        assert!(f().with_retired(vec![f()]).retired_key_ids().is_empty());
+    }
+
+    #[test]
+    fn fingerprint_keys_have_ids_and_retired_ones_are_kept() {
+        let (g1, g2) = (generate_keys(), generate_keys());
+        let old = Fingerprinter::from_base64(&g1.fingerprint_key).unwrap();
+        let new = Fingerprinter::from_base64(&g2.fingerprint_key).unwrap();
+        let (old_id, new_id) = (old.key_id().to_string(), new.key_id().to_string());
+        assert_eq!(old_id.len(), 16);
+        assert_ne!(old_id, new_id);
+        assert_eq!(
+            Fingerprinter::from_base64(&g1.fingerprint_key)
+                .unwrap()
+                .key_id(),
+            old_id,
+            "the same key, the same id"
+        );
+        let identity = Sensitive::new("bank:123456789");
+        let (by_old, by_new) = (old.fingerprint(&identity), new.fingerprint(&identity));
+        let both = new.with_retired(vec![old]);
+        assert_eq!(
+            both.fingerprint(&identity),
+            by_new,
+            "made with the current key"
+        );
+        assert_eq!(
+            both.all_fingerprints(&identity),
+            vec![by_new.clone(), by_old.clone()]
+        );
+        assert_eq!(both.fingerprint_with(&old_id, &identity), Some(by_old));
+        assert_eq!(both.fingerprint_with(&new_id, &identity), Some(by_new));
+        assert_eq!(both.fingerprint_with("0000000000000000", &identity), None);
     }
 }
