@@ -33,7 +33,7 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 serde = { version = "1", features = ["derive"] }
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "macros", "migrate", "chrono", "rust_decimal"] }
 tokio = { version = "1", features = ["full"] }
-tower-http = { version = "0.6", features = ["trace", "set-header", "timeout"] }
+tower-http = { version = "0.7", features = ["trace", "set-header", "timeout"] }
 tracing = "0.1"
 # The JSON API's types, written as TypeScript for the frontend (crates/common/src/webapi.rs).
 ts-rs = "12"
