@@ -474,7 +474,13 @@ Settlement read them.
   waiting on the card rail, logging each in the audit log as `migration`. CVVs were never
   taken or stored.
 - **Status:** `active` ⇄ `frozen`, and either can become `closed`, which is final. Other
-  moves are refused with 409. No delete: accounts are closed, never removed.
+  moves are refused with 409. No delete: accounts are closed, never removed. A
+  **deposit** closes only at 0.00 and with nothing in flight: while it holds money (or
+  is overdrawn), or while an instruction from or into it is pending or awaiting the
+  bank, closing is refused with 409 saying what's left. Move the money out with an
+  ordinary transfer or payment first, and let instructions finish or cancel them. The
+  check holds the deposit's ledger lock to the commit, and a new instruction looks
+  again under that lock, so none slips in as it closes.
 - **Accounts from before the families** (one `accounts` table, all `ACC-`) became EXT-
   accounts with the same number (`ACC-00001001` → `EXT-00001001`) in the migration
   `20261128000000_account_families.sql`, and their instructions were rewritten to match.

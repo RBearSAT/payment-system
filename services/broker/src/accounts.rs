@@ -676,6 +676,9 @@ async fn change_status(
     let table = table(family);
 
     let mut tx = s.db.begin().await?;
+    if family == AccountFamily::Bank && next == AccountStatus::Closed {
+        require_empty_to_close(&mut tx, id).await?;
+    }
     let updated: Option<String> = sqlx::query_scalar(AssertSqlSafe(format!(
         "UPDATE {table} SET status = $1, updated_at = now()
          WHERE id = $2 AND status = ANY($3)
@@ -719,6 +722,59 @@ async fn change_status(
             }))
         }
     }
+}
+
+/// A deposit closes only once it holds nothing and nothing is on its way from or into
+/// it: 409 otherwise, saying what's left. Its ledger lock is held to the commit, so an
+/// instruction can't slip in between this check and the close (instructions take the
+/// same lock, then look again whether the account is still open).
+async fn require_empty_to_close(conn: &mut PgConnection, id: i64) -> Result<(), AppError> {
+    let row: Option<(String, String)> =
+        sqlx::query_as("SELECT account_ref, kind FROM bank_accounts WHERE id = $1 FOR UPDATE")
+            .bind(id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    let Some((account_ref, kind)) = row else {
+        return Ok(()); // the update finds nothing either: 404
+    };
+    if kind != AccountKind::Deposit.as_str() {
+        return Ok(());
+    }
+    crate::ledger::lock(conn, &[&account_ref]).await?;
+    let in_flight: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM payment_instructions
+         WHERE (debtor_account = $1 OR creditor_account = $1)
+           AND status IN ('pending', 'submitted')",
+    )
+    .bind(&account_ref)
+    .fetch_one(&mut *conn)
+    .await?;
+    if in_flight > 0 {
+        return Err(AppError::Conflict(format!(
+            "{account_ref} can't be closed while {in_flight} instruction{} from or into it \
+             {} still pending or awaiting the bank: let {} finish, or cancel {}, first",
+            if in_flight == 1 { "" } else { "s" },
+            if in_flight == 1 { "is" } else { "are" },
+            if in_flight == 1 { "it" } else { "them" },
+            if in_flight == 1 { "it" } else { "them" },
+        )));
+    }
+    let balance = crate::ledger::posted(conn, &account_ref).await?;
+    if balance != 0 {
+        let amount = common::money::format_amount(balance.abs(), "USD");
+        return Err(AppError::Conflict(if balance > 0 {
+            format!(
+                "{account_ref} still holds {amount} USD: move it to another account (a \
+                 transfer or a payment) before closing it"
+            )
+        } else {
+            format!(
+                "{account_ref} is overdrawn by {amount} USD: it must be brought back to \
+                 0.00 before it can be closed"
+            )
+        }));
+    }
+    Ok(())
 }
 
 /// `PUT /v1/{family}/{id}/owner`: an admin gives the account to someone else. It keeps
