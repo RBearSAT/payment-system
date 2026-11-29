@@ -10,6 +10,7 @@ import { Billers } from "./pages/Billers";
 import { Bills } from "./pages/Bills";
 import { Funding } from "./pages/Funding";
 import { Home } from "./pages/Home";
+import { Instructions } from "./pages/Instructions";
 import { Overview } from "./pages/Overview";
 import { Statement } from "./pages/Statement";
 import { WebCheck } from "./pages/WebCheck";
@@ -25,6 +26,10 @@ export const PAGES: Record<string, () => JSX.Element> = {
   "/accounts": Accounts,
   "/accounts/accounts/:id": Statement,
   "/money/accounts": Funding,
+  // One page for each app built on instruction_pages: it reads which from its path.
+  "/money/transfers": Instructions,
+  "/money/disbursements": Instructions,
+  "/money/bill-payments": Instructions,
   "/money/bill-payments/bills": Bills,
   "/money/bill-payments/billers": Billers,
   // Every component's: one page, which reads the component from its path.

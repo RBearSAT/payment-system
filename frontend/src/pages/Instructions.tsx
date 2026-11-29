@@ -1,0 +1,463 @@
+// The instructions page of Funds Transfer (/money/transfers), Disbursements
+// (/money/disbursements) and Bill Payment (/money/bill-payments): the list with status
+// tabs, the new-instruction form, Cancel for a pending one, and a payee abroad's quote
+// to confirm. From {base}/api/{slug}; the same pages as
+// crates/common/templates/instructions.html and quote.html.
+import { useState, type FormEvent } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Link, useLocation, useSearchParams } from "react-router";
+import { ApiFailure, api } from "../api/client";
+import type { Done } from "../api/generated/Done";
+import type { FxQuote } from "../api/generated/FxQuote";
+import type { InstructionRow } from "../api/generated/InstructionRow";
+import type { InstructionStep } from "../api/generated/InstructionStep";
+import type { Instructions as Data } from "../api/generated/Instructions";
+import { ErrorCard, Layout } from "../Layout";
+
+/** Each app's page, by its base: which instructions its API path names. */
+const SLUGS: Record<string, string> = {
+  "/money/transfers": "transfers",
+  "/money/disbursements": "disbursements",
+  "/money/bill-payments": "bill-payments",
+};
+const STATUSES = ["", "pending", "submitted", "completed", "failed", "cancelled"];
+const tabLabel = (s: string) => (s ? s[0].toUpperCase() + s.slice(1) : "All");
+
+type Notice = { text: string; isError: boolean };
+type Form = {
+  amount: string;
+  currency: string;
+  debtor_account: string;
+  creditor_account: string;
+  reference: string;
+  idempotency_key: string;
+};
+
+/** One per form: the same form sent twice (or confirmed twice) makes one instruction. */
+function newKey(): string {
+  if (globalThis.crypto?.randomUUID) return globalThis.crypto.randomUUID();
+  return Array.from({ length: 32 }, () => Math.floor(Math.random() * 16).toString(16)).join("");
+}
+
+const blank = (): Form => ({
+  amount: "",
+  currency: "USD",
+  debtor_account: "",
+  creditor_account: "",
+  reference: "",
+  idempotency_key: newKey(),
+});
+
+function said(e: unknown): string {
+  return e instanceof ApiFailure ? e.message : "The Bank isn't responding just now. Try again shortly.";
+}
+
+export function Instructions() {
+  const base = useLocation().pathname.replace(/\/$/, "");
+  const slug = SLUGS[base] ?? "";
+  const api_path = `${base}/api/${slug}`;
+  const [params] = useSearchParams();
+  const status = params.get("status") ?? "";
+  const { data, error } = useQuery({
+    queryKey: ["instructions", base, status],
+    queryFn: () => api.get<Data>(status ? `${api_path}?status=${encodeURIComponent(status)}` : api_path),
+  });
+  const queries = useQueryClient();
+  const [notice, setNotice] = useState<Notice | null>(null);
+  const [form, setForm] = useState<Form>(blank);
+  const [problem, setProblem] = useState<string | null>(null);
+  const [quote, setQuote] = useState<{ quote: FxQuote; notice: string | null } | null>(null);
+
+  // What a create or a confirm led to: made, a quote to confirm, or refused (the form
+  // comes back with what was typed, and why).
+  const answered = {
+    onSuccess: (step: InstructionStep) => {
+      if (step.step === "quote") {
+        setQuote({ quote: step.quote, notice: step.notice });
+        return;
+      }
+      setQuote(null);
+      setProblem(null);
+      setForm(blank());
+      setNotice({ text: step.message, isError: false });
+      void queries.invalidateQueries({ queryKey: ["instructions", base] });
+    },
+    onError: (e: unknown) => {
+      setQuote(null);
+      setProblem(said(e));
+    },
+  };
+  const create = useMutation({ mutationFn: () => api.post<InstructionStep>(api_path, form), ...answered });
+  const confirm = useMutation({
+    mutationFn: (q: FxQuote) =>
+      api.post<InstructionStep>(`${api_path}/confirm`, {
+        quote_id: q.quote_id,
+        amount_minor: q.amount_minor,
+        currency: q.currency,
+        debtor_account: q.debtor_account,
+        creditor_account: q.creditor_account,
+        reference: q.reference,
+        idempotency_key: q.idempotency_key,
+      }),
+    ...answered,
+  });
+
+  const title = quote ? `Confirm ${data?.mixed ? "payment" : (data?.noun ?? "").toLowerCase()}` : (data?.plural ?? "");
+  return (
+    <Layout base={base} title={title || "…"}>
+      {error ? (
+        <ErrorCard error={error} back={{ href: "/money", label: "Money" }} />
+      ) : !data ? (
+        <p className="muted">Loading…</p>
+      ) : quote ? (
+        <QuoteCard
+          data={data}
+          quote={quote.quote}
+          notice={quote.notice}
+          busy={confirm.isPending}
+          onConfirm={() => confirm.mutate(quote.quote)}
+          onCancel={() => setQuote(null)}
+        />
+      ) : (
+        <>
+          <h1>{data.plural}</h1>
+          {notice && (
+            <p className={`notice${notice.isError ? " error" : ""}`} role="status">
+              {notice.text}
+            </p>
+          )}
+          <NewInstruction
+            data={data}
+            form={form}
+            setForm={setForm}
+            problem={problem}
+            busy={create.isPending}
+            onSubmit={() => {
+              setNotice(null);
+              create.mutate();
+            }}
+          />
+          <nav className="tabs" aria-label="Filter by status">
+            {STATUSES.map((s) => (
+              <Link
+                key={s || "all"}
+                to={s ? `?status=${s}` : "."}
+                className={s === status ? "active" : undefined}
+                aria-current={s === status ? "page" : undefined}
+                onClick={() => setNotice(null)}
+              >
+                {tabLabel(s)}
+              </Link>
+            ))}
+          </nav>
+          <Rows data={data} apiPath={api_path} base={base} say={setNotice} />
+        </>
+      )}
+    </Layout>
+  );
+}
+
+function NewInstruction({
+  data,
+  form,
+  setForm,
+  problem,
+  busy,
+  onSubmit,
+}: {
+  data: Data;
+  form: Form;
+  setForm: (f: (old: Form) => Form) => void;
+  problem: string | null;
+  busy: boolean;
+  onSubmit: () => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const field = (name: keyof Form) => (e: { target: { value: string } }) =>
+    setForm((f) => ({ ...f, [name]: e.target.value }));
+  const submit = (e: FormEvent) => {
+    e.preventDefault();
+    onSubmit();
+  };
+  const noun = data.noun.toLowerCase();
+  return (
+    <details
+      className="card new-form"
+      open={open || problem != null}
+      onToggle={(e) => setOpen(e.currentTarget.open)}
+    >
+      <summary>+ New {noun}</summary>
+      {problem && <p className="form-error">{problem}</p>}
+      <form onSubmit={submit} className="form-grid" autoComplete="off">
+        <label>
+          Amount
+          <input value={form.amount} onChange={field("amount")} inputMode="decimal" placeholder="125.50" required />
+        </label>
+        <label>
+          Currency
+          <input
+            value={form.currency}
+            onChange={field("currency")}
+            maxLength={3}
+            pattern="[A-Za-z]{3}"
+            title="3-letter code, e.g. USD"
+            required
+            className="upper"
+          />
+        </label>
+        <label className="wide">
+          {data.from_label} <span className="hint">debtor</span>
+          <select value={form.debtor_account} onChange={field("debtor_account")} required>
+            <option value="">Choose an account…</option>
+            {data.from_choices.map((c) => (
+              <option key={c.account_ref} value={c.account_ref}>
+                {c.label}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label className="wide">
+          {data.to_label}{" "}
+          <span className="hint">
+            creditor
+            {data.add_account && (
+              <>
+                {" · "}
+                <a href={data.add_account.href}>{data.add_account.label}</a>
+              </>
+            )}
+          </span>
+          <select value={form.creditor_account} onChange={field("creditor_account")} required>
+            <option value="">Choose an account…</option>
+            {data.to_choices.map((c) => (
+              <option key={c.account_ref} value={c.account_ref}>
+                {c.label}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label className="wide">
+          Reference <span className="hint">optional</span>
+          <input
+            value={form.reference}
+            onChange={field("reference")}
+            maxLength={140}
+            placeholder={data.reference_placeholder}
+          />
+        </label>
+        <div className="wide">
+          <button type="submit" disabled={busy}>
+            {busy ? "Creating…" : `Create ${noun}`}
+          </button>
+        </div>
+        {/* Fixed text from the app's code (a link or two), never user input. */}
+        <p className="wide muted form-note" dangerouslySetInnerHTML={{ __html: data.form_note }} />
+      </form>
+    </details>
+  );
+}
+
+function Rows({
+  data,
+  apiPath,
+  base,
+  say,
+}: {
+  data: Data;
+  apiPath: string;
+  base: string;
+  say: (n: Notice | null) => void;
+}) {
+  if (data.rows.length === 0) {
+    return (
+      <section className="card flush">
+        <p className="empty muted">
+          {data.filter
+            ? `No ${data.filter} ${data.slug}.`
+            : `No ${data.slug} yet. Use "+ New ${data.noun.toLowerCase()}" above to create one.`}
+        </p>
+      </section>
+    );
+  }
+  return (
+    <section className="card flush">
+      <div className="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>#</th>
+              {data.mixed && <th>Kind</th>}
+              <th>Created (UTC)</th>
+              <th>From → To</th>
+              <th>Reference</th>
+              <th>Rail</th>
+              <th className="num">Amount</th>
+              <th>Status</th>
+              <th>
+                <span className="sr-only">Actions</span>
+              </th>
+            </tr>
+          </thead>
+          <tbody>
+            {data.rows.map((p) => (
+              <Row key={p.id} p={p} mixed={data.mixed} apiPath={apiPath} base={base} say={say} />
+            ))}
+          </tbody>
+        </table>
+      </div>
+      {data.rows.length >= data.limit && <p className="muted table-note">Showing the latest {data.limit}.</p>}
+    </section>
+  );
+}
+
+function Row({
+  p,
+  mixed,
+  apiPath,
+  base,
+  say,
+}: {
+  p: InstructionRow;
+  mixed: boolean;
+  apiPath: string;
+  base: string;
+  say: (n: Notice | null) => void;
+}) {
+  const queries = useQueryClient();
+  const cancel = useMutation({
+    mutationFn: () => api.post<Done>(`${apiPath}/${p.id}/cancel`, {}),
+    onSuccess: (done) => say({ text: done.message, isError: false }),
+    onError: (e) => say({ text: said(e), isError: true }),
+    onSettled: () => void queries.invalidateQueries({ queryKey: ["instructions", base] }),
+  });
+  return (
+    <tr>
+      <td className="muted">{p.id}</td>
+      {mixed && <td>{p.kind}</td>}
+      <td className="nowrap">
+        {p.created}
+        <div className="muted">by {p.submitted_by}</div>
+      </td>
+      <td>
+        <div>
+          <code>{p.from.account_ref}</code> {p.from.detail && <span className="muted">{p.from.detail}</span>}
+        </div>
+        <div>
+          → <code>{p.to.account_ref}</code> {p.to.detail && <span className="muted">{p.to.detail}</span>}
+        </div>
+      </td>
+      <td>{p.reference}</td>
+      <td className="nowrap">
+        {p.rail}
+        {p.batch && (
+          <div className="muted">
+            <a href={`/money/settlement/batches/${p.batch}`}>batch #{p.batch}</a>
+          </div>
+        )}
+      </td>
+      <td className="num nowrap">
+        <strong>{p.amount}</strong> {p.currency}
+        {p.fx_note && <div className="muted fx-note">{p.fx_note}</div>}
+      </td>
+      <td>
+        <span className={`status status-${p.status}`}>{p.status}</span>
+        {p.failure_reason && <div className="muted failure-reason">{p.failure_reason}</div>}
+      </td>
+      <td className="row-actions">
+        {p.can_cancel ? (
+          <button className="small secondary" disabled={cancel.isPending} onClick={() => cancel.mutate()}>
+            Cancel
+          </button>
+        ) : (
+          // Its file has gone to the bank; the answer is recorded in the Settlement app.
+          p.awaiting_bank && <span className="muted">Awaiting the bank</span>
+        )}
+      </td>
+    </tr>
+  );
+}
+
+function QuoteCard({
+  data,
+  quote: q,
+  notice,
+  busy,
+  onConfirm,
+  onCancel,
+}: {
+  data: Data;
+  quote: FxQuote;
+  notice: string | null;
+  busy: boolean;
+  onConfirm: () => void;
+  onCancel: () => void;
+}) {
+  const noun = data.mixed ? "payment" : data.noun.toLowerCase();
+  return (
+    <>
+      <h1>Confirm {noun} abroad</h1>
+      <p className="muted">Paid through the Bank's correspondent bank, at the rate below.</p>
+      {notice && (
+        <p className="notice error" role="status">
+          {notice}
+        </p>
+      )}
+      <section className="card">
+        <dl className="quote">
+          <dt>From</dt>
+          <dd>
+            <code>{q.debtor_account}</code> <span className="muted">{q.from}</span>
+          </dd>
+          <dt>To</dt>
+          <dd>
+            <code>{q.creditor_account}</code> <span className="muted">{q.to}</span>
+          </dd>
+          <dt>You send</dt>
+          <dd>
+            {q.send} {q.source_currency}
+          </dd>
+          <dt>Fee</dt>
+          <dd>
+            {q.fee} {q.source_currency}{" "}
+            <span className="muted">(the Bank's flat fee for a {q.rail_short} payment)</span>
+          </dd>
+          <dt>Total from your account</dt>
+          <dd>
+            <strong>{q.total}</strong> {q.source_currency}
+          </dd>
+          <dt>They receive</dt>
+          <dd>
+            <strong>{q.receive}</strong> {q.target_currency}
+          </dd>
+          <dt>Rate</dt>
+          <dd>
+            1 {q.source_currency} = {q.rate} {q.target_currency}{" "}
+            <span className="muted">
+              (mid-market {q.mid_rate}, less the Bank's {q.margin})
+            </span>
+          </dd>
+          <dt>Goes by</dt>
+          <dd>{q.rail}</dd>
+          {q.reference && (
+            <>
+              <dt>Reference</dt>
+              <dd>{q.reference}</dd>
+            </>
+          )}
+        </dl>
+        <p>
+          This rate holds until <strong>{q.expires} UTC</strong> (two minutes from the quote). After that, you'll be
+          offered a new one.
+        </p>
+        <div className="inline-form">
+          <button onClick={onConfirm} disabled={busy}>
+            {busy ? "Paying…" : "Confirm and pay"}
+          </button>
+          <button className="secondary" onClick={onCancel} disabled={busy}>
+            Cancel
+          </button>
+        </div>
+      </section>
+    </>
+  );
+}
