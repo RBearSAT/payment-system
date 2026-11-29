@@ -4245,6 +4245,39 @@ def api_tests():
         s, js, _, _ = req(b, "POST", f"{ext}/{new_id}/status", body={"status": "closed"})
         check("... and closes it", s == 200 and js["message"].endswith(" is now closed."), f"{s} {js}")
 
+    # My bills, as the frontend reads and writes them.
+    bp = "/money/bill-payments/api"
+    row = psql("SELECT id || '|' || name FROM billers WHERE status = 'active' AND added_by IS NULL ORDER BY id LIMIT 1")
+    if row:
+        biller_id, biller_name = row.split("|", 1)
+        s, js, _, _ = req(b, "GET", f"{bp}/billers?q={urllib.parse.quote(biller_name[:4])}", headers=bob_h)
+        check(f"{bp}/billers?q=: the directory search finds {biller_name}",
+              s == 200 and any(h["id"] == biller_id and h["paid_by"] for h in js), f"{s} {str(js)[:200]}")
+        s, js, _, _ = req(b, "GET", f"{bp}/billers?q=x", headers=bob_h)
+        check("... one letter: a 400 that says why", s == 400 and js["error"] == "bad_request", f"{s} {js}")
+        s, js, _, _ = req(b, "GET", f"{bp}/billers/{biller_id}", headers=bob_h)
+        check("... and one biller, to add a bill with", s == 200 and js["name"] == biller_name, f"{s} {js}")
+        s, js, _, _ = req(b, "POST", f"{bp}/bills", body={"biller_id": int(biller_id), "customer_number": "55012345",
+                                                          "nickname": "API bill", "owner": ""}, headers=bob_h)
+        bill_id = (js or {}).get("id")
+        check(f"POST {bp}/bills as bob: opened, and it says so",
+              s == 200 and bill_id and re.fullmatch(r"Bill BIL-\d+ opened\.", js["message"]), f"{s} {js}")
+        s, js, _, _ = req(b, "GET", f"{bp}/bills", headers=bob_h)
+        mine = [r for r in (js or {}).get("rows", []) if r["id"] == bill_id]
+        check("... bob's bills have it, masked, under its biller, with no admin actions",
+              s == 200 and js["admin"] is False and len(mine) == 1 and mine[0]["number"].endswith("2345")
+              and "55012345" not in json.dumps(js) and biller_name in mine[0]["biller"]
+              and mine[0]["nickname"] == "API bill" and not mine[0]["can_close"], f"{s} {str(js)[:300]}")
+        if bill_id:
+            s, js, _, _ = req(b, "POST", f"{bp}/bills/{bill_id}/status", body={"status": "closed"})
+            check("... alice closes it: it says so", s == 200 and js["message"].endswith(" is now closed."), f"{s} {js}")
+            s, js, _, _ = req(b, "POST", f"{bp}/bills/{bill_id}/owner", body={"owner": "alice"})
+            check("... and gives it to herself", s == 200 and js["message"].endswith(" now belongs to alice."), f"{s} {js}")
+            s, js, _, _ = req(b, "POST", f"{bp}/bills/{bill_id}/status", body={"status": "closed"})
+            check("... closing it again: a 400, already closed", s == 400 and "already closed" in js["message"], f"{s} {js}")
+    else:
+        check("a shared biller, to add a bill with through the API", False, "none found")
+
     # An account's statement, as the frontend reads it: one with lines, not bob's.
     row = psql("SELECT b.id || ' ' || b.account_ref FROM bank_accounts b WHERE b.kind = 'deposit' "
                "AND b.owner <> 'bob' AND EXISTS (SELECT 1 FROM ledger_lines l WHERE l.account = b.account_ref) "

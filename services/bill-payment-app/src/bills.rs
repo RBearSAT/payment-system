@@ -49,7 +49,7 @@ use common::{
 use serde::Deserialize;
 
 /// How many bills the list shows (newest first).
-const LIST_LIMIT: i64 = 50;
+pub(crate) const LIST_LIMIT: i64 = 50;
 
 pub fn routes() -> Router<AppContext> {
     Router::new()
@@ -63,29 +63,29 @@ pub fn routes() -> Router<AppContext> {
 }
 
 /// One bill, formatted for display, with the actions its status allows.
-struct Row {
+pub(crate) struct Row {
     /// Admins: the owner's heading, on their first row.
-    head: Option<OwnerHead>,
-    id: i64,
-    account_ref: String,
+    pub(crate) head: Option<OwnerHead>,
+    pub(crate) id: i64,
+    pub(crate) account_ref: String,
     /// Its nickname.
-    name: String,
+    pub(crate) name: String,
     /// The biller's name.
-    kind: String,
+    pub(crate) kind: String,
     /// Always masked, e.g. "XXXX2345".
-    number: String,
-    status: AccountStatus,
-    opened: String,
+    pub(crate) number: String,
+    pub(crate) status: AccountStatus,
+    pub(crate) opened: String,
     /// Who it belongs to (shown to admins).
-    owner: String,
-    can_freeze: bool,
-    can_unfreeze: bool,
-    can_close: bool,
+    pub(crate) owner: String,
+    pub(crate) can_freeze: bool,
+    pub(crate) can_unfreeze: bool,
+    pub(crate) can_close: bool,
 }
 
 impl Row {
     /// Only admins freeze or close, so a user's page offers neither.
-    fn new(a: Account, admin: bool) -> Self {
+    pub(crate) fn new(a: Account, admin: bool) -> Self {
         let s = a.status;
         Self {
             head: None,
@@ -131,7 +131,7 @@ fn with_filter(base: String, filter: Option<AccountStatus>) -> String {
     }
 }
 
-fn parse_filter(raw: Option<&str>) -> Result<Option<AccountStatus>, PageError> {
+pub(crate) fn parse_filter(raw: Option<&str>) -> Result<Option<AccountStatus>, PageError> {
     match raw {
         None | Some("") => Ok(None),
         Some(s) => s.parse().map(Some).map_err(PageError::BadRequest),
@@ -182,7 +182,7 @@ struct StatusForm {
 }
 
 /// Why a status change was refused, in words.
-fn refusal(account: &Account, next: AccountStatus) -> Notice {
+pub(crate) fn refusal(account: &Account, next: AccountStatus) -> Notice {
     Notice::error(if account.status == next {
         format!(
             "Bill {} is already {}.",
@@ -205,7 +205,7 @@ fn refusal(account: &Account, next: AccountStatus) -> Notice {
 // ---- Bills ----
 
 /// An owner typed into a form: blank means the person signed in.
-fn owner_field(raw: &str) -> Option<String> {
+pub(crate) fn owner_field(raw: &str) -> Option<String> {
     let owner = raw.trim();
     (!owner.is_empty()).then(|| owner.to_string())
 }
@@ -244,14 +244,14 @@ impl BillsQuery {
 #[derive(Deserialize)]
 pub struct BillForm {
     #[serde(default)]
-    biller_id: i64,
+    pub(crate) biller_id: i64,
     #[serde(default)]
-    nickname: String,
+    pub(crate) nickname: String,
     #[serde(default)]
-    customer_number: Sensitive,
+    pub(crate) customer_number: Sensitive,
     /// Admins only: whose bill it is (blank: the admin's own).
     #[serde(default)]
-    owner: String,
+    pub(crate) owner: String,
 }
 
 /// What the bill form shows again: never the customer number.
@@ -262,23 +262,23 @@ pub struct BillValues {
 }
 
 /// A biller, formatted for display.
-struct BillerRow {
-    id: i64,
-    name: String,
-    category: &'static str,
-    address: String,
-    city: String,
-    paid_by: &'static str,
-    electronic: bool,
-    retired: bool,
+pub(crate) struct BillerRow {
+    pub(crate) id: i64,
+    pub(crate) name: String,
+    pub(crate) category: &'static str,
+    pub(crate) address: String,
+    pub(crate) city: String,
+    pub(crate) paid_by: &'static str,
+    pub(crate) electronic: bool,
+    pub(crate) retired: bool,
     /// Admins only: "Routing 021000021 · Checking · XXXXXX0001".
-    bank: String,
+    pub(crate) bank: String,
     /// Admins, private billers: who added it.
-    added_by: String,
+    pub(crate) added_by: String,
     /// Admins, private billers: the shared biller it likely copies.
-    duplicate_of: Option<i64>,
+    pub(crate) duplicate_of: Option<i64>,
     /// Admins: the current values, for the edit form.
-    raw: Biller,
+    pub(crate) raw: Biller,
 }
 
 impl From<Biller> for BillerRow {
