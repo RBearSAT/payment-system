@@ -3951,12 +3951,13 @@ def stuck_batch_tests(R):
     page = lambda bid: req(P["settlement"], "GET", f"/api/batches/{bid}")
     finish = lambda bid, **body: req(P["settlement"], "POST", f"/api/batches/{bid}/finish", body=body)
 
-    s, payee, _, _ = broker("POST", "/v1/external-accounts", {"name": "Stuck Batch Payee", "details": {
-        "kind": "us_bank", "routing_number": "021000021", "account_number": "6600660066",
-        "account_type": "checking"}})
-    s, p1, text, _ = instr("payment", 444, "USD", R["Jane Doe"], payee.get("account_ref"), "stuck, at home")
-    ok, b1, why = claim("ach", p1.get("id"))
-    check("(an ACH batch claimed by an outbox that's gone, backdated)", ok, why)
+    # At home: checks, a rail nothing else is waiting on here (each claim takes only ours).
+    s, sb, _, _ = add_biller("Stuck Check Co", "other", addr("4 Stall St", "Salem", "OR", "97301"))
+    s, bill, _, _ = open_bill(sb["id"], "STUCK0042")
+    PLAIN.add("STUCK0042")
+    s, p1, text, _ = instr("bill_payment", 444, "USD", R["Jane Doe"], bill.get("account_ref"), "stuck, at home")
+    ok, b1, why = claim("check", p1.get("id"))
+    check("(a check batch claimed by an outbox that's gone, backdated)", ok, why)
     if not ok:
         return
     s, js, _, _ = page(b1["id"])
@@ -3986,7 +3987,7 @@ def stuck_batch_tests(R):
     check("... and its page offers nothing more", s == 200 and js.get("finish") is None, str(js.get("finish")))
 
     # Marked written: it was sent, so the bank's answers are recorded as usual.
-    ok, b2, why = claim("ach", p1.get("id"))
+    ok, b2, why = claim("check", p1.get("id"))
     check("(claimed again by the gone outbox)", ok, why)
     if ok:
         s, js, text, _ = finish(b2["id"], action="written", reason="sent by hand on Monday", confirmed=True)
@@ -3998,8 +3999,8 @@ def stuck_batch_tests(R):
         check("... and its payment takes a bank result", s == 200, f"{s} {text[:160]}")
 
     # Too fresh: its outbox may still be at work.
-    s, p3, _, _ = instr("payment", 555, "USD", R["Jane Doe"], payee.get("account_ref"), "stuck, fresh")
-    ok, b3, why = claim("ach", p3.get("id"), stale=False)
+    s, p3, _, _ = instr("bill_payment", 555, "USD", R["Jane Doe"], bill.get("account_ref"), "stuck, fresh")
+    ok, b3, why = claim("check", p3.get("id"), stale=False)
     check("(another, claimed just now)", ok, why)
     if ok:
         s, js, _, _ = page(b3["id"])
