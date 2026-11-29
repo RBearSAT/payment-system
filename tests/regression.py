@@ -4178,6 +4178,20 @@ def api_tests():
     check("/money/api/app has Money's description", js["description"] == "Every part of moving money in one place.",
           str(js.get("description")))
 
+    # Every component's connectivity check, as the frontend reads it.
+    for base, name in (("/accounts", "Account Management"), ("/money", "Money"),
+                       ("/money/transfers", "Funds Transfer"), ("/money/disbursements", "Disbursements"),
+                       ("/money/bill-payments", "Bill Payment"), ("/money/accounts", "External accounts"),
+                       ("/money/settlement", "Settlement")):
+        s, js, _, _ = req(b, "GET", f"{base}/api/connectivity")
+        check(f"{base}/api/connectivity: {name} → Broker → database, every hop up",
+              s == 200 and js["app"]["name"] == name and js["app"]["hostname"] and js["broker"]["reachable"] is True
+              and js["broker"]["hostname"] and js["broker"]["latency_ms"] is not None
+              and js["database"]["state"] == "ok" and js["database"]["target"]
+              and js["checked_at"].endswith(" UTC"), f"{s} {js}")
+    s, js, _, _ = req(b, "GET", "/money/settlement/api/connectivity", headers={"cookie": f"__Host-session={bob}"})
+    check("... Settlement's only for admins (403 for bob)", s == 403 and js["error"] == "admins_only", f"{s} {js}")
+
     s, js, _, _ = req(b, "GET", "/money/api/activity?actor=no%20good")
     check("a name that isn't one: 400 bad_request, in the page's words",
           s == 400 and js["error"] == "bad_request" and js["message"] == "That isn't a user name.", f"{s} {js}")

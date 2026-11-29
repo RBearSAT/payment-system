@@ -14,8 +14,9 @@ export function Layout({
 }: {
   /** The app's base path, e.g. "/money". */
   base: string;
-  /** The page's own title; the tab shows "{title} · Bank". */
-  title?: string;
+  /** The page's own title (or a function of the app's header); the tab shows
+   * "{title} · Bank". */
+  title?: string | ((app: AppHeader) => string);
   /** The page, or a function of the app's header that draws it. */
   children: ReactNode | ((app: AppHeader) => ReactNode);
 }) {
@@ -26,9 +27,10 @@ export function Layout({
   });
   const app = header.data;
 
+  const named = typeof title === "function" ? (app ? title(app) : undefined) : title;
   useEffect(() => {
-    document.title = `${title ?? app?.name ?? "Bank"} · Bank`;
-  }, [title, app?.name]);
+    document.title = `${named ?? app?.name ?? "Bank"} · Bank`;
+  }, [named, app?.name]);
   useEffect(() => {
     if (!app) return;
     const theme = `theme-${app.slug}`;

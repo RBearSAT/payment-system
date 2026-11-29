@@ -84,4 +84,15 @@ old_hosts = ["settlement.localhost"]
 # page off this list gives it back to its component.
 [web]
 url = "https://frontend:8443"
-pages = ["/web-check", "/money", "/money/activity"]
+pages = [
+  "/web-check",
+  "/money",
+  "/money/activity",
+  "/accounts/connectivity",
+  "/money/connectivity",
+  "/money/transfers/connectivity",
+  "/money/disbursements/connectivity",
+  "/money/bill-payments/connectivity",
+  "/money/accounts/connectivity",
+  "/money/settlement/connectivity",
+]

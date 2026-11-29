@@ -15,7 +15,7 @@
 //!   it is asked of Identity.
 //!
 //! Every app gets `GET {base}/api/app` (its header: name, theme, links, who's signed in)
-//! for free; an app adds its own endpoints by passing a router to
+//! and `GET {base}/api/connectivity` (its live check, [`Connectivity`]) for free; an app adds its own endpoints by passing a router to
 //! [`webapp::run_with_api`], with paths relative to `{base}/api`.
 //!
 //! The types the frontend reads derive `ts_rs::TS`: `cargo test` writes them as
@@ -169,6 +169,55 @@ pub(crate) async fn app_header(State(ctx): State<AppContext>) -> Json<AppHeader>
             .unwrap_or_default(),
         is_admin: users::acting_is_admin(),
     })
+}
+
+/// `GET {base}/api/connectivity`: the app's live check of every hop it depends on (app →
+/// Broker → database), as its Connectivity page shows it.
+#[derive(Debug, Serialize, TS)]
+#[ts(export)]
+pub struct Connectivity {
+    pub app: AppHop,
+    pub broker: BrokerHop,
+    pub database: DatabaseHop,
+    /// "2026-11-29 14:03:12 UTC".
+    pub checked_at: String,
+}
+
+/// This app: if it answered, it's up.
+#[derive(Debug, Serialize, TS)]
+#[ts(export)]
+pub struct AppHop {
+    pub name: String,
+    /// Its pod name in Kubernetes.
+    pub hostname: String,
+    pub version: String,
+}
+
+#[derive(Debug, Serialize, TS)]
+#[ts(export)]
+pub struct BrokerHop {
+    /// Where this app reaches it.
+    pub url: String,
+    pub reachable: bool,
+    /// What it says about itself, when it answered.
+    pub hostname: Option<String>,
+    pub version: Option<String>,
+    /// The round trip app → Broker → database → back.
+    pub latency_ms: Option<f64>,
+    pub error: Option<String>,
+}
+
+/// The database, as the Broker sees it.
+#[derive(Debug, Serialize, TS)]
+#[ts(export)]
+pub struct DatabaseHop {
+    /// "ok", "down", or "unknown" (the Broker didn't answer).
+    pub state: String,
+    /// "db:5432/payments", when the Broker answered.
+    pub target: Option<String>,
+    pub server_version: Option<String>,
+    pub latency_ms: Option<f64>,
+    pub error: Option<String>,
 }
 
 /// The Bank's `GET /api/shell`: who is signed in, and the functions they may use (the

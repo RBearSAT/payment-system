@@ -172,6 +172,7 @@ fn app_router(
     // Layers run outermost (last added) first: the cheap checks before Identity is asked.
     let api = api
         .route("/app", get(webapi::app_header))
+        .route("/connectivity", get(connectivity_json))
         .fallback(|| async { webapi::ApiError::Page(PageError::NotFound) })
         .method_not_allowed_fallback(|| async { webapi::ApiError::MethodNotAllowed })
         .layer(middleware::from_fn_with_state(
@@ -604,6 +605,52 @@ async fn connectivity(State(ctx): State<AppContext>) -> Result<Html<String>, Pag
         app: ctx.app,
         status: check(&ctx).await,
     })
+}
+
+/// The same check for the React frontend (`{base}/api/connectivity`).
+async fn connectivity_json(State(ctx): State<AppContext>) -> Json<webapi::Connectivity> {
+    Json(check(&ctx).await.into())
+}
+
+impl From<SystemStatus> for webapi::Connectivity {
+    fn from(s: SystemStatus) -> Self {
+        let database = webapi::DatabaseHop {
+            state: s.database_state().into(),
+            target: s.broker.status.as_ref().map(|b| b.database.target.clone()),
+            server_version: s
+                .broker
+                .status
+                .as_ref()
+                .and_then(|b| b.database.server_version.clone()),
+            latency_ms: s.broker.status.as_ref().and_then(|b| b.database.latency_ms),
+            error: s
+                .broker
+                .status
+                .as_ref()
+                .and_then(|b| b.database.error.clone()),
+        };
+        let (hostname, version) = match &s.broker.status {
+            Some(b) => (Some(b.hostname.clone()), Some(b.version.clone())),
+            None => (None, None),
+        };
+        webapi::Connectivity {
+            app: webapi::AppHop {
+                name: s.app.into(),
+                hostname: s.hostname,
+                version: s.version.into(),
+            },
+            broker: webapi::BrokerHop {
+                url: s.broker.url,
+                reachable: s.broker.reachable,
+                hostname,
+                version,
+                latency_ms: s.broker.latency_ms,
+                error: s.broker.error,
+            },
+            database,
+            checked_at: s.checked_at,
+        }
+    }
 }
 
 /// The same check as JSON, for curl and scripts.
