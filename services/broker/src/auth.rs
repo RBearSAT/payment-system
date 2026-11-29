@@ -29,11 +29,7 @@ use axum::{
     middleware::Next,
     response::Response,
 };
-use common::{
-    identity_token,
-    server::{bearer_token, secrets_match},
-    users::Role,
-};
+use common::{identity_token, server::bearer_token, users::Role};
 
 use crate::{AppState, Keys, error::AppError};
 
@@ -53,8 +49,8 @@ impl Caller {
     /// Who holds `token`, if anyone.
     fn from_token(keys: &Keys, token: &str) -> Option<Self> {
         // Check both, always, so the time taken doesn't say which one it nearly was.
-        let app = secrets_match(token.as_bytes(), keys.app_token.as_bytes());
-        let settlement = secrets_match(token.as_bytes(), keys.settlement_token.as_bytes());
+        let app = keys.app_token.accepts(token.as_bytes());
+        let settlement = keys.settlement_token.accepts(token.as_bytes());
         match (app, settlement) {
             (true, _) => Some(Self::App),
             (_, true) => Some(Self::Settlement),
@@ -260,14 +256,16 @@ fn identify(keys: &Keys, request: &Request) -> Result<Caller, AppError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use common::shared_token::SharedToken;
 
     fn keys() -> Keys {
         let g = sealing::generate_keys();
         Keys {
             sealing: sealing::SealingKey::from_base64(&g.seal_public_key).unwrap(),
             fingerprints: sealing::Fingerprinter::from_base64(&g.fingerprint_key).unwrap(),
-            settlement_token: zeroize::Zeroizing::new("s".repeat(40)),
-            app_token: zeroize::Zeroizing::new("a".repeat(40)),
+            settlement_token: SharedToken::new("SETTLEMENT_TOKEN", &"s".repeat(40), None).unwrap(),
+            app_token: SharedToken::new("APP_TOKEN", &"a".repeat(40), Some(&"o".repeat(40)))
+                .unwrap(),
             identity: identity_token::Verifier::from_base64(
                 &identity_token::generate_keys().unwrap().1,
                 identity_token::BROKER,
@@ -283,6 +281,11 @@ mod tests {
         assert_eq!(
             Caller::from_token(&k, &"s".repeat(40)),
             Some(Caller::Settlement)
+        );
+        assert_eq!(
+            Caller::from_token(&k, &"o".repeat(40)),
+            Some(Caller::App),
+            "the token APP_TOKEN replaces, during a change"
         );
         assert_eq!(Caller::from_token(&k, &"u".repeat(40)), None);
         assert_eq!(Caller::from_token(&k, &"a".repeat(39)), None);

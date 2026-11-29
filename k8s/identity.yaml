@@ -93,6 +93,9 @@ spec:
             # What components send to check a session.
             - name: SESSION_CHECK_TOKEN
               valueFrom: { secretKeyRef: { name: identity-keys, key: SESSION_CHECK_TOKEN } }
+            # Only while the token is changed (README: Rotating tokens).
+            - name: SESSION_CHECK_TOKEN_OLD
+              valueFrom: { secretKeyRef: { name: identity-keys, key: SESSION_CHECK_TOKEN_OLD, optional: true } }
             # Only the Bank reaches the pages (network-policy.yaml), and it sets
             # X-Forwarded-For to the browser's address: the sign-in limits use it.
             - name: BEHIND_PROXY

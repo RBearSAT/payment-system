@@ -705,6 +705,33 @@ The Broker won't start with a `FINGERPRINT_KEY` that isn't the active one unless
 has the active one as `FINGERPRINT_KEY_OLD`. Until the rotation is done it keeps
 fingerprinting with the old key.
 
+### Rotating tokens
+
+A shared token can be changed without refusing anyone meanwhile. The service that checks
+it also accepts the one it replaces, given as `*_OLD` (one, or several separated by
+commas); callers only ever send the token itself.
+
+| Token | Checked by | Its `*_OLD` goes in |
+|---|---|---|
+| `APP_TOKEN` | Broker | `k8s/broker-keys.env` |
+| `SETTLEMENT_TOKEN` | Broker | `k8s/broker-keys.env` |
+| `SESSION_CHECK_TOKEN` | Identity | `k8s/identity-keys.env` |
+| `CORRESPONDENT_TOKEN` | the correspondent (here, the mock) | `k8s/correspondent-keys.env` |
+
+1. Make a new token (`keygen` prints fresh ones). Where it's checked, set the new one
+   and put the old one in `*_OLD`; restart that service. Both are accepted now.
+2. Give the new token to every caller (the other `*-keys.env` files) and restart them,
+   in any order. `CORRESPONDENT_TOKEN`'s callers share its file, so step 1 already
+   gave it to them: restart them.
+3. Remove `*_OLD` and restart the service that checks it: the old token is refused.
+
+In Compose, one `.env` serves everyone: set the new token and `*_OLD` together,
+`docker compose up -d`, then remove `*_OLD` and do it again.
+
+A service won't start with an `*_OLD` that is its own token, shorter than 32 characters,
+or (the Broker) shared between `APP_TOKEN` and `SETTLEMENT_TOKEN`. The Broker and
+Identity log at start-up while one is set.
+
 ### Who may do what
 
 - **People** sign in at Identity and get a session (below). Every page of every

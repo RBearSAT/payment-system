@@ -52,8 +52,9 @@ use zeroize::Zeroizing;
 pub struct Keys {
     pub sealing: SealingKey,
     pub fingerprints: Fingerprinter,
-    pub settlement_token: Zeroizing<String>,
-    pub app_token: Zeroizing<String>,
+    /// Each with the one it's replacing, during a change (`*_OLD`).
+    pub settlement_token: common::shared_token::SharedToken,
+    pub app_token: common::shared_token::SharedToken,
     /// Checks Identity's tokens: who is signed in, in Identity's own words.
     pub identity: common::identity_token::Verifier,
 }
@@ -65,17 +66,24 @@ impl Keys {
                 anyhow::anyhow!("{name} must be set (generate keys with `settlement-app keygen`)")
             })
         };
-        let token = |name: &str| -> anyhow::Result<Zeroizing<String>> {
-            let value = Zeroizing::new(var(name)?.trim().to_string());
-            if value.len() < 32 {
-                anyhow::bail!("{name} must be at least 32 characters");
-            }
-            Ok(value)
+        let token = |name: &str| {
+            var(name)?;
+            common::shared_token::SharedToken::from_env(name)
         };
         let settlement_token = token("SETTLEMENT_TOKEN")?;
         let app_token = token("APP_TOKEN")?;
-        if *settlement_token == *app_token {
-            anyhow::bail!("APP_TOKEN and SETTLEMENT_TOKEN must be different");
+        if settlement_token.overlaps(&app_token) {
+            anyhow::bail!("APP_TOKEN and SETTLEMENT_TOKEN (and their *_OLD) must be different");
+        }
+        for t in [&settlement_token, &app_token] {
+            if t.retired() > 0 {
+                tracing::info!(
+                    token = t.name(),
+                    retired = t.retired(),
+                    "token change: the one it replaces is accepted too, until {}_OLD is removed",
+                    t.name()
+                );
+            }
         }
         Ok(Self {
             sealing: SealingKey::from_base64(&var("SEAL_PUBLIC_KEY")?)?,

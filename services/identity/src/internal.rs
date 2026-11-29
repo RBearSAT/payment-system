@@ -14,7 +14,7 @@ use axum::{
 };
 use common::{
     identity_token::{self, CheckedSession, Identity, SessionCheck},
-    server::{bearer_token, secrets_match},
+    server::bearer_token,
 };
 use serde_json::json;
 
@@ -33,7 +33,7 @@ async fn validate(
     headers: HeaderMap,
     payload: Result<Json<SessionCheck>, JsonRejection>,
 ) -> Response {
-    if !secrets_match(bearer_token(&headers).as_bytes(), s.check_token.as_bytes()) {
+    if !s.check_token.accepts(bearer_token(&headers).as_bytes()) {
         tracing::warn!("session check without a valid SESSION_CHECK_TOKEN");
         return refuse(StatusCode::UNAUTHORIZED, "unknown caller");
     }

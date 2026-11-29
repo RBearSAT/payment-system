@@ -57,7 +57,6 @@ use common::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use zeroize::Zeroizing;
 
 use crate::{files::Payment, rates::Rates};
 
@@ -69,7 +68,7 @@ const MAX_FILE_BYTES: usize = 32 * 1024 * 1024;
 #[derive(Clone)]
 struct AppState {
     inner: Arc<Mutex<Inner>>,
-    token: Arc<Zeroizing<String>>,
+    token: Arc<common::shared_token::SharedToken>,
     identity: Arc<files::Identity>,
     result_after: Duration,
     /// `MOCK_RECEIVED_DIR`: where to save a copy of each file taken, as
@@ -290,11 +289,9 @@ impl Ledger {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     server::init_tracing();
-    let token = env::var("CORRESPONDENT_TOKEN")
-        .map_err(|_| anyhow::anyhow!("CORRESPONDENT_TOKEN must be set"))?;
-    if token.len() < 32 {
-        anyhow::bail!("CORRESPONDENT_TOKEN must be at least 32 characters");
-    }
+    // With CORRESPONDENT_TOKEN_OLD too, while the Broker and Settlement app move to a
+    // new one.
+    let token = common::shared_token::SharedToken::from_env("CORRESPONDENT_TOKEN")?;
     let fixed = env::var("MOCK_FX_FIXED").is_ok_and(|v| v == "true");
     let seconds: u64 = env::var("MOCK_RESULT_SECONDS")
         .ok()
@@ -329,7 +326,7 @@ async fn main() -> anyhow::Result<()> {
     }
     let state = AppState {
         inner: Arc::new(Mutex::new(inner)),
-        token: Arc::new(Zeroizing::new(token)),
+        token: Arc::new(token),
         identity: Arc::new(identity),
         result_after: Duration::from_secs(seconds),
         received: env::var("MOCK_RECEIVED_DIR")
@@ -363,7 +360,7 @@ fn error(status: StatusCode, message: impl Into<String>) -> Response {
 
 async fn require_token(State(s): State<AppState>, request: Request, next: Next) -> Response {
     let given = server::bearer_token(request.headers());
-    if !server::secrets_match(given.as_bytes(), s.token.as_bytes()) {
+    if !s.token.accepts(given.as_bytes()) {
         return error(
             StatusCode::UNAUTHORIZED,
             "a valid CORRESPONDENT_TOKEN is required",
