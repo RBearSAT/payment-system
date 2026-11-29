@@ -8,7 +8,6 @@ publish.workspace = true
 [dependencies]
 common.workspace = true
 anyhow.workspace = true
-askama.workspace = true
 axum.workspace = true
 # Streams component responses back to the browser.
 reqwest = { workspace = true, features = ["stream"] }

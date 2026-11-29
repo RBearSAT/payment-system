@@ -1,7 +1,6 @@
-// An app's page, drawn as its server-rendered pages are (crates/common/templates/
-// base.html): the Bank's header with the app's badge and links, then the page. The
+// An app's page: the Bank's header with the app's badge and links, then the page. The
 // header comes from the app's own API ({base}/api/app), so its links and theme stay
-// the app's to say. The styles are still the shared stylesheet the Bank serves.
+// the app's to say. The styles are src/style.css (imported in main.tsx).
 import { useEffect, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { api, ApiFailure } from "./api/client";

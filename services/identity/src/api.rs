@@ -14,8 +14,7 @@
 //! | POST   | `/users/{id}/password`              | Admins: `{password, confirm_password}`; their sessions end → `Done` |
 //!
 //! Like every app's API: without a session it's a 401 (not a redirect to sign-in), a
-//! write must be JSON from this site, and no answer is kept by the browser. The same
-//! rules and words as the page.
+//! write must be JSON from this site, and no answer is kept by the browser.
 
 use axum::{
     Extension, Json, Router,

@@ -11,8 +11,8 @@
 //!
 //! The page makes each form's idempotency key (a UUID), and keeps it through a refusal
 //! or a quote, so the same form sent twice makes one instruction. A refusal is a 400
-//! saying why (the form keeps what was typed). The same steps, rules
-//! and words as the form pages: both call [`instruction_pages`]' step functions.
+//! saying why (the form keeps what was typed). The rules and words are
+//! [`instruction_pages`]' step functions.
 
 use axum::{
     Json, Router,
@@ -319,7 +319,7 @@ async fn confirm(
             let key = ip::key_or_new(&form.idempotency_key);
             answer(pages, &ctx, step, &form.reference, &key).await
         }
-        Confirmed::Refused(_, msg) => Err(refused(msg)),
+        Confirmed::Refused(msg) => Err(refused(msg)),
     }
 }
 

@@ -1,4 +1,0 @@
-# Where askama looks for templates: this app's own, then the shared ones
-# (base.html, instructions.html, ...) so pages here can `{% extends "base.html" %}`.
-[general]
-dirs = ["templates", "../../crates/common/templates"]

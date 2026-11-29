@@ -1,46 +1,29 @@
-//! A ready-made set of pages for one collection of payment instructions: a list with
-//! status tabs, a form to create one, and Cancel for pending ones.
+//! The rules behind every page for one collection of payment instructions (the list
+//! with status tabs, a new instruction, Cancel for pending ones), which the React
+//! frontend draws from [`crate::instruction_api`].
 //!
-//! The Funds Transfer, Disbursements and Bill Payment components are each this module
-//! plus an [`InstructionPages`] describing their collection, wording and which account
+//! The Funds Transfer, Disbursements and Bill Payment components are each that API plus
+//! an [`InstructionPages`] describing their collection, wording and which account
 //! families each picker offers. Funds Transfer is payments and transfers together: the
 //! Broker says which a new one is (a transfer when the money stays with one person), and
-//! the list shows each one's kind. For `slug = "transfers"` the routes are:
-//!
-//! | Method | Path                      | What                                               |
-//! |--------|---------------------------|----------------------------------------------------|
-//! | GET    | `/`                       | List (`?status=` tabs) + new-instruction form      |
-//! | POST   | `/transfers`              | Create one, then back to the list (abroad: quote)  |
-//! | POST   | `/transfers/confirm`      | Pay abroad at the quote just shown                 |
-//! | POST   | `/transfers/{id}/status`  | Cancel a pending one                               |
+//! the list shows each one's kind.
 //!
 //! A payee abroad (a foreign bank account) is paid through the correspondent bank in
 //! their own currency. The amount can be given in the paying account's currency (what
-//! leaves it) or the payee's (what arrives); the page shows a quote with both amounts and
-//! the rate, held for two minutes, and pays only once it's confirmed. A quote that has
-//! run out (or was used) is replaced by a fresh one to confirm, never silently.
+//! leaves it) or the payee's (what arrives); a quote shows both amounts and the rate,
+//! held for two minutes, and pays only once it's confirmed. A quote that has run out (or
+//! was used) is replaced by a fresh one to confirm, never silently.
 //!
 //! Instructions are created `pending`; the Settlement app moves them to `submitted` when
 //! it writes their transaction file, and records the bank's answer (completed / failed)
 //! after that: the Broker only takes a bank result from the Settlement app.
 //!
-//! Accounts are picked from a list and sent by reference (`ACC-00001001`); the page only
-//! ever shows their masked numbers.
-//!
-//! Every write ends in a redirect (Post/Redirect/Get), so refreshing the page never
-//! submits a form twice. A rejected form is re-shown with the user's input and the reason.
-//! An app only ever sees and changes instructions of its own collection's kinds.
+//! Accounts are picked from a list and sent by reference (`ACC-00001001`); only their
+//! masked numbers are ever shown. An app only ever sees and changes instructions of its
+//! own collection's kinds.
 
 use std::collections::HashMap;
 
-use askama::Template;
-use axum::{
-    Form, Router,
-    extract::{Path, Query, State},
-    http::StatusCode,
-    response::{IntoResponse, Redirect, Response},
-    routing::{get, post},
-};
 use serde::Deserialize;
 
 use crate::{
@@ -52,7 +35,7 @@ use crate::{
         NewTransaction, new_idempotency_key, valid_idempotency_key,
     },
     money,
-    webapp::{AppContext, AppInfo, NavLink, Notice, PageError, Tab, capitalize, render},
+    webapp::{AppContext, NavLink, PageError, capitalize},
 };
 
 /// How many instructions the list shows (newest first).
@@ -129,43 +112,7 @@ impl InstructionPages {
     }
 }
 
-/// The routes for `pages`, to pass to [`crate::webapp::run`].
-pub fn routes(pages: &'static InstructionPages) -> Router<AppContext> {
-    Router::new()
-        .route("/", get(move |State(ctx), Query(q)| list(pages, ctx, q)))
-        .route(
-            &format!("/{}", pages.slug),
-            post(move |State(ctx), Form(form)| create(pages, ctx, form)),
-        )
-        .route(
-            &format!("/{}/confirm", pages.slug),
-            post(move |State(ctx), Form(form)| confirm(pages, ctx, form)),
-        )
-        .route(
-            &format!("/{}/{{id}}/status", pages.slug),
-            post(move |State(ctx), Path(id), Form(form)| change_status(pages, ctx, id, form)),
-        )
-}
-
-// ---- View models: what the template shows ----
-
-#[derive(Template)]
-#[template(path = "instructions.html")]
-struct ListPage {
-    app: &'static AppInfo,
-    pages: &'static InstructionPages,
-    tabs: Vec<Tab>,
-    filter: Option<InstructionStatus>,
-    rows: Vec<Row>,
-    limit: i64,
-    notice: Option<Notice>,
-    /// Values for the new-instruction form (refilled after a rejected submit).
-    form: NewForm,
-    form_error: Option<String>,
-    /// Active accounts, for the From and To pickers.
-    from_choices: Vec<Choice>,
-    to_choices: Vec<Choice>,
-}
+// ---- What the list shows ----
 
 /// A picker's label for `a`: an account abroad says what the Bank charges to pay it.
 fn choice_label(a: &Account) -> String {
@@ -286,34 +233,6 @@ impl Row {
     }
 }
 
-fn tabs(active: Option<InstructionStatus>) -> Vec<Tab> {
-    let all = Tab {
-        label: "All",
-        href: "/".into(),
-        active: active.is_none(),
-    };
-    let by_status = InstructionStatus::ALL.into_iter().map(|s| Tab {
-        label: match s {
-            InstructionStatus::Pending => "Pending",
-            InstructionStatus::Submitted => "Submitted",
-            InstructionStatus::Completed => "Completed",
-            InstructionStatus::Failed => "Failed",
-            InstructionStatus::Cancelled => "Cancelled",
-        },
-        href: list_url(Some(s)),
-        active: active == Some(s),
-    });
-    std::iter::once(all).chain(by_status).collect()
-}
-
-fn list_url(filter: Option<InstructionStatus>) -> String {
-    match filter {
-        Some(s) => format!("{}?status={s}", crate::webapp::base()),
-        None => crate::webapp::base().into(),
-    }
-}
-
-/// Fetch this kind's instructions and render the list page.
 /// What the list and its form show: the rows, and the From/To pickers' accounts.
 pub(crate) struct Loaded {
     pub(crate) rows: Vec<Row>,
@@ -362,36 +281,6 @@ pub(crate) async fn load(
     })
 }
 
-async fn list_page(
-    pages: &'static InstructionPages,
-    ctx: &AppContext,
-    filter: Option<InstructionStatus>,
-    notice: Option<Notice>,
-    form: NewForm,
-    form_error: Option<String>,
-) -> Result<Response, PageError> {
-    let loaded = load(pages, ctx, filter).await?;
-    let status = if form_error.is_some() || notice.as_ref().is_some_and(|n| n.is_error) {
-        StatusCode::BAD_REQUEST
-    } else {
-        StatusCode::OK
-    };
-    let page = render(ListPage {
-        app: ctx.app,
-        pages,
-        tabs: tabs(filter),
-        filter,
-        rows: loaded.rows,
-        limit: LIST_LIMIT,
-        notice,
-        form,
-        form_error,
-        from_choices: loaded.from_choices,
-        to_choices: loaded.to_choices,
-    })?;
-    Ok((status, page).into_response())
-}
-
 pub(crate) fn parse_filter(raw: Option<&str>) -> Result<Option<InstructionStatus>, PageError> {
     match raw {
         None | Some("") => Ok(None),
@@ -399,52 +288,7 @@ pub(crate) fn parse_filter(raw: Option<&str>) -> Result<Option<InstructionStatus
     }
 }
 
-// ---- GET / ----
-
-#[derive(Deserialize)]
-struct ListQuery {
-    status: Option<String>,
-    /// Set after a create: show "<Noun> #N created."
-    created: Option<i64>,
-    /// With `created`: it was a book transfer, completed at once.
-    booked: Option<String>,
-    /// With `created`, on a page of more than one kind: which the Broker made it.
-    #[serde(rename = "as")]
-    made_as: Option<String>,
-    /// Set after a status change, together with `to`.
-    changed: Option<i64>,
-    to: Option<String>,
-}
-
-async fn list(
-    pages: &'static InstructionPages,
-    ctx: AppContext,
-    q: ListQuery,
-) -> Result<Response, PageError> {
-    let filter = parse_filter(q.status.as_deref())?;
-    // Only fixed wording plus parsed numbers/statuses, so nothing in the URL is echoed raw.
-    // Which kind it became (parsed, so only a known kind's name is ever shown).
-    let made = q
-        .made_as
-        .as_deref()
-        .and_then(|k| k.parse::<InstructionKind>().ok())
-        .filter(|k| pages.collection.holds(*k))
-        .map_or_else(|| pages.noun.to_string(), |k| pages.kind_noun(k));
-    let notice = match (q.created, q.changed, q.to.as_deref().map(str::parse)) {
-        (Some(id), _, _) => Some(Notice::info(created_message(&made, id, q.booked.is_some()))),
-        (_, Some(id), Some(Ok(status))) => {
-            let status: InstructionStatus = status;
-            Some(Notice::info(format!(
-                "{} #{id} is now {status}.",
-                pages.noun
-            )))
-        }
-        _ => None,
-    };
-    list_page(pages, &ctx, filter, notice, NewForm::default(), None).await
-}
-
-// ---- POST /{slug} ----
+// ---- A new one ----
 
 #[derive(Clone, Deserialize)]
 pub(crate) struct NewForm {
@@ -556,50 +400,7 @@ pub(crate) async fn create_step(
     }
 }
 
-async fn create(
-    pages: &'static InstructionPages,
-    ctx: AppContext,
-    mut form: NewForm,
-) -> Result<Response, PageError> {
-    match create_step(pages, &ctx, &mut form).await? {
-        Step::Created(created) => Ok(Redirect::to(&created_url(pages, &created)).into_response()),
-        Step::Quote(quote, notice) => {
-            quote_page(
-                pages,
-                &ctx,
-                quote,
-                form.reference.trim(),
-                &form.idempotency_key,
-                notice.map(Notice::error),
-            )
-            .await
-        }
-        Step::Refused(msg) => list_page(pages, &ctx, None, None, form, Some(msg)).await,
-    }
-}
-
-// ---- Paying abroad: the quote, then POST /{slug}/confirm ----
-
-#[derive(Template)]
-#[template(path = "quote.html")]
-struct QuotePage {
-    app: &'static AppInfo,
-    pages: &'static InstructionPages,
-    notice: Option<Notice>,
-    quote: Quote,
-    from: String,
-    to: String,
-    send: String,
-    fee: String,
-    total: String,
-    receive: String,
-    margin: String,
-    rail: &'static str,
-    rail_short: &'static str,
-    expires: String,
-    reference: String,
-    idempotency_key: String,
-}
+// ---- Paying abroad: the quote, then confirm it ----
 
 /// Quote paying `payee` abroad from `payer`, in whichever of their currencies the form's
 /// amount is in.
@@ -708,36 +509,6 @@ pub(crate) async fn quote_words(ctx: &AppContext, quote: &Quote) -> QuoteWords {
     }
 }
 
-async fn quote_page(
-    pages: &'static InstructionPages,
-    ctx: &AppContext,
-    quote: Quote,
-    reference: &str,
-    idempotency_key: &str,
-    notice: Option<Notice>,
-) -> Result<Response, PageError> {
-    let w = quote_words(ctx, &quote).await;
-    let page = render(QuotePage {
-        app: ctx.app,
-        pages,
-        notice,
-        from: w.from,
-        to: w.to,
-        send: w.send,
-        fee: w.fee,
-        total: w.total,
-        receive: w.receive,
-        margin: w.margin,
-        rail: w.rail,
-        rail_short: w.rail_short,
-        expires: w.expires,
-        reference: reference.to_string(),
-        idempotency_key: idempotency_key.to_string(),
-        quote,
-    })?;
-    Ok(page.into_response())
-}
-
 #[derive(Deserialize)]
 pub(crate) struct ConfirmForm {
     pub(crate) quote_id: String,
@@ -753,11 +524,11 @@ pub(crate) struct ConfirmForm {
 
 /// Pay abroad at the quote confirmed. A stale quote (run out, used, or not theirs) is a
 /// fresh one for the same amount received, to confirm again: the rate may have moved.
-/// Refused, the form comes back as it was ([`Confirmed::Refused`]).
+/// Refused: why ([`Confirmed::Refused`]).
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum Confirmed {
     Step(Step),
-    Refused(NewForm, String),
+    Refused(String),
 }
 
 pub(crate) async fn confirm_step(
@@ -782,7 +553,7 @@ pub(crate) async fn confirm_step(
     }
     .normalized()
     .map_err(|e| PageError::BadRequest(capitalize(&e)))?;
-    let refused = |msg: String| Confirmed::Refused(refused_form(&new, &key), capitalize(&msg));
+    let refused = |msg: String| Confirmed::Refused(capitalize(&msg));
     match ctx
         .broker
         .create_instruction(pages.collection, &NewTransaction::from(&new), &key)
@@ -813,45 +584,6 @@ pub(crate) async fn confirm_step(
     }
 }
 
-async fn confirm(
-    pages: &'static InstructionPages,
-    ctx: AppContext,
-    form: ConfirmForm,
-) -> Result<Response, PageError> {
-    match confirm_step(pages, &ctx, &form).await? {
-        Confirmed::Step(Step::Created(created)) => {
-            Ok(Redirect::to(&created_url(pages, &created)).into_response())
-        }
-        Confirmed::Step(Step::Quote(quote, notice)) => {
-            let key = key_or_new(&form.idempotency_key);
-            quote_page(
-                pages,
-                &ctx,
-                quote,
-                form.reference.trim(),
-                &key,
-                notice.map(Notice::error),
-            )
-            .await
-        }
-        Confirmed::Step(Step::Refused(msg)) => {
-            list_page(pages, &ctx, None, None, NewForm::default(), Some(msg)).await
-        }
-        Confirmed::Refused(form, msg) => list_page(pages, &ctx, None, None, form, Some(msg)).await,
-    }
-}
-
-fn created_url(pages: &InstructionPages, created: &Instruction) -> String {
-    let mut url = format!("{}?created={}", crate::webapp::base(), created.id);
-    if pages.mixed() {
-        url.push_str(&format!("&as={}", created.kind.as_str()));
-    }
-    if !created.rail.is_filed() {
-        url.push_str("&booked=1");
-    }
-    url
-}
-
 /// What to say once `made` #`id` is created (the list after a redirect, and the API).
 pub(crate) fn created_message(made: &str, id: i64, booked: bool) -> String {
     if booked {
@@ -865,26 +597,7 @@ fn stale_quote(msg: &str) -> bool {
     msg.contains("quote") && (msg.contains("get a new one") || msg.contains("get your own"))
 }
 
-/// The form again after a refused confirm: what was being paid, to try again.
-fn refused_form(new: &NewInstruction, idempotency_key: &str) -> NewForm {
-    NewForm {
-        amount: money::format_amount(new.amount_minor, &new.currency).replace(',', ""),
-        currency: new.currency.clone(),
-        debtor_account: new.debtor_account.clone(),
-        creditor_account: new.creditor_account.clone(),
-        reference: new.reference.clone(),
-        idempotency_key: idempotency_key.to_string(),
-    }
-}
-
-// ---- POST /{slug}/{id}/status ----
-
-#[derive(Deserialize)]
-struct StatusForm {
-    status: String,
-    #[serde(default)]
-    filter: String,
-}
+// ---- Cancel ----
 
 /// Cancel instruction `id`: `Ok(None)` when it was, else why not.
 pub(crate) async fn cancel_step(
@@ -909,39 +622,5 @@ pub(crate) async fn cancel_step(
             }))
         }
         Err(e) => Err(e.into()),
-    }
-}
-
-async fn change_status(
-    pages: &'static InstructionPages,
-    ctx: AppContext,
-    id: i64,
-    form: StatusForm,
-) -> Result<Response, PageError> {
-    let filter = parse_filter(Some(&form.filter))?;
-    let next: InstructionStatus = form.status.parse().map_err(PageError::BadRequest)?;
-    if next != InstructionStatus::Cancelled {
-        return Err(PageError::BadRequest(
-            "Only cancelling is done here; the bank's answer is recorded in the Settlement app."
-                .into(),
-        ));
-    }
-    match cancel_step(pages, &ctx, id).await? {
-        None => {
-            let back = list_url(filter);
-            let sep = if back.contains('?') { '&' } else { '?' };
-            Ok(Redirect::to(&format!("{back}{sep}changed={id}&to={next}")).into_response())
-        }
-        Some(why) => {
-            list_page(
-                pages,
-                &ctx,
-                filter,
-                Some(Notice::error(why)),
-                NewForm::default(),
-                None,
-            )
-            .await
-        }
     }
 }

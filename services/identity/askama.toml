@@ -1,4 +1,0 @@
-# Identity's pages have a layout of their own (templates/layout.html): they're signed in
-# with a session, not the web apps' shell.
-[general]
-dirs = ["templates"]

@@ -1,7 +1,5 @@
-//! The hub page (`GET /money`), Money's overview, and the same as JSON
-//! (`GET /money/api/overview`, [`Overview`]) for the React frontend, which draws the
-//! page once the Bank's function list names `/money` in `[web] pages`. Both are built by
-//! [`load`].
+//! Money's overview as JSON (`GET /money/api/overview`, [`Overview`]): the React
+//! frontend draws it at `/money`.
 //!
 //! Each component card needs two addresses: the path on the Bank the browser opens (e.g.
 //! /money/transfers) and the **internal** one the hub uses to check it's up (e.g.
@@ -28,15 +26,14 @@ use std::{
     time::{Duration, Instant},
 };
 
-use askama::Template;
-use axum::{Json, Router, extract::State, response::Html, routing::get};
+use axum::{Json, Router, extract::State, routing::get};
 use common::{
     accounts::{AccountFamily, AccountStatus},
     broker::{BrokerStatus, Summary},
     instructions::{InstructionKind, InstructionStatus},
     money,
     webapi::ApiError,
-    webapp::{AppContext, AppInfo, HomeLine, HomeSummary, PageError, render},
+    webapp::{AppContext, HomeLine, HomeSummary, PageError},
 };
 use serde::Serialize;
 use ts_rs::TS;
@@ -152,9 +149,7 @@ pub fn routes() -> anyhow::Result<(Router<AppContext>, Router<AppContext>)> {
         );
     }
     let for_api = hub.clone();
-    let pages = Router::new()
-        .route("/", get(move |State(ctx)| page(hub.clone(), ctx)))
-        .route("/summary.json", get(summary_json));
+    let pages = Router::new().route("/summary.json", get(summary_json));
     let api = Router::new().route(
         "/overview",
         get(move |State(ctx)| overview_json(for_api.clone(), ctx)),
@@ -243,20 +238,6 @@ impl From<BrokerStatus> for BrokerInfo {
             database_target: b.database.target,
         }
     }
-}
-
-#[derive(Template)]
-#[template(path = "hub.html")]
-struct HubPage {
-    app: &'static AppInfo,
-    overview: Overview,
-}
-
-async fn page(hub: Arc<Hub>, ctx: AppContext) -> Result<Html<String>, PageError> {
-    render(HubPage {
-        app: ctx.app,
-        overview: load(&hub, &ctx).await,
-    })
 }
 
 async fn overview_json(hub: Arc<Hub>, ctx: AppContext) -> Result<Json<Overview>, ApiError> {

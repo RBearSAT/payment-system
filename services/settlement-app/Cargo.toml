@@ -9,7 +9,6 @@ publish.workspace = true
 common.workspace = true
 sealing.workspace = true
 anyhow.workspace = true
-askama.workspace = true
 axum.workspace = true
 chrono.workspace = true
 reqwest.workspace = true

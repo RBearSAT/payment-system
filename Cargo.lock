@@ -7,7 +7,6 @@ name = "account-app"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "askama",
  "axum",
  "chrono",
  "common",
@@ -83,48 +82,6 @@ name = "arrayvec"
 version = "0.7.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d3fb67a6e08acf24fdeccbac2cb6ac4305825bd1f117462e0e6f2f193345ad56"
-
-[[package]]
-name = "askama"
-version = "0.14.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f75363874b771be265f4ffe307ca705ef6f3baa19011c149da8674a87f1b75c4"
-dependencies = [
- "askama_derive",
- "itoa",
- "percent-encoding",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "askama_derive"
-version = "0.14.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "129397200fe83088e8a68407a8e2b1f826cf0086b21ccdb866a722c8bcd3a94f"
-dependencies = [
- "askama_parser",
- "basic-toml",
- "memchr",
- "proc-macro2",
- "quote",
- "rustc-hash",
- "serde",
- "serde_derive",
- "syn 2.0.119",
-]
-
-[[package]]
-name = "askama_parser"
-version = "0.14.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d6ab5630b3d5eaf232620167977f95eb51f3432fc76852328774afbd242d4358"
-dependencies = [
- "memchr",
- "serde",
- "serde_derive",
- "winnow 0.7.15",
-]
 
 [[package]]
 name = "asn1-rs"
@@ -266,7 +223,6 @@ name = "bank"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "askama",
  "axum",
  "common",
  "reqwest",
@@ -295,20 +251,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
-name = "basic-toml"
-version = "0.1.10"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ba62675e8242a4c4e806d12f11d136e626e6c8361d6b829310732241652a178a"
-dependencies = [
- "serde",
-]
-
-[[package]]
 name = "bill-payment-app"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "askama",
  "axum",
  "common",
  "serde",
@@ -496,7 +442,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "argon2",
- "askama",
  "axum",
  "axum-server",
  "base64 0.23.1",
@@ -767,7 +712,6 @@ name = "external-account-app"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "askama",
  "axum",
  "common",
  "serde",
@@ -1282,7 +1226,6 @@ name = "identity"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "askama",
  "axum",
  "base64 0.23.1",
  "chrono",
@@ -1488,7 +1431,6 @@ name = "money-app"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "askama",
  "axum",
  "common",
  "reqwest",
@@ -2230,7 +2172,6 @@ name = "settlement-app"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "askama",
  "axum",
  "chrono",
  "common",
@@ -3312,9 +3253,6 @@ name = "winnow"
 version = "0.7.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "df79d97927682d2fd8adb29682d1140b343be4ac0f08fd68b7765d9c059d3945"
-dependencies = [
- "memchr",
-]
 
 [[package]]
 name = "winnow"

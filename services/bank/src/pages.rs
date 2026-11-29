@@ -1,10 +1,10 @@
-//! The Bank's own pages: the home page (one card per function, with its health and
-//! headline numbers), the React frontend's page shell, and the error pages. Both pages
-//! need a session, like every page.
+//! The Bank's own answers: the home page's data (one card per function, with its health
+//! and headline numbers) and `/api/shell` for the React frontend, the frontend's page
+//! shell for every page it draws (after the session check), the stylesheet the
+//! server-drawn pages share with it, and the error pages.
 
 use std::time::{Duration, Instant};
 
-use askama::Template;
 use axum::{
     extract::{Request, State},
     http::{StatusCode, header},
@@ -20,13 +20,6 @@ use common::{
 use crate::{AppState, functions::Function};
 
 // ---- Errors ----
-
-#[derive(Template)]
-#[template(path = "error.html")]
-struct ErrorPage<'a> {
-    title: &'a str,
-    message: &'a str,
-}
 
 #[derive(Debug)]
 pub enum PageError {
@@ -73,9 +66,14 @@ impl IntoResponse for PageError {
                 "Identity isn't responding, so the Bank can't tell whether you're signed in. Try again shortly.",
             ),
         };
-        let body = ErrorPage { title, message }
-            .render()
-            .unwrap_or_else(|_| message.to_string());
+        let body = common::html::error_page(
+            status.as_u16(),
+            title,
+            message,
+            "money",
+            None,
+            ("/", "the Bank"),
+        );
         (status, Html(body)).into_response()
     }
 }
@@ -86,19 +84,12 @@ pub async fn stylesheet() -> impl IntoResponse {
             (header::CONTENT_TYPE, "text/css; charset=utf-8"),
             (header::CACHE_CONTROL, "no-cache"),
         ],
-        include_str!("../../../crates/common/static/style.css"),
+        // The frontend's own, also used by sign-in and the error pages.
+        include_str!("../../../frontend/src/style.css"),
     )
 }
 
 // ---- Home ----
-
-#[derive(Template)]
-#[template(path = "home.html")]
-struct HomePage {
-    user: String,
-    is_admin: bool,
-    cards: Vec<HomeCard>,
-}
 
 /// Who is signed in, or the answer that sends the browser to sign in (and back to
 /// `back_to`), or says Identity can't be asked.
@@ -121,36 +112,14 @@ async fn signed_in(
     }
 }
 
-/// `GET /`: needs a session, like every page. Drawn by the frontend when `/` is in
-/// its pages.
+/// `GET /`: the frontend's home page, after the session check.
 pub async fn home(State(s): State<AppState>, request: Request) -> Response {
-    if let Some(web) = s.functions.web()
-        && s.functions.drawn_by_web("/")
-    {
-        let url = web.url.clone();
-        return web_shell(&s, &url, request).await;
-    }
-    let headers = request.headers();
-    let who = match signed_in(&s, headers, "/").await {
-        Ok(who) => who,
-        Err(answer) => return *answer,
-    };
-    let Home {
-        user,
-        is_admin,
-        cards,
-    } = load_home(&s, who, headers).await;
-    let page = HomePage {
-        user,
-        is_admin,
-        cards,
-    };
-    match page.render() {
-        Ok(html) => Html(html).into_response(),
-        Err(e) => {
-            tracing::error!("template error: {e}");
-            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+    match s.functions.web() {
+        Some(web) => {
+            let url = web.url.clone();
+            web_shell(&s, &url, request).await
         }
+        None => PageError::NotFound.into_response(),
     }
 }
 
