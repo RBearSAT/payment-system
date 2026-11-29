@@ -4192,6 +4192,24 @@ def api_tests():
     s, js, _, _ = req(b, "GET", "/money/settlement/api/connectivity", headers={"cookie": f"__Host-session={bob}"})
     check("... Settlement's only for admins (403 for bob)", s == 403 and js["error"] == "admins_only", f"{s} {js}")
 
+    # The Bank's home page, as the frontend reads it: the same cards as the askama page.
+    s, js, _, _ = req(b, "GET", "/api/home", anon=True)
+    check("/api/home without a session: 401 sign_in", s == 401 and (js or {}).get("error") == "sign_in", f"{s} {js}")
+    s, js, _, _ = req(b, "GET", "/api/home")
+    cards = (js or {}).get("cards", [])
+    check("/api/home for alice: who, and a card per function in order, each up",
+          s == 200 and js["user"] == "alice" and js["is_admin"] is True
+          and [c["href"] for c in cards] == ["/identity", "/accounts", "/money/transfers", "/money/bill-payments", "/money"]
+          and all(c["up"] and c["health"].startswith("Up ·") for c in cards), f"{s} {str(js)[:300]}")
+    money = next((c for c in cards if c["href"] == "/money"), {})
+    check("... Money's numbers, from Money itself, and its links",
+          {l["label"] for l in money.get("lines", [])} >= {"Awaiting a file", "At the bank"}
+          and {"label": "Activity", "href": "/money/activity"} in money.get("links", []), str(money)[:300])
+    check("... and never kept by the browser", LAST_HEADERS.get("cache-control") == "no-store",
+          LAST_HEADERS.get("cache-control"))
+    s, js, _, _ = req(b, "GET", "/api/home", headers={"cookie": f"__Host-session={bob}"})
+    check("... bob (a user): not an admin", s == 200 and js["user"] == "bob" and js["is_admin"] is False, f"{s} {js}")
+
     # An account's statement, as the frontend reads it: one with lines, not bob's.
     row = psql("SELECT b.id || ' ' || b.account_ref FROM bank_accounts b WHERE b.kind = 'deposit' "
                "AND b.owner <> 'bob' AND EXISTS (SELECT 1 FROM ledger_lines l WHERE l.account = b.account_ref) "

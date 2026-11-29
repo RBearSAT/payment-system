@@ -13,7 +13,7 @@ use axum::{
 use common::{
     session::{self, Checked},
     users::Role,
-    webapi::{ApiError, HeaderLink, Shell, ShellFunction},
+    webapi::{ApiError, HeaderLink, Home, HomeCard, Shell, ShellFunction},
     webapp::{HomeSummary, PageError as ComponentError},
 };
 
@@ -97,18 +97,7 @@ pub async fn stylesheet() -> impl IntoResponse {
 struct HomePage {
     user: String,
     is_admin: bool,
-    cards: Vec<Card>,
-}
-
-struct Card {
-    name: String,
-    slug: String,
-    href: String,
-    description: String,
-    up: bool,
-    health: String,
-    lines: Vec<(String, String)>,
-    links: Vec<(String, String)>,
+    cards: Vec<HomeCard>,
 }
 
 /// Who is signed in, or the answer that sends the browser to sign in (and back to
@@ -132,20 +121,29 @@ async fn signed_in(
     }
 }
 
-/// `GET /`: needs a session, like every page.
+/// `GET /`: needs a session, like every page. Drawn by the frontend when `/` is in
+/// its pages.
 pub async fn home(State(s): State<AppState>, request: Request) -> Response {
+    if let Some(web) = s.functions.web()
+        && s.functions.drawn_by_web("/")
+    {
+        let url = web.url.clone();
+        return web_shell(&s, &url, request).await;
+    }
     let headers = request.headers();
     let who = match signed_in(&s, headers, "/").await {
         Ok(who) => who,
         Err(answer) => return *answer,
     };
-    let cookie = headers.get(header::COOKIE).cloned();
-    let cards = s.functions.cards(who.role);
-    let filled = futures_join(cards.iter().map(|f| card(&s, f, cookie.clone()))).await;
+    let Home {
+        user,
+        is_admin,
+        cards,
+    } = load_home(&s, who, headers).await;
     let page = HomePage {
-        user: who.user,
-        is_admin: who.role == Role::Admin,
-        cards: filled,
+        user,
+        is_admin,
+        cards,
     };
     match page.render() {
         Ok(html) => Html(html).into_response(),
@@ -156,22 +154,59 @@ pub async fn home(State(s): State<AppState>, request: Request) -> Response {
     }
 }
 
+/// The home page's cards for whoever's signed in, each checked at once.
+async fn load_home(
+    s: &AppState,
+    who: common::identity_token::CheckedSession,
+    headers: &axum::http::HeaderMap,
+) -> Home {
+    let cookie = headers.get(header::COOKIE).cloned();
+    let cards = s.functions.cards(who.role);
+    Home {
+        cards: futures_join(cards.iter().map(|f| card(s, f, cookie.clone()))).await,
+        is_admin: who.role == Role::Admin,
+        user: who.user,
+    }
+}
+
 // ---- The React frontend ----
+
+/// Who is signed in, for the JSON API: a 401 (`sign_in`), not a redirect, without one.
+async fn api_session(
+    s: &AppState,
+    headers: &axum::http::HeaderMap,
+) -> Result<common::identity_token::CheckedSession, Box<Response>> {
+    let checked = match session::cookie_token(headers) {
+        Some(token) => s.sessions.check(&token).await,
+        None => Checked::SignIn,
+    };
+    match checked {
+        Checked::Valid(who) => Ok(who),
+        Checked::SignIn => Err(Box::new(no_store(ApiError::SignIn.into_response()))),
+        Checked::Unavailable(e) => {
+            tracing::error!("can't check the session: {e}");
+            Err(Box::new(no_store(
+                ApiError::Page(ComponentError::IdentityUnavailable).into_response(),
+            )))
+        }
+    }
+}
+
+/// `GET /api/home`: the home page's cards, as JSON.
+pub async fn home_json(State(s): State<AppState>, request: Request) -> Response {
+    let who = match api_session(&s, request.headers()).await {
+        Ok(who) => who,
+        Err(answer) => return *answer,
+    };
+    no_store(axum::Json(load_home(&s, who, request.headers()).await).into_response())
+}
 
 /// `GET /api/shell`: who is signed in, and the functions they may use (the home page's
 /// cards), as JSON. Without a session it's a 401 (`sign_in`), not a redirect.
 pub async fn shell(State(s): State<AppState>, request: Request) -> Response {
-    let checked = match session::cookie_token(request.headers()) {
-        Some(token) => s.sessions.check(&token).await,
-        None => Checked::SignIn,
-    };
-    let who = match checked {
-        Checked::Valid(who) => who,
-        Checked::SignIn => return no_store(ApiError::SignIn.into_response()),
-        Checked::Unavailable(e) => {
-            tracing::error!("can't check the session: {e}");
-            return no_store(ApiError::Page(ComponentError::IdentityUnavailable).into_response());
-        }
+    let who = match api_session(&s, request.headers()).await {
+        Ok(who) => who,
+        Err(answer) => return *answer,
     };
     let functions = s
         .functions
@@ -247,9 +282,9 @@ pub async fn web_shell(s: &AppState, web_url: &str, request: Request) -> Respons
 }
 
 /// Run every card's checks at once, keeping the cards in order.
-async fn futures_join<F>(cards: impl Iterator<Item = F>) -> Vec<Card>
+async fn futures_join<F>(cards: impl Iterator<Item = F>) -> Vec<HomeCard>
 where
-    F: Future<Output = Card> + Send + 'static,
+    F: Future<Output = HomeCard> + Send + 'static,
 {
     let mut out = Vec::new();
     let mut set = tokio::task::JoinSet::new();
@@ -267,7 +302,7 @@ fn card(
     s: &AppState,
     f: &Function,
     cookie: Option<axum::http::HeaderValue>,
-) -> impl Future<Output = Card> + Send + 'static {
+) -> impl Future<Output = HomeCard> + Send + 'static {
     let http = s.http.clone();
     let f = f.clone();
     async move {
@@ -302,11 +337,7 @@ fn card(
             match req.send().await {
                 Ok(r) if r.status().is_success() => match r.json::<HomeSummary>().await {
                     Ok(summary) => {
-                        lines = summary
-                            .lines
-                            .into_iter()
-                            .map(|l| (l.label, l.value))
-                            .collect();
+                        lines = summary.lines;
                     }
                     Err(e) => tracing::warn!(function = %f.name, "summary didn't make sense: {e}"),
                 },
@@ -314,7 +345,7 @@ fn card(
                 Err(e) => tracing::warn!(function = %f.name, "summary didn't answer: {e}"),
             }
         }
-        Card {
+        HomeCard {
             href: f.prefix.clone(),
             up: up.is_some(),
             health: match up {
@@ -326,7 +357,10 @@ fn card(
             links: f
                 .links
                 .iter()
-                .map(|l| (l.label.clone(), l.href.clone()))
+                .map(|l| HeaderLink {
+                    label: l.label.clone(),
+                    href: l.href.clone(),
+                })
                 .collect(),
             name: f.name,
             slug: f.slug,

@@ -172,9 +172,9 @@ impl Functions {
                 anyhow::bail!("web: url {:?} must be http:// or https://", w.url);
             }
             for page in &w.pages {
-                let ok = page.len() > 1
-                    && plain_path(page)
-                    && !page.ends_with('/')
+                // `/` too: the home page.
+                let ok = plain_path(page)
+                    && (page == "/" || !page.ends_with('/'))
                     && !page.contains(['?', '#'])
                     && !page.starts_with(ASSETS)
                     // A `:name` is a whole segment, with a name.
@@ -183,7 +183,7 @@ impl Functions {
                     });
                 if !ok {
                     anyhow::bail!(
-                        "web: page {page:?} must be a plain path like /money/activity (not /, nor under {ASSETS})"
+                        "web: page {page:?} must be a plain path like /money/activity (not under {ASSETS})"
                     );
                 }
             }
@@ -485,6 +485,7 @@ old_prefixes = ["/money/payments"]
                 "/money/transfers"
             );
             assert_eq!(f.moved_from("users.localhost").unwrap().prefix, "/identity");
+            assert!(f.drawn_by_web("/"));
             assert!(f.drawn_by_web("/web-check"));
             assert!(f.drawn_by_web("/money/activity"));
             assert!(f.drawn_by_web("/money"));
@@ -549,6 +550,7 @@ pages = [\"/money/activity\"]",
         assert!(f.drawn_by_web("/money/activity"));
         assert!(!f.drawn_by_web("/money/activity/x"));
         assert!(!f.drawn_by_web("/money"));
+        assert!(!f.drawn_by_web("/"));
         let f = with_web(
             "url = \"http://f\"
 pages = [\"/accounts/accounts/:id\"]",
@@ -571,8 +573,6 @@ pages = [\"/accounts/accounts/:id\"]",
         for bad in [
             "url = \"ftp://frontend\"",
             "url = \"https://frontend:8443\"",
-            "url = \"http://f\"
-pages = [\"/\"]",
             "url = \"http://f\"
 pages = [\"money\"]",
             "url = \"http://f\"
