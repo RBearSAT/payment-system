@@ -65,7 +65,8 @@ pub struct Instructions {
     pub reference_placeholder: String,
     /// Where to add an account the To picker could offer.
     pub add_account: Option<HeaderLink>,
-    /// Fixed HTML from the app's code (a link or two), never user input.
+    /// Fixed text from the app's code, never user input. Plain text, not HTML: a link is
+    /// written `[label](/path)` (see `instruction_pages::note_is_plain`).
     pub form_note: String,
     pub filter: Option<String>,
     pub rows: Vec<InstructionRow>,

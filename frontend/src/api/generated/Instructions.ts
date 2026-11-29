@@ -24,6 +24,7 @@ mixed: boolean, from_label: string, to_label: string, reference_placeholder: str
  */
 add_account: HeaderLink | null, 
 /**
- * Fixed HTML from the app's code (a link or two), never user input.
+ * Fixed text from the app's code, never user input. Plain text, not HTML: a link is
+ * written `[label](/path)` (see `instruction_pages::note_is_plain`).
  */
 form_note: string, filter: string | null, rows: Array<InstructionRow>, limit: number, from_choices: Array<AccountChoice>, to_choices: Array<AccountChoice>, };

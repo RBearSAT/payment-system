@@ -161,12 +161,31 @@ async fn route(State(s): State<AppState>, request: Request) -> Response {
             // Plain files: nginx has no use for the session.
             let mut request = request;
             request.headers_mut().remove(header::COOKIE);
-            return proxy::pass(&s.http, pages::WEB_NAME, &web.url, request, client, s.https).await;
+            return proxy::pass(
+                &s.http,
+                pages::WEB_NAME,
+                &web.url,
+                request,
+                client,
+                s.https,
+                false,
+            )
+            .await;
         }
     }
     let Some(owner) = s.functions.owner(path) else {
         return PageError::NotFound.into_response();
     };
     let client = client_address(&request, s.behind_proxy);
-    proxy::pass(&s.http, &owner.name, &owner.url, request, client, s.https).await
+    let cookies = owner.sets_cookies;
+    proxy::pass(
+        &s.http,
+        &owner.name,
+        &owner.url,
+        request,
+        client,
+        s.https,
+        cookies,
+    )
+    .await
 }

@@ -272,7 +272,8 @@ async fn claim(
     payload: Result<Json<ClaimRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<Claim>), AppError> {
     let req = body(payload)?;
-    actor.user()?;
+    // A person, and an admin: see `on_its_own`.
+    actor.require_admin("claim a batch")?;
     if !Rail::FILED.contains(&req.rail) {
         return Err(AppError::BadRequest(match req.rail {
             Rail::Card => "cards are bills now: the card rail has no file to write".into(),
@@ -536,7 +537,7 @@ async fn written(
     payload: Result<Json<BatchWritten>, JsonRejection>,
 ) -> Result<Json<Batch>, AppError> {
     let w = body(payload)?;
-    let actor = on_its_own(actor);
+    let actor = on_its_own(actor, "record a batch's file")?;
     check_file(&w)?;
     let mut tx = s.db.begin().await?;
     // Files that went to the correspondent carry its id for them; no others do.
@@ -623,11 +624,14 @@ fn not_finished(b: &Batch, what: &str) -> AppError {
 /// The person the Settlement app acts for, or, when it names no one, the app itself:
 /// finishing a batch left claimed (see the app's `recover.rs`) happens in the
 /// background, for no one in particular, and is logged as `settlement-app`.
-fn on_its_own(actor: Actor) -> Actor {
+/// A person it names must be an admin: settlement is for admins (the Settlement app
+/// lets no one else in, and the Broker doesn't take its word for it).
+fn on_its_own(actor: Actor, what: &str) -> Result<Actor, AppError> {
     if actor.is_named() {
-        actor
+        actor.require_admin(what)?;
+        Ok(actor)
     } else {
-        Actor::service(actor.caller, "settlement-app")
+        Ok(Actor::service(actor.caller, "settlement-app"))
     }
 }
 
@@ -640,7 +644,7 @@ async fn release(
     payload: Result<Json<BatchReleased>, JsonRejection>,
 ) -> Result<Json<Batch>, AppError> {
     let r = body(payload)?;
-    let actor = on_its_own(actor);
+    let actor = on_its_own(actor, "release a batch")?;
     let error = r.error.trim();
     let error = if error.is_empty() {
         "unknown error"

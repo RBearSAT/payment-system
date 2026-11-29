@@ -250,10 +250,31 @@ function NewInstruction({
             {busy ? "Creating…" : `Create ${noun}`}
           </button>
         </div>
-        {/* Fixed text from the app's code (a link or two), never user input. */}
-        <p className="wide muted form-note" dangerouslySetInnerHTML={{ __html: data.form_note }} />
+        <p className="wide muted form-note">
+          <Note text={data.form_note} />
+        </p>
       </form>
     </details>
+  );
+}
+
+/** A form note: plain text, where `[label](/path)` is a link to one of the Bank's own
+ * paths. Drawn as text and links, never as HTML. */
+export function Note({ text }: { text: string }) {
+  const parts: (string | { label: string; href: string })[] = [];
+  const link = /\[([^\]]+)\]\((\/[^)\s]*)\)/g;
+  let at = 0;
+  for (const m of text.matchAll(link)) {
+    const href = m[2];
+    if (href.startsWith("//") || href.includes("\\")) continue;
+    parts.push(text.slice(at, m.index), { label: m[1], href });
+    at = m.index + m[0].length;
+  }
+  parts.push(text.slice(at));
+  return (
+    <>
+      {parts.map((p, i) => (typeof p === "string" ? p : <a key={i} href={p.href}>{p.label}</a>))}
+    </>
   );
 }
 

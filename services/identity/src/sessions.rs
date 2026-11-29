@@ -4,7 +4,8 @@
 //! browser's `__Host-session` cookie; the table keeps its SHA-256. A session is good
 //! while it isn't revoked, hasn't expired, its user is active, and it began after their
 //! last password change. Each use moves its expiry to [`IDLE`] from then: 20 minutes
-//! since the last activity. To save a database write on every click, `last_seen_at` is
+//! since the last activity, but never past [`MAX_AGE`] (12 hours) after it began, when
+//! the user signs in again however busy the session has been. To save a database write on every click, `last_seen_at` is
 //! written at most once per [`TOUCH_EVERY`], so a session can end up to that much
 //! sooner than 20 minutes after the very last click.
 //!
@@ -27,6 +28,8 @@ use crate::audit;
 pub const COOKIE: &str = "__Host-session";
 /// A session ends this long after it was last used.
 pub const IDLE: Duration = Duration::from_secs(20 * 60);
+/// And this long after it began, however busy: a stolen cookie can't be kept alive.
+pub const MAX_AGE: Duration = Duration::from_secs(12 * 60 * 60);
 /// `last_seen_at` is written at most this often per session.
 pub const TOUCH_EVERY: Duration = Duration::from_secs(60);
 /// How often expired and stale sessions are deleted.
@@ -35,8 +38,10 @@ pub const SWEEP_EVERY: Duration = Duration::from_secs(30 * 60);
 const SWEEP_LOCK: i64 = 0x1D3_5E55;
 
 /// Conditions for a usable session, on `sessions s JOIN users u`.
+/// The `created_at` check also covers sessions from before [`MAX_AGE`] capped `expires_at`.
 const USABLE: &str = "s.revoked_at IS NULL AND s.expires_at > now() AND u.active \
-                      AND s.created_at >= u.password_changed_at";
+                      AND s.created_at >= u.password_changed_at \
+                      AND s.created_at > now() - interval '12 hours'";
 
 /// A fresh session token for a cookie.
 pub fn new_token() -> Zeroizing<String> {
@@ -146,12 +151,14 @@ pub async fn find(db: &PgPool, token: &str) -> Result<Option<Session>, sqlx::Err
         // Still usable as of the SELECT; the WHERE keeps a session revoked meanwhile revoked.
         let moved: Option<DateTime<Utc>> = sqlx::query_scalar(
             "UPDATE sessions SET last_seen_at = now(),
-                 expires_at = now() + make_interval(secs => $2)
+                 expires_at = LEAST(now() + make_interval(secs => $2),
+                                    created_at + make_interval(secs => $3))
              WHERE id = $1 AND revoked_at IS NULL AND expires_at > now()
              RETURNING expires_at",
         )
         .bind(row.id)
         .bind(idle_seconds())
+        .bind(MAX_AGE.as_secs_f64())
         .fetch_optional(db)
         .await?;
         match moved {
@@ -283,7 +290,8 @@ pub async fn sweep(db: &PgPool) -> Result<Option<u64>, sqlx::Error> {
         "DELETE FROM sessions s USING users u
          WHERE u.id = s.user_id
            AND (s.expires_at <= now() OR s.revoked_at IS NOT NULL OR NOT u.active
-                OR s.created_at < u.password_changed_at)",
+                OR s.created_at < u.password_changed_at
+                OR s.created_at <= now() - interval '12 hours')",
     )
     .execute(&mut *tx)
     .await?
@@ -326,5 +334,8 @@ mod tests {
     fn limits() {
         assert_eq!(IDLE.as_secs(), 1200);
         assert_eq!(SWEEP_EVERY.as_secs(), 1800);
+        // The SQL spells MAX_AGE out ('12 hours'): keep the two the same.
+        assert_eq!(MAX_AGE.as_secs(), 12 * 3600);
+        assert!(USABLE.contains("interval '12 hours'"));
     }
 }

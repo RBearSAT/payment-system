@@ -133,8 +133,8 @@ static BILL_PAGES: InstructionPages = InstructionPages {
     form_note: "Bills are paid from your deposit accounts at this Bank (ACC-), in USD. A biller \
         with bank details is paid by ACH; one with only a mailing address, by check. A credit \
         card from this Bank is paid by book, at once. Add the bills you pay under \
-        <a href=\"/money/bill-payments/bills\">My bills</a>; to move money to or from another \
-        bank, use <a href=\"/money/transfers\">Funds Transfer</a>.",
+        [My bills](/money/bill-payments/bills); to move money to or from another \
+        bank, use [Funds Transfer](/money/transfers).",
 };
 
 #[tokio::main]
@@ -146,4 +146,25 @@ async fn main() -> anyhow::Result<()> {
         Served::api(&BILL_PAYMENT, bill_api::routes().merge(routes(&BILL_PAGES))),
     ])
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notes_are_plain_text() {
+        for pages in [&TRANSFER_PAGES, &DISBURSEMENT_PAGES, &BILL_PAGES] {
+            assert!(
+                instruction_pages::note_is_plain(pages.form_note),
+                "{}",
+                pages.form_note
+            );
+        }
+        assert!(
+            BILL_PAGES
+                .form_note
+                .contains("[My bills](/money/bill-payments/bills)")
+        );
+    }
 }

@@ -51,9 +51,12 @@ pub fn security_headers<S: Clone + Send + Sync + 'static>(router: Router<S>) -> 
     router
         .layer(header(X_CONTENT_TYPE_OPTIONS, "nosniff"))
         // Once a browser has seen an app over HTTPS, it uses only HTTPS for that host for a
-        // year, without first trying plain HTTP. Browsers ignore this header on plain HTTP
-        // (Compose), so it's safe to always send.
-        .layer(header(STRICT_TRANSPORT_SECURITY, "max-age=31536000"))
+        // year (and for any host under it), without first trying plain HTTP. Browsers
+        // ignore this header on plain HTTP (Compose), so it's safe to always send.
+        .layer(header(
+            STRICT_TRANSPORT_SECURITY,
+            "max-age=31536000; includeSubDomains",
+        ))
         .layer(header(X_FRAME_OPTIONS, "DENY"))
         .layer(header(REFERRER_POLICY, "same-origin"))
         .layer(header(

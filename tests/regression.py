@@ -218,12 +218,15 @@ def identity_token(name):
 INSTRUCTION_CREATE = re.compile(r"/v1/(payments|transfers|disbursements|bill-payments|instructions)")
 
 
-def broker(method, path, body=None, raw=None, auth=False, token=None, anon=False, user="regress-bot",
+def broker(method, path, body=None, raw=None, auth=False, token=None, anon=False, user=...,
            headers=None, port=None):
     """A Broker call with the web apps' token; `auth` = the Settlement token instead,
     `token` = that exact token, `anon` = none. `user` is the person it's made for (their
-    identity token from Identity, as a component sends it), None for no one. `port` picks
-    another Broker (the legacy one)."""
+    identity token from Identity, as a component sends it), None for no one: by default
+    regress-bot (a user), or with `auth` alice, an admin (only admins settle). `port`
+    picks another Broker (the legacy one)."""
+    if user is ...:
+        user = "alice" if auth else "regress-bot"
     h = dict(headers or {})
     # Every create needs an Idempotency-Key: a fresh one unless the test gives its own
     # (None leaves it out).
@@ -527,6 +530,8 @@ def bank_functions():
                    + (f'old_hosts = {json.dumps(old)}\n' if old else "")
                    + ('old_prefixes = ["/money/payments", "/money/instructions"]\n' if app == "instructions" else "")
                    + (f'summary = "{summary}"\n' if summary else "")
+                   # Only Identity's answers may set cookies (the session).
+                   + ("sets_cookies = true\n" if app == "identity" else "")
                    # One function with links, for /api/shell to pass on.
                    + ('links = [{ label = "Activity", href = "/money/activity" }]\n' if app == "money" else "")
                    + "\n")
@@ -2537,6 +2542,10 @@ def settlement_api_tests(R):
     check("claim without token (401)", s == 401)
     s, _, _, _ = broker("POST", "/settlement/batches", {"rail": "ach"})
     check("claim with the web apps' token (403)", s == 403)
+    s, _, text, _ = broker("POST", "/settlement/batches", {"rail": "ach"}, auth=True, user="bob")
+    check("claim for someone who isn't an admin (403)", s == 403 and "only admins" in text, f"{s} {text[:120]}")
+    s, _, text, _ = broker("POST", "/settlement/batches/1/release", {"error": "x"}, auth=True, user="bob")
+    check("... and a release (403)", s == 403 and "only admins" in text, f"{s} {text[:120]}")
     # A check-only biller of its own: nothing else is waiting on the check rail by now.
     s, sb, _, _ = add_biller("Settlement Api Co", "other", addr("1 Api Way", "Boise", "ID", "83702"))
     s, api_bill, _, _ = open_bill(sb["id"], "SETTLEAPI42")
@@ -2587,7 +2596,8 @@ def settlement_api_tests(R):
     check("release after written refused (409)", s == 409)
     s, _, text, _ = broker("POST", f"/v1/transactions/{claimed_id}/result", {"status": "completed"})
     check("a web app can't record a bank result (403)", s == 403 and "Settlement app" in text, f"{s} {text[:120]}")
-    s, _, text, _ = broker("POST", f"/v1/transactions/{claimed_id}/result", {"status": "completed"}, auth=True)
+    s, _, text, _ = broker("POST", f"/v1/transactions/{claimed_id}/result", {"status": "completed"}, auth=True,
+                           user="regress-bot")
     check("with the Settlement token, a person who isn't an admin can't either: the Broker checks (403)",
           s == 403 and "only admins" in text, f"{s} {text[:120]}")
     s, _, text, _ = broker("POST", f"/v1/transactions/{claimed_id}/result", {"status": "completed"}, auth=True,
@@ -3502,7 +3512,8 @@ def tls_tests():
     c = http.client.HTTPConnection("127.0.0.1", P["accounts"], timeout=10)
     c.request("GET", "/health")
     hsts = c.getresponse().getheader("strict-transport-security") or ""
-    check("the web apps tell browsers to use only HTTPS (HSTS)", hsts.startswith("max-age="), repr(hsts))
+    check("the web apps tell browsers to use only HTTPS (HSTS), subdomains too",
+          hsts.startswith("max-age=") and "includeSubDomains" in hsts, repr(hsts))
 
     # A web app told to use HTTPS without a CA won't start.
     e = dict(os.environ, BROKER_URL=f"https://127.0.0.1:{P['broker']}", PORT="13199", APP_TOKEN=APP_TOKEN)
@@ -5358,6 +5369,25 @@ def identity_tests():
           s == 401 and '"sign_in"' in text, f"{s} {text[:120]}")
     s, _, page = ident("GET", "/identity/sign-in?return=/identity/account&expired=1")
     check("... with a notice saying so", "wasn't done" in page)
+
+    start("Identity: 12 hours after signing in, however busy")
+    busy = session_for("alice", alice_pw)
+    sid = ipsql(f"SELECT id FROM sessions WHERE token_hash = sha256(convert_to('{busy}', 'UTF8'))")
+    # A session from before the last password change doesn't count: move that back too,
+    # for this section only.
+    changed = ipsql("SELECT password_changed_at FROM users WHERE name = 'alice'")
+    ipsql("UPDATE users SET password_changed_at = now() - interval '13 hours' WHERE name = 'alice'")
+    ipsql(f"UPDATE sessions SET created_at = now() - interval '11 hours 55 minutes', "
+          f"last_seen_at = now() - interval '2 minutes' WHERE id = {sid}")
+    s, _, _ = ident("POST", "/internal/sessions/validate", body={"session": busy}, headers=auth)
+    left = float(ipsql(f"SELECT extract(epoch FROM expires_at - now()) FROM sessions WHERE id = {sid}"))
+    check("near 12 hours, using it moves its end only to 12 hours after it began",
+          s == 200 and 0 < left <= 300, f"{s} {left}")
+    ipsql(f"UPDATE sessions SET created_at = now() - interval '12 hours 1 minute', "
+          f"last_seen_at = now(), expires_at = now() + interval '20 minutes' WHERE id = {sid}")
+    s, _, _ = ident("POST", "/internal/sessions/validate", body={"session": busy}, headers=auth)
+    check("past 12 hours it's over, even used a moment ago (401)", s == 401, str(s))
+    ipsql(f"UPDATE users SET password_changed_at = '{changed}' WHERE name = 'alice'")
 
     start("Identity: signing out, roles, disabled users")
 
