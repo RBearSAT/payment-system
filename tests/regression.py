@@ -57,8 +57,11 @@ DB_CONTAINER = f"paysys-regression-{os.getpid()}"
 DB_URL = ""  # set in boot(): the Broker's own role (broker), TLS verified against our CA
 ADMIN_URL = ""  # set in main(): the database admin (a superuser), for `broker migrate` only
 BROKER_DB_PASSWORD = ""
-# The same Postgres image Compose and Kubernetes run (pinned by digest in k8s/db.yaml).
-PG_IMAGE = "postgres:17@sha256:223efeb196329b55b3b9a13db144956411dbc18e727e59f681c3e0aede6475cf"
+# The same Postgres image Compose and Kubernetes run: read from k8s/db.yaml, so it can't
+# drift (tests/check_image_pins.py checks the other copies agree with it).
+PG_IMAGE = re.search(r"image:\s*(postgres:\S+@sha256:[0-9a-f]{64})",
+                     open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "k8s", "db.yaml"),
+                          encoding="utf-8").read()).group(1)
 CERTS = ""   # certgen output, set in main()
 # Card expiry dates are relative to today (the Broker checks against the UTC date).
 TODAY = datetime.datetime.now(datetime.timezone.utc).date()
