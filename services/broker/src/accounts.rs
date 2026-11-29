@@ -358,6 +358,7 @@ async fn create_bank(
         )));
     };
     let account = load(&mut tx, AccountFamily::Bank, id, &Scope::All).await?;
+    crate::bindings::bind_parties(&mut tx, &s.keys.binder, &[account.account_ref.as_str()]).await?;
     opened(&mut tx, &actor, &account).await?;
     tx.commit().await?;
     tracing::info!(id, account_ref = %account.account_ref, kind = %account.kind, "bank account opened");
@@ -434,6 +435,7 @@ async fn create_external(
         Err(e) => return Err(e.into()),
     };
     let account = load(&mut tx, AccountFamily::External, id, &Scope::All).await?;
+    crate::bindings::bind_parties(&mut tx, &s.keys.binder, &[account.account_ref.as_str()]).await?;
     opened(&mut tx, &actor, &account).await?;
     tx.commit().await?;
     tracing::info!(id, account_ref = %account.account_ref, kind = %account.kind, "external account opened");
@@ -557,6 +559,7 @@ async fn create_billing(
         Err(e) => return Err(e.into()),
     };
     let account = load(&mut tx, AccountFamily::Billing, id, &Scope::All).await?;
+    crate::bindings::bind_parties(&mut tx, &s.keys.binder, &[account.account_ref.as_str()]).await?;
     opened(&mut tx, &actor, &account).await?;
     tx.commit().await?;
     tracing::info!(id, account_ref = %account.account_ref, "billing account added");

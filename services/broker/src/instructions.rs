@@ -160,6 +160,10 @@ fn paid_into(n: u8) -> String {
 }
 
 impl Row {
+    pub fn id(&self) -> i64 {
+        self.id
+    }
+
     pub fn into_instruction(self) -> Result<Instruction, AppError> {
         // The table keeps these all set or all empty.
         let fx = match (
@@ -458,6 +462,7 @@ async fn insert(
     .fetch_one(&mut *tx)
     .await?;
     let instruction = row.into_instruction()?;
+    crate::bindings::bind_instructions(&mut tx, &s.keys.binder, &[instruction.id]).await?;
     if !rail.is_filed() {
         crate::ledger::post_book(&mut tx, &instruction, &credited, actor.user()?).await?;
     }

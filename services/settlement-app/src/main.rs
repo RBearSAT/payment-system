@@ -190,6 +190,8 @@ async fn main() -> anyhow::Result<()> {
         }
     });
 
+    let binder = sealing::Binder::from_env().map_err(|e| anyhow::anyhow!(e))?;
+    tracing::info!(binding_key = %binder.key_id_hex(), retired = binder.retired(), "binding key");
     let settlement = Arc::new(Settlement {
         client: SettlementClient::new(
             &broker_url,
@@ -201,6 +203,7 @@ async fn main() -> anyhow::Result<()> {
         outbox,
         originator,
         correspondent,
+        binder,
     });
     tokio::spawn(correspondent::run(
         settlement.clone(),
@@ -461,6 +464,7 @@ fn print_keys() {
          FINGERPRINT_KEY={}\n\
          SETTLEMENT_TOKEN={}\n\
          APP_TOKEN={}\n\
+         BINDING_KEY={}\n\
          \n\
          # The components: Payments, Transfers, Accounts, Money and the rest (k8s/web-keys.env)\n\
          APP_TOKEN={}\n\
@@ -468,6 +472,7 @@ fn print_keys() {
          # Settlement app (k8s/settlement-keys.env)\n\
          SEAL_PRIVATE_KEY={}\n\
          SETTLEMENT_TOKEN={}\n\
+         BINDING_KEY={}\n\
          \n\
          # Postgres (k8s/secrets.env, or .env for Compose): the Broker's own login, which\n\
          # `broker migrate` sets up. Not the admin password (POSTGRES_PASSWORD).\n\
@@ -481,9 +486,11 @@ fn print_keys() {
         k.fingerprint_key.as_str(),
         k.settlement_token.as_str(),
         k.app_token.as_str(),
+        k.binding_key.as_str(),
         k.app_token.as_str(),
         k.seal_private_key.as_str(),
         k.settlement_token.as_str(),
+        k.binding_key.as_str(),
         k.broker_db_password.as_str(),
         k.correspondent_token.as_str(),
     );

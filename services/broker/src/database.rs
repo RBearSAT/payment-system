@@ -36,7 +36,7 @@ pub async fn migrate(admin: &PgPool, password: &str) -> anyhow::Result<()> {
         .await?;
     let role = RUNTIME_ROLE;
     let verb = if exists { "ALTER" } else { "CREATE" };
-    let statements: [(&str, &[&str]); 12] = [
+    let statements: [(&str, &[&str]); 21] = [
         (
             "%s ROLE %I WITH LOGIN PASSWORD %L NOSUPERUSER NOCREATEDB NOCREATEROLE \
              NOREPLICATION NOBYPASSRLS NOINHERIT CONNECTION LIMIT 20",
@@ -65,6 +65,37 @@ pub async fn migrate(admin: &PgPool, password: &str) -> anyhow::Result<()> {
         // ...and the ledger: money moves by adding entries, never by changing one.
         (
             "REVOKE UPDATE ON ledger_entries, ledger_lines FROM %I",
+            &[role],
+        ),
+        // ...and the record that everything from before bindings was bound: added once.
+        ("REVOKE UPDATE ON binding_backfills FROM %I", &[role]),
+        // ...and of what decides where money goes, only what the Broker itself changes:
+        // an instruction's progress (and its rail, when a biller gets bank details), an
+        // account's status, owner and seals (new keys). Who pays whom, how much, and an
+        // account's routing details are fixed once written. (Bindings catch any change
+        // anyway; this keeps the Broker's own login from making one.)
+        ("REVOKE UPDATE ON payment_instructions FROM %I", &[role]),
+        (
+            "GRANT UPDATE (status, failure_reason, settled_rate, settled_usd_minor, batch_id, \
+             rail, binding, updated_at) ON payment_instructions TO %I",
+            &[role],
+        ),
+        ("REVOKE UPDATE ON bank_accounts FROM %I", &[role]),
+        (
+            "GRANT UPDATE (status, owner, number_sealed, fingerprint, updated_at) \
+             ON bank_accounts TO %I",
+            &[role],
+        ),
+        ("REVOKE UPDATE ON external_accounts FROM %I", &[role]),
+        (
+            "GRANT UPDATE (status, owner, number_sealed, sealed_ref, fingerprint, \
+             book_fingerprint, updated_at) ON external_accounts TO %I",
+            &[role],
+        ),
+        ("REVOKE UPDATE ON billing_accounts FROM %I", &[role]),
+        (
+            "GRANT UPDATE (status, owner, number_sealed, fingerprint, biller_id, updated_at) \
+             ON billing_accounts TO %I",
             &[role],
         ),
         (
