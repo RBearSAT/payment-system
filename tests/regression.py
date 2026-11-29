@@ -4495,6 +4495,56 @@ def api_tests():
     s, _, _, _ = req(b, "GET", ya, headers={"cookie": f"__Host-session={fresh}"}, exact=True)
     check("... after which that session is over too", s == 401, f"{s}")
 
+    # Identity's Users, as the frontend reads and writes it (admins only): adding frida,
+    # changing her, setting her password.
+    us = "/identity/api/users"
+    s, js, _, loc = req(b, "GET", us, anon=True, exact=True)
+    check(f"GET {us} without a session: 401 sign_in", s == 401 and not loc and (js or {}).get("error") == "sign_in",
+          f"{s} {loc} {js}")
+    s, js, _, _ = req(b, "GET", us, headers={"cookie": f"__Host-session={bob}"}, exact=True)
+    check("... as bob (a user): 403 admins_only", s == 403 and (js or {}).get("error") == "admins_only", f"{s} {js}")
+    s, js, _, _ = req(b, "POST", us, body={"name": "x", "role": "admin", "password": "p" * 20,
+                                           "confirm_password": "p" * 20},
+                      headers={"cookie": f"__Host-session={bob}"}, exact=True)
+    check("... nor may bob add anyone (403)", s == 403, f"{s} {js}")
+    s, js, _, _ = req(b, "GET", us, exact=True)
+    me = next((u for u in (js or {}).get("users", []) if u["is_me"]), {})
+    check("as alice: everyone by name, alice marked, the shortest password, not kept",
+          s == 200 and js["me"] == "alice" and me.get("name") == "alice" and js["min_len"] >= 8
+          and LAST_HEADERS.get("cache-control") == "no-store", f"{s} {js}")
+    frida_pw = secrets.token_urlsafe(18)
+    new = lambda pw, again: {"name": "frida", "role": "user", "password": pw, "confirm_password": again}
+    s, js, _, _ = req(b, "POST", us, form=new(frida_pw, frida_pw), exact=True)
+    check("... adding someone with a form post: 415", s == 415 and js["error"] == "json_only", f"{s} {js}")
+    s, js, _, _ = req(b, "POST", us, body=new(frida_pw, frida_pw + "x"), exact=True)
+    check("... passwords that don't match: a 400 that says so", s == 400 and "don't match" in js["message"],
+          f"{s} {js}")
+    s, js, _, _ = req(b, "POST", us, body=new(frida_pw, frida_pw), exact=True)
+    check("... frida added", s == 200 and js["message"] == "frida added.", f"{s} {js}")
+    s, js, _, _ = req(b, "POST", us, body=new(frida_pw, frida_pw), exact=True)
+    check("... again: a 400, there's already a frida", s == 400 and "already" in js["message"], f"{s} {js}")
+    s, js, _, _ = req(b, "GET", us, exact=True)
+    frida = next((u for u in (js or {}).get("users", []) if u["name"] == "frida"), {})
+    check("... listed as an active user", frida.get("role") == "user" and frida.get("active") is True, str(frida))
+    s, js, _, _ = req(b, "POST", f"{us}/{me.get('id')}", body={"to": "disable"}, exact=True)
+    check("... alice can't disable herself (400)", s == 400 and "yourself" in js["message"], f"{s} {js}")
+    s, js, _, _ = req(b, "POST", f"{us}/{frida.get('id')}", body={"to": "sideways"}, exact=True)
+    check("... a change that isn't one: 400", s == 400 and js["error"] == "bad_request", f"{s} {js}")
+    s, js, _, _ = req(b, "POST", f"{us}/{frida.get('id')}", body={"to": "admin"}, exact=True)
+    check("... frida made an admin", s == 200 and js["message"] == "frida changed.", f"{s} {js}")
+    frida_s = session_for("frida", frida_pw)
+    frida_pw2 = secrets.token_urlsafe(18)
+    s, js, _, _ = req(b, "POST", f"{us}/{frida.get('id')}/password",
+                      body={"password": frida_pw2, "confirm_password": frida_pw2}, exact=True)
+    check("... her password set", s == 200 and js["message"] == "frida's password set; their sessions have ended.",
+          f"{s} {js}")
+    s, _, _, _ = req(b, "GET", us, headers={"cookie": f"__Host-session={frida_s}"}, exact=True)
+    check("... which ended her session", s == 401, f"{s}")
+    check("... and the new one signs in", session_for("frida", frida_pw2) is not None, "refused")
+    s, js, _, _ = req(b, "POST", f"{us}/999999", body={"to": "enable"}, exact=True)
+    check("... no such user: 400 in the page's words", s == 400 and js["message"] == "There's no such user.",
+          f"{s} {js}")
+
 
 def ident(method, path, form=None, cookie=None, headers=None, port=None, body=None):
     """A request to Identity: (status, headers (lower-cased), text). No Basic sign-in."""

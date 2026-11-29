@@ -8,6 +8,10 @@
 //! | POST   | `/account/password`                 | `{current_password, new_password, confirm_password}` → `Done` and a fresh session cookie |
 //! | POST   | `/account/sessions/{id}/end`        | End one of your other sessions → `Done`   |
 //! | POST   | `/account/sign-out-everywhere`      | End them all, this one too → `Done`, cookie cleared |
+//! | GET    | `/users`                            | Admins: everyone ([`Users`])              |
+//! | POST   | `/users`                            | Admins: `{name, role, password, confirm_password}` → `Done` |
+//! | POST   | `/users/{id}`                       | Admins: `{to}`: `admin`, `user`, `disable` or `enable` → `Done` |
+//! | POST   | `/users/{id}/password`              | Admins: `{password, confirm_password}`; their sessions end → `Done` |
 //!
 //! Like every app's API: without a session it's a 401 (not a redirect to sign-in), a
 //! write must be JSON from this site, and no answer is kept by the browser. The same
@@ -32,7 +36,7 @@ use ts_rs::TS;
 
 use crate::{
     AppState, sessions,
-    web::{self, Browser, Me, PageError, PasswordForm},
+    web::{self, Browser, ChangeForm, Me, NewUserForm, PageError, PasswordForm, ResetForm},
 };
 
 pub fn routes(state: AppState) -> Router<AppState> {
@@ -42,6 +46,9 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/account/password", post(change_password))
         .route("/account/sessions/{id}/end", post(end_session))
         .route("/account/sign-out-everywhere", post(sign_out_everywhere))
+        .route("/users", get(users).post(add_user))
+        .route("/users/{id}", post(change_user))
+        .route("/users/{id}/password", post(reset_password))
         .route_layer(middleware::from_fn_with_state(state, require_session))
         .fallback(|| async { ApiError::Page(Common::NotFound) })
         .method_not_allowed_fallback(|| async { ApiError::MethodNotAllowed })
@@ -208,4 +215,108 @@ async fn sign_out_everywhere(
         done("Signed out everywhere."),
     )
         .into_response())
+}
+
+// ---- Users (admins) ----
+
+/// Only admins manage users; anyone else gets the page's 403.
+fn admin(me: &sessions::Session) -> Result<(), ApiError> {
+    if me.role == Role::Admin {
+        Ok(())
+    } else {
+        tracing::warn!(user = %me.user, "refused: only admins may manage users");
+        Err(PageError::AdminsOnly.into())
+    }
+}
+
+/// `GET /identity/api/users`: everyone who may sign in, by name.
+#[derive(Debug, Serialize, TS)]
+#[ts(export)]
+pub struct Users {
+    /// The admin asking.
+    pub me: String,
+    pub users: Vec<UserRow>,
+    /// The shortest password allowed.
+    pub min_len: i32,
+}
+
+#[derive(Debug, Serialize, TS)]
+#[ts(export)]
+pub struct UserRow {
+    pub id: String,
+    pub name: String,
+    /// "admin" or "user".
+    pub role: String,
+    /// Disabled people can't sign in.
+    pub active: bool,
+    /// The admin asking: they can't disable or demote themselves.
+    pub is_me: bool,
+    /// "2026-11-29 10:00" (UTC).
+    pub created: String,
+    pub password_changed: String,
+}
+
+async fn users(
+    State(s): State<AppState>,
+    Extension(Me(me)): Extension<Me>,
+) -> Result<Json<Users>, ApiError> {
+    admin(&me)?;
+    let users = web::user_rows(&s, &me)
+        .await?
+        .into_iter()
+        .map(|u| UserRow {
+            id: u.id.to_string(),
+            name: u.name,
+            role: u.role.to_string(),
+            active: u.active,
+            is_me: u.is_me,
+            created: u.created,
+            password_changed: u.password_changed,
+        })
+        .collect();
+    Ok(Json(Users {
+        me: me.user.clone(),
+        users,
+        min_len: MIN_PASSWORD_LEN as i32,
+    }))
+}
+
+/// A step's answer: done with these words, or a 400 that says why.
+fn answered(
+    outcome: Result<String, String>,
+    words: fn(&str) -> String,
+) -> Result<Json<Done>, ApiError> {
+    match outcome {
+        Ok(name) => Ok(done(&words(&name))),
+        Err(why) => Err(ApiError::Page(Common::BadRequest(why))),
+    }
+}
+
+async fn add_user(
+    State(s): State<AppState>,
+    Extension(Me(me)): Extension<Me>,
+    Json(form): Json<NewUserForm>,
+) -> Result<Json<Done>, ApiError> {
+    admin(&me)?;
+    answered(web::add_step(&s, &me, form).await?, web::added)
+}
+
+async fn change_user(
+    State(s): State<AppState>,
+    Extension(Me(me)): Extension<Me>,
+    Path(id): Path<i64>,
+    Json(form): Json<ChangeForm>,
+) -> Result<Json<Done>, ApiError> {
+    admin(&me)?;
+    answered(web::change_step(&s, &me, id, form).await?, web::changed)
+}
+
+async fn reset_password(
+    State(s): State<AppState>,
+    Extension(Me(me)): Extension<Me>,
+    Path(id): Path<i64>,
+    Json(form): Json<ResetForm>,
+) -> Result<Json<Done>, ApiError> {
+    admin(&me)?;
+    answered(web::reset_step(&s, &me, id, form).await?, web::password_set)
 }
