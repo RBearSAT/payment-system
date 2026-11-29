@@ -4192,6 +4192,25 @@ def api_tests():
     s, js, _, _ = req(b, "GET", "/money/settlement/api/connectivity", headers={"cookie": f"__Host-session={bob}"})
     check("... Settlement's only for admins (403 for bob)", s == 403 and js["error"] == "admins_only", f"{s} {js}")
 
+    # An account's statement, as the frontend reads it: one with lines, not bob's.
+    row = psql("SELECT b.id || ' ' || b.account_ref FROM bank_accounts b WHERE b.kind = 'deposit' "
+               "AND b.owner <> 'bob' AND EXISTS (SELECT 1 FROM ledger_lines l WHERE l.account = b.account_ref) "
+               "ORDER BY b.id LIMIT 1")
+    if row:
+        aid, aref = row.split()
+        s, js, _, _ = req(b, "GET", f"/accounts/api/accounts/{aid}")
+        lines = (js or {}).get("lines", [])
+        check("/accounts/api/accounts/{id}: the account and its lines, each with its balance after",
+              s == 200 and js["account"]["account_ref"] == aref and js["account"]["number"].startswith("X")
+              and js["account"]["balance_label"] == "Balance" and js["limit"] == 100 and lines
+              and all(l["at"] and l["what"] and l["amount"] and l["balance"] for l in lines), f"{s} {str(js)[:300]}")
+        s, js, _, _ = req(b, "GET", f"/accounts/api/accounts/{aid}", headers={"cookie": f"__Host-session={bob}"})
+        check("... someone else's is 404 (JSON)", s == 404 and js["error"] == "not_found", f"{s} {js}")
+    else:
+        check("an account with a statement, to read through the API", False, "none found")
+    s, js, _, _ = req(b, "GET", "/accounts/api/accounts/999999999")
+    check("... one that isn't there is 404", s == 404 and js["error"] == "not_found", f"{s} {js}")
+
     s, js, _, _ = req(b, "GET", "/money/api/activity?actor=no%20good")
     check("a name that isn't one: 400 bad_request, in the page's words",
           s == 400 and js["error"] == "bad_request" and js["message"] == "That isn't a user name.", f"{s} {js}")

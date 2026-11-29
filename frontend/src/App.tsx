@@ -6,6 +6,7 @@ import { useEffect, type JSX } from "react";
 import { Activity } from "./pages/Activity";
 import { Connectivity } from "./pages/Connectivity";
 import { Overview } from "./pages/Overview";
+import { Statement } from "./pages/Statement";
 import { WebCheck } from "./pages/WebCheck";
 
 /** Every page, by its path on the Bank. Each one the Bank's function lists name in
@@ -15,6 +16,7 @@ export const PAGES: Record<string, () => JSX.Element> = {
   "/web-check": WebCheck,
   "/money": Overview,
   "/money/activity": Activity,
+  "/accounts/accounts/:id": Statement,
   // Every component's: one page, which reads the component from its path.
   "/accounts/connectivity": Connectivity,
   "/money/connectivity": Connectivity,

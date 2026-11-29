@@ -176,7 +176,11 @@ impl Functions {
                     && plain_path(page)
                     && !page.ends_with('/')
                     && !page.contains(['?', '#'])
-                    && !page.starts_with(ASSETS);
+                    && !page.starts_with(ASSETS)
+                    // A `:name` is a whole segment, with a name.
+                    && page.split('/').all(|seg| {
+                        !seg.contains(':') || (seg.len() > 1 && seg.rfind(':') == Some(0))
+                    });
                 if !ok {
                     anyhow::bail!(
                         "web: page {page:?} must be a plain path like /money/activity (not /, nor under {ASSETS})"
@@ -244,7 +248,7 @@ impl Functions {
     pub fn drawn_by_web(&self, path: &str) -> bool {
         self.web
             .as_ref()
-            .is_some_and(|w| w.pages.iter().any(|p| p == path))
+            .is_some_and(|w| w.pages.iter().any(|p| page_matches(p, path)))
     }
 
     /// The home page's cards `role` may see, in the file's order.
@@ -265,6 +269,25 @@ impl Functions {
             .map(|f| &f.url)
             .chain(self.web.iter().map(|w| &w.url))
             .any(|u| u.starts_with("https://"))
+    }
+}
+
+/// Whether `path` is the page `pattern` names: the same segments, where a `:name`
+/// segment stands for any one (non-empty) segment, as in React Router.
+/// `/accounts/accounts/:id` is `/accounts/accounts/12`, not `/accounts/accounts/12/x`.
+fn page_matches(pattern: &str, path: &str) -> bool {
+    let (mut p, mut q) = (pattern.split('/'), path.split('/'));
+    loop {
+        match (p.next(), q.next()) {
+            (None, None) => return true,
+            (Some(a), Some(b)) if a.starts_with(':') => {
+                if b.is_empty() {
+                    return false;
+                }
+            }
+            (Some(a), Some(b)) if a == b => {}
+            _ => return false,
+        }
     }
 }
 
@@ -466,6 +489,7 @@ old_prefixes = ["/money/payments"]
             assert!(f.drawn_by_web("/money/activity"));
             assert!(f.drawn_by_web("/money"));
             assert!(f.drawn_by_web("/money/transfers/connectivity"));
+            assert!(f.drawn_by_web("/accounts/accounts/12"));
             let cards: Vec<_> = f
                 .cards(Role::User)
                 .iter()
@@ -525,6 +549,20 @@ pages = [\"/money/activity\"]",
         assert!(f.drawn_by_web("/money/activity"));
         assert!(!f.drawn_by_web("/money/activity/x"));
         assert!(!f.drawn_by_web("/money"));
+        let f = with_web(
+            "url = \"http://f\"
+pages = [\"/accounts/accounts/:id\"]",
+        )
+        .unwrap();
+        assert!(f.drawn_by_web("/accounts/accounts/12"));
+        for no in [
+            "/accounts/accounts",
+            "/accounts/accounts/",
+            "/accounts/accounts/12/x",
+            "/accounts/12",
+        ] {
+            assert!(!f.drawn_by_web(no), "{no}");
+        }
         assert!(
             !Functions::parse(LIST)
                 .unwrap()
@@ -547,6 +585,10 @@ pages = [\"/a/../b\"]",
 pages = [\"/a?b=1\"]",
             "url = \"http://f\"
 other = 1",
+            "url = \"http://f\"
+pages = [\"/a/:\"]",
+            "url = \"http://f\"
+pages = [\"/a/b:c\"]",
         ] {
             assert!(with_web(bad).is_err(), "{bad}");
         }

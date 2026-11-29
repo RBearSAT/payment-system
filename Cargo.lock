@@ -13,6 +13,7 @@ dependencies = [
  "common",
  "serde",
  "tokio",
+ "ts-rs",
 ]
 
 [[package]]

@@ -27,7 +27,7 @@
 
 use askama::Template;
 use axum::{
-    Form, Router,
+    Form, Json, Router,
     extract::{Path, Query, State},
     http::StatusCode,
     response::{IntoResponse, Redirect, Response},
@@ -43,11 +43,13 @@ use common::{
     ledger::{CardCharge, CashDeposit, StatementLine},
     money::{format_amount, parse_amount},
     owner_groups::{self, OwnerHead},
+    webapi::ApiError,
     webapp::{
         AppContext, AppInfo, HomeLine, HomeSummary, Notice, PageError, Tab, capitalize, render,
     },
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
 
 /// How many accounts the list shows (newest first).
 const LIST_LIMIT: i64 = 50;
@@ -739,14 +741,107 @@ async fn statement(
     State(ctx): State<AppContext>,
     Path(id): Path<i64>,
 ) -> Result<Response, PageError> {
-    let account = ctx.broker.get_account(AccountFamily::Bank, id).await?;
-    let lines = ctx.broker.ledger(id, STATEMENT_LIMIT).await?;
-    let card = account.kind == AccountKind::CreditCard;
+    let (account, lines) = load_statement(&ctx, id).await?;
     let page = render(StatementPage {
         app: ctx.app,
-        account: Row::from(account),
-        lines: lines.into_iter().map(|l| Line::new(l, card)).collect(),
+        account,
+        lines,
         limit: STATEMENT_LIMIT,
     })?;
     Ok(page.into_response())
+}
+
+/// One account and its latest lines, as the statement shows them (page and API).
+async fn load_statement(ctx: &AppContext, id: i64) -> Result<(Row, Vec<Line>), PageError> {
+    let account = ctx.broker.get_account(AccountFamily::Bank, id).await?;
+    let lines = ctx.broker.ledger(id, STATEMENT_LIMIT).await?;
+    let card = account.kind == AccountKind::CreditCard;
+    Ok((
+        Row::from(account),
+        lines.into_iter().map(|l| Line::new(l, card)).collect(),
+    ))
+}
+
+/// Under `/accounts/api`.
+pub fn api_routes() -> Router<AppContext> {
+    Router::new().route("/accounts/{id}", get(statement_json))
+}
+
+/// `GET /accounts/api/accounts/{id}`: an account's statement, for the frontend.
+#[derive(Debug, Serialize, TS)]
+#[ts(export)]
+pub struct Statement {
+    pub account: StatementAccount,
+    /// Newest first, at most `limit`.
+    pub lines: Vec<StatementEntry>,
+    pub limit: i32,
+}
+
+#[derive(Debug, Serialize, TS)]
+#[ts(export)]
+pub struct StatementAccount {
+    pub account_ref: String,
+    pub name: String,
+    /// "Checking deposit", "Credit card".
+    pub kind: String,
+    /// Always masked: "XXXXXX0007".
+    pub number: String,
+    /// "active", "frozen" or "closed".
+    pub status: String,
+    /// "Balance" (a deposit) or "Owed" (a card).
+    pub balance_label: String,
+    /// "10,000.00".
+    pub balance: String,
+    pub currency: String,
+    /// A deposit with payments out on their way: what it may spend; else "".
+    pub available: String,
+    /// A card's limit; "" for deposits.
+    pub limit: String,
+}
+
+#[derive(Debug, Serialize, TS)]
+#[ts(export)]
+pub struct StatementEntry {
+    /// "2026-11-29 14:03".
+    pub at: String,
+    pub what: String,
+    /// The instruction behind it.
+    pub instruction_id: Option<String>,
+    /// "12.50" (a credit) or "-12.50".
+    pub amount: String,
+    pub is_credit: bool,
+    pub balance: String,
+}
+
+async fn statement_json(
+    State(ctx): State<AppContext>,
+    Path(id): Path<i64>,
+) -> Result<Json<Statement>, ApiError> {
+    let (a, lines) = load_statement(&ctx, id).await?;
+    Ok(Json(Statement {
+        account: StatementAccount {
+            account_ref: a.account_ref,
+            name: a.name,
+            kind: a.kind,
+            number: a.number,
+            status: a.status.as_str().into(),
+            balance_label: a.balance_label.into(),
+            balance: a.balance,
+            currency: a.currency,
+            available: a.available,
+            limit: a.limit,
+        },
+        lines: lines
+            .into_iter()
+            .map(|l| StatementEntry {
+                at: l.at,
+                what: l.what,
+                instruction_id: l.instruction_id.map(|i| i.to_string()),
+                amount: l.amount,
+                is_credit: l.is_credit,
+                balance: l.balance,
+            })
+            .collect(),
+        limit: STATEMENT_LIMIT as i32,
+    }))
 }
