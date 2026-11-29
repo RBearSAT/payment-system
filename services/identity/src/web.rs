@@ -667,23 +667,19 @@ struct UsersPage {
     min_len: usize,
 }
 
-struct UserRow {
-    id: i64,
-    name: String,
-    role: Role,
-    active: bool,
-    is_me: bool,
-    created: String,
-    password_changed: String,
+pub(crate) struct UserRow {
+    pub(crate) id: i64,
+    pub(crate) name: String,
+    pub(crate) role: Role,
+    pub(crate) active: bool,
+    pub(crate) is_me: bool,
+    pub(crate) created: String,
+    pub(crate) password_changed: String,
 }
 
-async fn users_view(
-    s: &AppState,
-    me: &Session,
-    notice: Option<Notice>,
-    form: Option<(&str, bool, String)>,
-) -> Result<Html<String>, PageError> {
-    let rows = users::list(&s.db)
+/// Everyone, by name, `me` marked.
+pub(crate) async fn user_rows(s: &AppState, me: &Session) -> Result<Vec<UserRow>, PageError> {
+    Ok(users::list(&s.db)
         .await
         .map_err(|e| match e {
             Refused::Database(e) => e.into(),
@@ -699,7 +695,28 @@ async fn users_view(
             password_changed: utc(u.password_changed_at),
             name: u.name,
         })
-        .collect();
+        .collect())
+}
+
+/// What the Users page says once a change went through.
+pub(crate) fn added(name: &str) -> String {
+    format!("{name} added.")
+}
+pub(crate) fn changed(name: &str) -> String {
+    format!("{name} changed.")
+}
+pub(crate) fn password_set(name: &str) -> String {
+    format!("{name}'s password set; their sessions have ended.")
+}
+const PASSWORDS_DIFFER: &str = "The password and its confirmation don't match.";
+
+async fn users_view(
+    s: &AppState,
+    me: &Session,
+    notice: Option<Notice>,
+    form: Option<(&str, bool, String)>,
+) -> Result<Html<String>, PageError> {
+    let rows = user_rows(s, me).await?;
     let (new_name, new_admin, form_error) = match form {
         Some((name, admin, error)) => (name.to_string(), admin, Some(error)),
         None => (String::new(), false, None),
@@ -730,22 +747,43 @@ async fn users_page(
     // Names in the URL are shown only if they're valid names (nothing else gets in).
     let name = q.name.filter(|n| valid_name(n)).unwrap_or_default();
     let notice = match q.done.as_deref() {
-        Some("added") => Some(Notice::info(format!("{name} added."))),
-        Some("changed") => Some(Notice::info(format!("{name} changed."))),
-        Some("password") => Some(Notice::info(format!(
-            "{name}'s password set; their sessions have ended."
-        ))),
+        Some("added") => Some(Notice::info(added(&name))),
+        Some("changed") => Some(Notice::info(changed(&name))),
+        Some("password") => Some(Notice::info(password_set(&name))),
         _ => None,
     };
     users_view(&s, &me, notice, None).await
 }
 
 #[derive(Deserialize)]
-struct NewUserForm {
+pub(crate) struct NewUserForm {
     name: String,
     role: String,
     password: String,
     confirm_password: String,
+}
+
+/// Add a user: their name, or `Err(why)` when it's refused.
+pub(crate) async fn add_step(
+    s: &AppState,
+    me: &Session,
+    form: NewUserForm,
+) -> Result<Result<String, String>, PageError> {
+    let password = Zeroizing::new(form.password);
+    let confirm = Zeroizing::new(form.confirm_password);
+    if *password != *confirm {
+        return Ok(Err(PASSWORDS_DIFFER.into()));
+    }
+    let role = if form.role == "admin" {
+        Role::Admin
+    } else {
+        Role::User
+    };
+    let name = form.name.trim();
+    match users::create(&s.db, &me.user, name, role, password.to_string()).await {
+        Ok(()) => Ok(Ok(name.to_string())),
+        Err(refused) => Ok(Err(refusal_notice(refused)?.text)),
+    }
 }
 
 async fn add_user(
@@ -753,36 +791,47 @@ async fn add_user(
     Extension(Me(me)): Extension<Me>,
     Form(form): Form<NewUserForm>,
 ) -> Result<Response, PageError> {
-    let password = Zeroizing::new(form.password);
     let admin = form.role == "admin";
-    let name = form.name.trim();
-    let shown_name = if valid_name(name) { name } else { "" };
-    if *password != form.confirm_password {
-        let err = "The password and its confirmation don't match.".to_string();
-        return Ok(users_view(&s, &me, None, Some((shown_name, admin, err)))
-            .await?
-            .into_response());
-    }
-    let role = if admin { Role::Admin } else { Role::User };
-    match users::create(&s.db, &me.user, name, role, password.to_string()).await {
-        Ok(()) => Ok(see_other(
+    let typed = form.name.trim().to_string();
+    let shown_name = if valid_name(&typed) {
+        typed.as_str()
+    } else {
+        ""
+    };
+    match add_step(&s, &me, form).await? {
+        Ok(name) => Ok(see_other(
             &format!("/identity/users?done=added&name={name}"),
             None,
         )),
-        Err(refused) => {
-            let notice = refusal_notice(refused)?;
-            Ok(
-                users_view(&s, &me, None, Some((shown_name, admin, notice.text)))
-                    .await?
-                    .into_response(),
-            )
-        }
+        Err(why) => Ok(users_view(&s, &me, None, Some((shown_name, admin, why)))
+            .await?
+            .into_response()),
     }
 }
 
 #[derive(Deserialize)]
-struct ChangeForm {
+pub(crate) struct ChangeForm {
     to: String,
+}
+
+/// Change someone's role, or disable or enable them: their name, or `Err(why)`.
+pub(crate) async fn change_step(
+    s: &AppState,
+    me: &Session,
+    id: i64,
+    form: ChangeForm,
+) -> Result<Result<String, String>, PageError> {
+    let change = match form.to.as_str() {
+        "admin" => Change::MakeAdmin,
+        "user" => Change::MakeUser,
+        "disable" => Change::Disable,
+        "enable" => Change::Enable,
+        _ => return Ok(Err("That isn't a change this page makes.".into())),
+    };
+    match users::change(&s.db, &me.user, id, change).await {
+        Ok(name) => Ok(Ok(name)),
+        Err(refused) => Ok(Err(refusal_notice(refused)?.text)),
+    }
 }
 
 async fn change_user(
@@ -791,36 +840,39 @@ async fn change_user(
     Path(id): Path<i64>,
     Form(form): Form<ChangeForm>,
 ) -> Result<Response, PageError> {
-    let change = match form.to.as_str() {
-        "admin" => Change::MakeAdmin,
-        "user" => Change::MakeUser,
-        "disable" => Change::Disable,
-        "enable" => Change::Enable,
-        _ => {
-            let notice = Notice::error("That isn't a change this page makes.");
-            return Ok(users_view(&s, &me, Some(notice), None)
-                .await?
-                .into_response());
-        }
-    };
-    match users::change(&s.db, &me.user, id, change).await {
+    match change_step(&s, &me, id, form).await? {
         Ok(name) => Ok(see_other(
             &format!("/identity/users?done=changed&name={name}"),
             None,
         )),
-        Err(refused) => {
-            let notice = refusal_notice(refused)?;
-            Ok(users_view(&s, &me, Some(notice), None)
-                .await?
-                .into_response())
-        }
+        Err(why) => Ok(users_view(&s, &me, Some(Notice::error(why)), None)
+            .await?
+            .into_response()),
     }
 }
 
 #[derive(Deserialize)]
-struct ResetForm {
+pub(crate) struct ResetForm {
     password: String,
     confirm_password: String,
+}
+
+/// Set someone's password (their sessions end): their name, or `Err(why)`.
+pub(crate) async fn reset_step(
+    s: &AppState,
+    me: &Session,
+    id: i64,
+    form: ResetForm,
+) -> Result<Result<String, String>, PageError> {
+    let password = Zeroizing::new(form.password);
+    let confirm = Zeroizing::new(form.confirm_password);
+    if *password != *confirm {
+        return Ok(Err(PASSWORDS_DIFFER.into()));
+    }
+    match users::reset_password(&s.db, &me.user, id, password.to_string()).await {
+        Ok(name) => Ok(Ok(name)),
+        Err(refused) => Ok(Err(refusal_notice(refused)?.text)),
+    }
 }
 
 async fn reset_password(
@@ -829,24 +881,14 @@ async fn reset_password(
     Path(id): Path<i64>,
     Form(form): Form<ResetForm>,
 ) -> Result<Response, PageError> {
-    let password = Zeroizing::new(form.password);
-    if *password != form.confirm_password {
-        let notice = Notice::error("The password and its confirmation don't match.");
-        return Ok(users_view(&s, &me, Some(notice), None)
-            .await?
-            .into_response());
-    }
-    match users::reset_password(&s.db, &me.user, id, password.to_string()).await {
+    match reset_step(&s, &me, id, form).await? {
         Ok(name) => Ok(see_other(
             &format!("/identity/users?done=password&name={name}"),
             None,
         )),
-        Err(refused) => {
-            let notice = refusal_notice(refused)?;
-            Ok(users_view(&s, &me, Some(notice), None)
-                .await?
-                .into_response())
-        }
+        Err(why) => Ok(users_view(&s, &me, Some(Notice::error(why)), None)
+            .await?
+            .into_response()),
     }
 }
 
