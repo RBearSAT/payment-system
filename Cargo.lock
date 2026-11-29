@@ -1295,6 +1295,7 @@ dependencies = [
  "sqlx",
  "tokio",
  "tracing",
+ "ts-rs",
  "zeroize",
 ]
 

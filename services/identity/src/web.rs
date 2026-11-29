@@ -78,6 +78,7 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/identity/sign-out", post(sign_out))
         .route("/identity/static/style.css", get(stylesheet))
         .merge(signed_in)
+        .nest("/identity/api", crate::api::routes(state.clone()))
         .fallback(|| async { PageError::NotFound })
         .layer(middleware::from_fn(same_origin_forms))
         .layer(middleware::from_fn_with_state(state, browser_address))
@@ -85,7 +86,7 @@ pub fn routes(state: AppState) -> Router<AppState> {
 
 // ---- Cookies, addresses, where to go back to ----
 
-fn set_cookie(token: &str) -> HeaderValue {
+pub(crate) fn set_cookie(token: &str) -> HeaderValue {
     // No Max-Age: the database says when a session ends, not the cookie.
     HeaderValue::from_str(&format!(
         "{COOKIE}={token}; Path=/; Secure; HttpOnly; SameSite=Strict"
@@ -93,7 +94,7 @@ fn set_cookie(token: &str) -> HeaderValue {
     .expect("a token is plain ASCII")
 }
 
-fn clear_cookie() -> HeaderValue {
+pub(crate) fn clear_cookie() -> HeaderValue {
     HeaderValue::from_static(
         "__Host-session=; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=0",
     )
@@ -101,7 +102,7 @@ fn clear_cookie() -> HeaderValue {
 
 /// The browser's address, worked out once per request.
 #[derive(Clone, Copy)]
-struct Browser(Option<IpAddr>);
+pub(crate) struct Browser(pub(crate) Option<IpAddr>);
 
 async fn browser_address(State(s): State<AppState>, mut request: Request, next: Next) -> Response {
     let ip = client_address(&request, s.behind_proxy);
@@ -134,7 +135,7 @@ pub fn safe_return(wanted: Option<&str>, prefixes: &[String]) -> String {
 
 /// The signed-in person, for handlers behind [`require_session`].
 #[derive(Clone)]
-struct Me(Session);
+pub(crate) struct Me(pub(crate) Session);
 
 async fn require_session(State(s): State<AppState>, mut request: Request, next: Next) -> Response {
     let found = match cookie_token(request.headers()) {
@@ -201,7 +202,7 @@ struct ErrorPage<'a> {
 }
 
 #[derive(Debug)]
-enum PageError {
+pub(crate) enum PageError {
     NotFound,
     Forbidden,
     AdminsOnly,
@@ -295,7 +296,7 @@ fn sentence(msg: &str) -> String {
     }
 }
 
-fn utc(t: DateTime<Utc>) -> String {
+pub(crate) fn utc(t: DateTime<Utc>) -> String {
     t.format("%Y-%m-%d %H:%M").to_string()
 }
 
@@ -464,13 +465,34 @@ struct AccountPage {
     min_len: usize,
 }
 
-struct SessionRow {
-    id: i64,
-    current: bool,
-    started: String,
-    last_seen: String,
-    from: String,
-    browser: String,
+pub(crate) struct SessionRow {
+    pub(crate) id: i64,
+    pub(crate) current: bool,
+    pub(crate) started: String,
+    pub(crate) last_seen: String,
+    pub(crate) from: String,
+    pub(crate) browser: String,
+}
+
+/// What the account page says once the password changed, or a session ended.
+pub(crate) const PASSWORD_CHANGED: &str =
+    "Password changed. Every other session has ended; this one carries on.";
+pub(crate) const SESSION_ENDED: &str = "That session has ended.";
+
+/// Where `me` is signed in, this browser's session marked.
+pub(crate) async fn session_rows(s: &AppState, me: &Session) -> Result<Vec<SessionRow>, PageError> {
+    Ok(sessions::list(&s.db, me.user_id)
+        .await?
+        .into_iter()
+        .map(|l| SessionRow {
+            current: l.id == me.id,
+            id: l.id,
+            started: utc(l.created_at),
+            last_seen: utc(l.last_seen_at),
+            from: l.client_ip.unwrap_or_else(|| "unknown".into()),
+            browser: l.user_agent.unwrap_or_else(|| "unknown".into()),
+        })
+        .collect())
 }
 
 #[derive(Deserialize)]
@@ -483,18 +505,7 @@ async fn account_view(
     me: &Session,
     notice: Option<Notice>,
 ) -> Result<Html<String>, PageError> {
-    let rows = sessions::list(&s.db, me.user_id)
-        .await?
-        .into_iter()
-        .map(|l| SessionRow {
-            current: l.id == me.id,
-            id: l.id,
-            started: utc(l.created_at),
-            last_seen: utc(l.last_seen_at),
-            from: l.client_ip.unwrap_or_else(|| "unknown".into()),
-            browser: l.user_agent.unwrap_or_else(|| "unknown".into()),
-        })
-        .collect();
+    let rows = session_rows(s, me).await?;
     render(AccountPage {
         me: me.user.clone(),
         role: me.role,
@@ -512,34 +523,36 @@ async fn account_page(
     Query(q): Query<Done>,
 ) -> Result<Html<String>, PageError> {
     let notice = match q.done.as_deref() {
-        Some("password") => Some(Notice::info(
-            "Password changed. Every other session has ended; this one carries on.",
-        )),
-        Some("ended") => Some(Notice::info("That session has ended.")),
+        Some("password") => Some(Notice::info(PASSWORD_CHANGED)),
+        Some("ended") => Some(Notice::info(SESSION_ENDED)),
         _ => None,
     };
     account_view(&s, &me, notice).await
 }
 
 #[derive(Deserialize)]
-struct PasswordForm {
+pub(crate) struct PasswordForm {
     current_password: String,
     new_password: String,
     confirm_password: String,
 }
 
-async fn change_password(
-    State(s): State<AppState>,
-    Extension(Me(me)): Extension<Me>,
-    Extension(Browser(ip)): Extension<Browser>,
-    headers: HeaderMap,
-    Form(form): Form<PasswordForm>,
-) -> Result<Response, PageError> {
+/// Change `me`'s own password: every session ends, and this browser gets a fresh one
+/// (its token, for the cookie). `Ok(Err(why))` when it's refused.
+pub(crate) async fn change_own(
+    s: &AppState,
+    me: &Session,
+    ip: Option<IpAddr>,
+    headers: &HeaderMap,
+    form: PasswordForm,
+) -> Result<Result<Zeroizing<String>, String>, PageError> {
     let current = Zeroizing::new(form.current_password);
     let new = Zeroizing::new(form.new_password);
-    if *new != form.confirm_password {
-        let notice = Notice::error("The new password and its confirmation don't match.");
-        return Ok(account_view(&s, &me, Some(notice)).await?.into_response());
+    let confirm = Zeroizing::new(form.confirm_password);
+    if *new != *confirm {
+        return Ok(Err(
+            "The new password and its confirmation don't match.".into()
+        ));
     }
     match users::change_own_password(
         &s.db,
@@ -551,20 +564,49 @@ async fn change_password(
     .await
     {
         Ok(()) => {
-            // Every session ended with the change; this browser gets a fresh one.
             let agent = headers.get(USER_AGENT).and_then(|v| v.to_str().ok());
             let client = ip.map(|ip| ip.to_string());
             let token =
                 sessions::start(&s.db, me.user_id, &me.user, client.as_deref(), agent).await?;
-            Ok(see_other(
-                "/identity/account?done=password",
-                Some(set_cookie(&token)),
-            ))
+            Ok(Ok(token))
         }
-        Err(refused) => {
-            let notice = refusal_notice(refused)?;
-            Ok(account_view(&s, &me, Some(notice)).await?.into_response())
-        }
+        Err(refused) => Ok(Err(refusal_notice(refused)?.text)),
+    }
+}
+
+/// End every one of `me`'s sessions, this one too (audited).
+pub(crate) async fn end_everywhere(s: &AppState, me: &Session) -> Result<(), PageError> {
+    let mut tx = s.db.begin().await?;
+    let ended = sessions::end_all(&mut tx, me.user_id, None).await?;
+    crate::audit::record(
+        &mut tx,
+        &me.user,
+        "session.end",
+        &format!("user {}", me.user),
+        &format!("signed out everywhere ({ended} sessions)"),
+    )
+    .await?;
+    tx.commit().await?;
+    tracing::info!(user = %me.user, ended, "signed out everywhere");
+    Ok(())
+}
+
+async fn change_password(
+    State(s): State<AppState>,
+    Extension(Me(me)): Extension<Me>,
+    Extension(Browser(ip)): Extension<Browser>,
+    headers: HeaderMap,
+    Form(form): Form<PasswordForm>,
+) -> Result<Response, PageError> {
+    match change_own(&s, &me, ip, &headers, form).await? {
+        // Every session ended with the change; this browser gets a fresh one.
+        Ok(token) => Ok(see_other(
+            "/identity/account?done=password",
+            Some(set_cookie(&token)),
+        )),
+        Err(why) => Ok(account_view(&s, &me, Some(Notice::error(why)))
+            .await?
+            .into_response()),
     }
 }
 
@@ -585,18 +627,7 @@ async fn sign_out_everywhere(
     State(s): State<AppState>,
     Extension(Me(me)): Extension<Me>,
 ) -> Result<Response, PageError> {
-    let mut tx = s.db.begin().await?;
-    let ended = sessions::end_all(&mut tx, me.user_id, None).await?;
-    crate::audit::record(
-        &mut tx,
-        &me.user,
-        "session.end",
-        &format!("user {}", me.user),
-        &format!("signed out everywhere ({ended} sessions)"),
-    )
-    .await?;
-    tx.commit().await?;
-    tracing::info!(user = %me.user, ended, "signed out everywhere");
+    end_everywhere(&s, &me).await?;
     Ok(see_other(
         &format!("{SIGN_IN}?signed_out=1"),
         Some(clear_cookie()),

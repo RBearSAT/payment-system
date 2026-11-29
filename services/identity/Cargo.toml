@@ -7,6 +7,7 @@ publish.workspace = true
 
 [dependencies]
 common.workspace = true
+ts-rs.workspace = true
 zeroize.workspace = true
 anyhow.workspace = true
 askama.workspace = true
