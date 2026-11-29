@@ -491,6 +491,7 @@ old_prefixes = ["/money/payments"]
             assert!(f.drawn_by_web("/money"));
             assert!(f.drawn_by_web("/money/transfers/connectivity"));
             assert!(f.drawn_by_web("/accounts/accounts/12"));
+            assert!(f.drawn_by_web("/money/accounts"));
             let cards: Vec<_> = f
                 .cards(Role::User)
                 .iter()

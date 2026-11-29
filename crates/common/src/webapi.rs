@@ -220,6 +220,16 @@ pub struct DatabaseHop {
     pub error: Option<String>,
 }
 
+/// A write from the frontend that went through: what to say about it, and the record
+/// it was about.
+#[derive(Debug, Serialize, TS)]
+#[ts(export)]
+pub struct Done {
+    /// "Account EXT-00000012 opened."
+    pub message: String,
+    pub id: String,
+}
+
 /// The Bank's `GET /api/home`: its home page, one card per function the person may use,
 /// each with its health and headline numbers.
 #[derive(Debug, Serialize, TS)]
