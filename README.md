@@ -681,9 +681,43 @@ prints a fresh set:
 | `IDENTITY_PUBLIC_KEY` | Broker | checks them |
 | `SESSION_CHECK_TOKEN` | Identity, the Bank, every component | asking Identity whether a session is good |
 | `CORRESPONDENT_TOKEN` | Broker, Settlement app, correspondent-mock | calls to the correspondent bank (`k8s/correspondent-keys.env`) |
+| `BINDING_KEY` | Broker, Settlement app (the same) | bindings: see below |
 
 If the keys don't match, the Settlement page says so and won't write files. Losing the
 private key means the stored numbers can't be decrypted again: keep a copy safe.
+
+### Bindings: what a file is made from can't be changed in the database alone
+
+Whoever can write to the payments database (a leaked Broker password, an injected query,
+a doctored backup) could otherwise send a payment elsewhere: seal their own account number
+for a payee's reference, change a routing number, a biller's address, or an instruction's
+amount or parties. So the Broker binds what every file is made from with a keyed MAC,
+`BINDING_KEY`, which the database never sees (`services/broker/src/bindings.rs`):
+
+- each account's **party** (its details as the Settlement app gets them: routing number,
+  BIC, the sealed numbers and the reference they're sealed to, a bill's biller and
+  mailing address), in `party_bindings`;
+- each **instruction**'s parties, amount, currency, reference, rail and rate, in its
+  `binding` column.
+
+It binds them when they're legitimately written (an account opened, a biller changed or
+merged, a number sealed again, an instruction made or moved to ACH), and only after
+checking the binding as it stood before, so a change made behind its back is never made
+to look legitimate. A claim leaves out, pending, any instruction whose bindings don't
+check (`settlement.binding_failed` in the audit log: an admin looks into it), and the
+Settlement app checks them again before it writes a file.
+
+Everything from before bindings is bound once, at the Broker's first start with this
+version (recorded in `binding_backfills`, which the Broker's role can add to but not
+change). On top of that, the Broker's role can no longer change who an instruction pays,
+its amount or an account's routing details at all (column grants), and the database
+logs every change to those columns itself (`database.change`, columns only), whoever
+makes it.
+
+To change `BINDING_KEY`: make a new one (`keygen` prints one), give both services the new
+one as `BINDING_KEY` and the old as `BINDING_KEY_OLD`, and restart the Broker, then the
+Settlement app. The Broker binds again with the new key everything that checks with the
+old; then remove `BINDING_KEY_OLD` from both.
 
 ### Rotating keys
 

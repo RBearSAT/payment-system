@@ -2666,7 +2666,7 @@ def settlement_api_tests(R):
              f"UPDATE billers SET address_line1 = '1 Api Way' WHERE id = {sb['id']}"),
             ("its binding, taken away", f"UPDATE payment_instructions SET binding = NULL WHERE id = {tid}",
              f"UPDATE payment_instructions SET binding = decode('{saved}', 'hex') WHERE id = {tid}"),
-            ("the bill's binding, taken away", f"UPDATE party_bindings SET binding = '\x00' WHERE account_ref = '{api}'",
+            ("the bill's binding, taken away", f"UPDATE party_bindings SET binding = decode('00', 'hex') WHERE account_ref = '{api}'",
              None)):
         before = psql(f"SELECT encode(binding, 'hex') FROM party_bindings WHERE account_ref = '{api}'")
         psql(do)
@@ -3033,17 +3033,13 @@ def settlement_file_tests(R, I, outbox):
          f"WHERE account_ref='{R['Pat Payee']}') WHERE account_ref='{t1['account_ref']}'")
     s, tj, _, _ = instr("transfer", 60, "USD", t1["account_ref"], R["Jane Doe"], "tampered")
     s, q = write_file("ach")
-    check("a sealed number moved to another account doesn't open: batch released",
-          "failed" in q, str(q))
-    if "failed" in q:
-        s, ov, _, _ = broker("GET", "/settlement", auth=True)
-        b = [x for x in ov["batches"] if x["id"] == int(q["failed"])][0]
-        check("release reason names the account, not the number",
-              b["status"] == "released" and t1["account_ref"] in (b["error"] or "")
-              and not any(p in (b["error"] or "") for p in PLAIN), b["error"])
-        check("no file left in the outbox for it", outbox_file(outbox, "ach", b["id"])[0] is None)
+    # Its binding no longer checks, so the Broker leaves it out before the Settlement app
+    # even tries to open it (were it handed over, the seal wouldn't open either: it's
+    # bound to its reference).
+    check("a sealed number moved to another account: the claim leaves its instruction out (binding)",
+          "written" not in q and "failed" not in q and q.get("skipped") == "1", str(q))
     s, ins, _, _ = broker("GET", f"/v1/transactions/{tj['id']}")
-    check("its instruction is pending again", ins["status"] == "pending")
+    check("its instruction is still pending", ins["status"] == "pending")
     s, js, _, _ = req(P["wrongkey"], "GET", "/api/overview")
     check("app with the wrong private key warns on its page",
           s == 200 and "seals account numbers with key" in (js["key_mismatch"] or ""), f"{s} {js and js['key_mismatch']}")
