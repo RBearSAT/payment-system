@@ -3770,6 +3770,12 @@ def seal_key_id(public_b64):
     return hashlib.sha256(base64.b64decode(public_b64)).digest()[:8].hex()
 
 
+def binding_key_id(key_b64):
+    """A binding key's id, as the Broker logs it (sealing::Binder::key_id_hex)."""
+    return hmac.new(base64.b64decode(key_b64), b"payment-system/binding-key-id/v1",
+                    hashlib.sha256).hexdigest()[:16]
+
+
 def fingerprint_key_id(key_b64):
     return hmac.new(base64.b64decode(key_b64), b"payment-system/fingerprint-key-id/v1",
                     hashlib.sha256).digest()[:8].hex()
@@ -3786,10 +3792,11 @@ FINGERPRINTS = ("SELECT fingerprint AS f FROM bank_accounts UNION ALL SELECT fin
 
 def rotation_tests(R, outbox):
     global SEAL_PRIVATE_KEY
-    start("Key rotation: new seal and fingerprint keys")
+    start("Key rotation: new seal, fingerprint and binding keys")
     broker_env, settle_env = LAUNCHED["broker"][1], LAUNCHED["settlement"][1]
     old_public, old_fp, old_private = (broker_env["SEAL_PUBLIC_KEY"], broker_env["FINGERPRINT_KEY"],
                                        settle_env["SEAL_PRIVATE_KEY"])
+    old_binding = os.environ["BINDING_KEY"]
     old_seal_id, old_fp_id = seal_key_id(old_public), fingerprint_key_id(old_fp)
     check("before: the Broker records the fingerprint key it was started with",
           psql("SELECT active FROM fingerprint_key") == old_fp_id, old_fp_id)
@@ -3811,13 +3818,16 @@ def rotation_tests(R, outbox):
     check("`keygen --rotate` prints new keys, with the current ones as *_OLD",
           out.returncode == 0 and new.get("SEAL_PRIVATE_KEY_OLD") == old_private
           and new.get("FINGERPRINT_KEY_OLD") == old_fp and new.get("FINGERPRINT_KEY") not in (None, old_fp)
-          and new.get("SEAL_PUBLIC_KEY") not in (None, old_public), out.stderr[-200:])
+          and new.get("SEAL_PUBLIC_KEY") not in (None, old_public)
+          and new.get("BINDING_KEY_OLD") == old_binding and new.get("BINDING_KEY") not in (None, old_binding),
+          out.stderr[-200:])
     out = subprocess.run([os.path.join(BIN, "settlement-app" + EXE), "keygen", "--rotate"], capture_output=True,
                          text=True, env={k: v for k, v in os.environ.items()
                                          if k not in ("SEAL_PRIVATE_KEY", "FINGERPRINT_KEY")})
     check("... and refuses without the current keys", out.returncode != 0 and "needs the current" in out.stderr,
           out.stderr[-200:])
     new_seal_id, new_fp_id = seal_key_id(new["SEAL_PUBLIC_KEY"]), fingerprint_key_id(new["FINGERPRINT_KEY"])
+    new_bind_id = binding_key_id(new["BINDING_KEY"])
 
     old_fps = psql(f"SELECT string_agg(encode(f, 'hex'), ',') FROM ({FINGERPRINTS}) s").split(",")
     # A payee, to be added again later (a duplicate); and the book payee from earlier.
@@ -3836,8 +3846,16 @@ def rotation_tests(R, outbox):
 
     # 1. The Broker: the new public key, the new fingerprint key, and the old one.
     relaunch("broker", SEAL_PUBLIC_KEY=new["SEAL_PUBLIC_KEY"], FINGERPRINT_KEY=new["FINGERPRINT_KEY"],
-             FINGERPRINT_KEY_OLD=old_fp)
+             FINGERPRINT_KEY_OLD=old_fp, BINDING_KEY=new["BINDING_KEY"], BINDING_KEY_OLD=old_binding)
     check("the Broker starts with the new keys and FINGERPRINT_KEY_OLD", wait_up(P["broker"]))
+    # Bindings move to the new key at start-up, each one only if it checks with the old.
+    not_new = psql("SELECT (SELECT count(*) FROM party_bindings "
+                   f"WHERE encode(substring(binding from 1 for 8), 'hex') <> '{new_bind_id}') + "
+                   "(SELECT count(*) FROM payment_instructions WHERE binding IS NOT NULL "
+                   f"AND encode(substring(binding from 1 for 8), 'hex') <> '{new_bind_id}')")
+    check("... and binds every account and instruction again with the new BINDING_KEY",
+          not_new == "0" and "bindings made again with the new BINDING_KEY" in log_of("broker")
+          and "check with no key held" not in log_of("broker"), not_new)
     s, js, _, _ = broker("GET", "/settlement/rotation", auth=True, user=None)
     check("... and lists every sealed number, the fingerprints moving from the old key to the new",
           s == 200 and js["seal_key"] == new_seal_id and js["fingerprint_active"] == old_fp_id
@@ -3867,7 +3885,8 @@ def rotation_tests(R, outbox):
     check("a Settlement app given FINGERPRINT_KEY without FINGERPRINT_KEY_OLD doesn't start",
           out.returncode != 0 and "FINGERPRINT_KEY_OLD" in out.stderr, out.stderr[-200:])
     relaunch("settlement", SEAL_PRIVATE_KEY=new["SEAL_PRIVATE_KEY"], SEAL_PRIVATE_KEY_OLD=old_private,
-             FINGERPRINT_KEY=new["FINGERPRINT_KEY"], FINGERPRINT_KEY_OLD=old_fp)
+             FINGERPRINT_KEY=new["FINGERPRINT_KEY"], FINGERPRINT_KEY_OLD=old_fp,
+             BINDING_KEY=new["BINDING_KEY"], BINDING_KEY_OLD=old_binding)
     check("the Settlement app starts with the new keys and the old ones", wait_up(P["settlement"]))
     done = False
     for _ in range(60):
@@ -3919,9 +3938,10 @@ def rotation_tests(R, outbox):
     check("... each logged as sealed again", "sealed a file again with the current key" in log_of("settlement"))
 
     # 3. The old keys go.
-    relaunch("broker", FINGERPRINT_KEY_OLD=None)
+    relaunch("broker", FINGERPRINT_KEY_OLD=None, BINDING_KEY_OLD=None)
     check("the Broker starts without FINGERPRINT_KEY_OLD", wait_up(P["broker"]))
-    relaunch("settlement", SEAL_PRIVATE_KEY_OLD=None, FINGERPRINT_KEY=None, FINGERPRINT_KEY_OLD=None)
+    relaunch("settlement", SEAL_PRIVATE_KEY_OLD=None, FINGERPRINT_KEY=None, FINGERPRINT_KEY_OLD=None,
+             BINDING_KEY_OLD=None)
     check("... and the Settlement app without the old keys", wait_up(P["settlement"]))
     s, js, _, _ = req(P["settlement"], "GET", "/api/overview")
     check("... whose page says nothing more about keys", s == 200 and not js["key_mismatch"] and not js["rotation"],
@@ -3933,6 +3953,10 @@ def rotation_tests(R, outbox):
     path, text = outbox_file(outbox, "ach", int(q["written"])) if q.get("written") else (None, "")
     check("an ACH file is written after the rotation, its numbers opened with the new key",
           s == 201 and s2 == 303 and "8800880088" in text, f"{s} {s2} {q}")
+    check("... and its bindings checked with the new binding key alone",
+          q.get("written") and "binding" not in json.dumps(q), str(q))
+    # Anything launched from here on gets the new binding key, like the Broker has.
+    os.environ["BINDING_KEY"] = new["BINDING_KEY"]
 
 
 def token_overlap_tests():
