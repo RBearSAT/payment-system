@@ -49,6 +49,7 @@ use crate::{
     AppState, audit,
     auth::{self, Actor},
     error::AppError,
+    fingerprint_key,
 };
 
 pub fn routes(state: AppState) -> Router<AppState> {
@@ -311,7 +312,12 @@ struct SealedBank {
     fingerprint: Vec<u8>,
 }
 
-fn seal_bank(s: &AppState, id: i64, bank: NewBillerBank) -> Result<SealedBank, AppError> {
+fn seal_bank(
+    s: &AppState,
+    fp: &fingerprint_key::Active<'_>,
+    id: i64,
+    bank: NewBillerBank,
+) -> Result<SealedBank, AppError> {
     let valid = bank.validate(&s.bank).map_err(AppError::BadRequest)?;
     let sealed = s
         .keys
@@ -320,7 +326,7 @@ fn seal_bank(s: &AppState, id: i64, bank: NewBillerBank) -> Result<SealedBank, A
         .map_err(|e| AppError::Internal(e.to_string()))?;
     Ok(SealedBank {
         masked: valid.number.masked(),
-        fingerprint: s.keys.fingerprints.fingerprint(&valid.identity),
+        fingerprint: fp.of(&valid.identity),
         sealed,
         valid,
     })
@@ -382,7 +388,8 @@ async fn insert(
     let id: i64 = sqlx::query_scalar("SELECT nextval('billers_id_seq')")
         .fetch_one(&mut *conn)
         .await?;
-    let bank = new.bank.map(|b| seal_bank(s, id, b)).transpose()?;
+    let fp = fingerprint_key::active(&mut *conn, &s.keys.fingerprints).await?;
+    let bank = new.bank.map(|b| seal_bank(s, &fp, id, b)).transpose()?;
     let a = &new.address;
     let inserted = sqlx::query(
         "INSERT INTO billers (id, name, category, address_line1, address_line2, city, state,
@@ -487,17 +494,18 @@ async fn change(
         .map(MailingAddress::normalized)
         .transpose()
         .map_err(AppError::BadRequest)?;
-    let bank = c.bank.map(|b| seal_bank(&s, id, b)).transpose()?;
     if name.is_none()
         && c.category.is_none()
         && address.is_none()
-        && bank.is_none()
+        && c.bank.is_none()
         && c.status.is_none()
     {
         return Err(AppError::BadRequest("nothing to change".into()));
     }
 
     let mut tx = s.db.begin().await?;
+    let fp = fingerprint_key::active(&mut tx, &s.keys.fingerprints).await?;
+    let bank = c.bank.map(|b| seal_bank(&s, &fp, id, b)).transpose()?;
     // Lock it: bills are checked against it (FOR SHARE) while payments are made.
     let before = sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(format!(
         "SELECT {COLUMNS} FROM billers WHERE id = $1 FOR UPDATE"

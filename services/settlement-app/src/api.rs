@@ -53,6 +53,8 @@ pub struct SettlementOverview {
     /// Set when the Broker seals with a different key than this app opens: no file can
     /// be written until they match.
     pub key_mismatch: Option<String>,
+    /// A key rotation under way, or finished with retired keys still configured.
+    pub rotation: Option<String>,
     pub rails: Vec<SettlementRail>,
     /// Submitted instructions waiting for the bank's answer (the latest 200).
     pub awaiting: Vec<Awaiting>,
@@ -276,6 +278,7 @@ async fn overview(s: Arc<Settlement>) -> Result<Json<SettlementOverview>, ApiErr
     let v = pages::overview_view(&s, overview).await?;
     Ok(Json(SettlementOverview {
         key_mismatch: v.key_mismatch,
+        rotation: v.rotation,
         rails: v.rails.into_iter().map(SettlementRail::from).collect(),
         awaiting: v.awaiting.into_iter().map(Awaiting::from).collect(),
         batches: v

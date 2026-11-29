@@ -95,6 +95,7 @@ export function Settlement() {
                   {data.key_mismatch}
                 </p>
               )}
+              {data.rotation && <p className="notice">{data.rotation}</p>}
               <NoticeLine notice={notice} />
               <div className="rail-grid">
                 {data.rails.map((r) => (

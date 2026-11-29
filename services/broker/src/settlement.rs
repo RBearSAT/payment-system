@@ -10,6 +10,8 @@
 //! | POST   | `/settlement/batches/{id}/release` | It couldn't be written: back to pending |
 //! | GET    | `/settlement/reseal`               | Numbers still sealed under an old reference |
 //! | POST   | `/settlement/reseal`               | Swap in the new seals, all in one transaction |
+//! | GET    | `/settlement/rotation`             | What still uses a retired key (see `rotation.rs`) |
+//! | POST   | `/settlement/rotation`             | Swap in the new seals and fingerprints, all at once |
 //!
 //! Claiming re-checks each instruction's accounts, moves the ones that pass to
 //! `submitted` in a new batch, and returns them with both parties' details and **sealed**
@@ -61,6 +63,10 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/settlement/batches/{id}/written", post(written))
         .route("/settlement/batches/{id}/release", post(release))
         .route("/settlement/reseal", get(reseal_list).post(reseal))
+        .route(
+            "/settlement/rotation",
+            get(crate::rotation::list).post(crate::rotation::swap),
+        )
         .route("/settlement/nostro", get(nostro))
         // The web apps share the Broker's network but don't have this token, so they
         // can't claim batches or receive sealed numbers.

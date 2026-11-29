@@ -23,6 +23,7 @@ mod pages;
 mod reconcile;
 mod recover;
 mod reseal;
+mod rotate;
 
 use std::{env, sync::Arc, time::Duration};
 
@@ -53,6 +54,10 @@ static APP: AppInfo = AppInfo {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     match env::args().nth(1).as_deref() {
+        Some("keygen") if env::args().nth(2).as_deref() == Some("--rotate") => {
+            print_rotation_keys()?;
+            return Ok(());
+        }
         Some("keygen") => {
             print_keys();
             return Ok(());
@@ -70,12 +75,7 @@ async fn main() -> anyhow::Result<()> {
                     "usage: settlement-app open-file <outbox file>.sealed  (needs SEAL_PRIVATE_KEY)"
                 )
             })?;
-            let key = env::var("SEAL_PRIVATE_KEY")
-                .map(Zeroizing::new)
-                .map_err(|_| {
-                    anyhow::anyhow!("SEAL_PRIVATE_KEY must be set to open outbox files")
-                })?;
-            let key = sealing::OpeningKey::from_base64(&key)?;
+            let key = load_opening_key()?;
             let plain = outbox::open_path(&key, std::path::Path::new(&path))?;
             use std::io::Write as _;
             let mut out = std::io::stdout().lock();
@@ -95,7 +95,16 @@ async fn main() -> anyhow::Result<()> {
     };
     let setting = |name: &str, default: &str| env::var(name).unwrap_or_else(|_| default.into());
 
-    let opening_key = sealing::OpeningKey::from_base64(&secret("SEAL_PRIVATE_KEY")?)?;
+    let opening_key = load_opening_key()?;
+    let fingerprints = fingerprint_keys()?;
+    if !opening_key.retired_key_ids().is_empty() || fingerprints.is_some() {
+        tracing::info!(
+            seal_key = %opening_key.sealing_key().key_id_hex(),
+            retired = ?opening_key.retired_key_ids(),
+            fingerprint_key = ?fingerprints.as_ref().map(|f| f.key_id().to_string()),
+            "key rotation: retired keys are held until everything uses the current ones"
+        );
+    }
     let token = secret("SETTLEMENT_TOKEN")?;
     let broker_url = setting("BROKER_URL", "http://localhost:8080");
     // The Bank's routing number: its ACH files come from it, as the originating bank.
@@ -152,7 +161,7 @@ async fn main() -> anyhow::Result<()> {
     let outbox = Outbox::new(
         setting("OUTBOX_DIR", "/outbox"),
         keep_days,
-        sealing::OpeningKey::from_base64(&secret("SEAL_PRIVATE_KEY")?)?,
+        load_opening_key()?,
     );
     outbox
         .prepare()
@@ -179,6 +188,7 @@ async fn main() -> anyhow::Result<()> {
             outbox_id,
         )?,
         opening_key,
+        fingerprints,
         outbox,
         originator,
         correspondent,
@@ -218,7 +228,156 @@ async fn main() -> anyhow::Result<()> {
             }
         }
     });
+    // Numbers and fingerprints still on retired keys move to the current ones in the
+    // background (see rotate.rs), until none are left.
+    tokio::spawn(rotate_until_done(settlement.clone()));
     webapp::run_api(&APP, api::routes(settlement)).await
+}
+
+/// Rotation rounds until nothing uses a retired key. A failure (the Broker not up yet, a
+/// change meanwhile) is retried in a minute.
+async fn rotate_until_done(s: Arc<Settlement>) {
+    loop {
+        let id = common::request_id::generate();
+        let span = tracing::info_span!("round", request_id = %id);
+        let round = rotate::run(&s.client, &s.opening_key, s.fingerprints.as_ref());
+        let round =
+            common::request_id::scope(id.into(), tracing::Instrument::instrument(round, span))
+                .await;
+        match round {
+            Ok(r) if r == rotate::Round::default() => {
+                if !s.opening_key.retired_key_ids().is_empty() || s.fingerprints.is_some() {
+                    tracing::info!(
+                        "key rotation: nothing left on a retired key (the outbox's files are \
+                         sealed again when it's tidied)"
+                    );
+                }
+                return;
+            }
+            Ok(r) => tracing::info!(
+                resealed = r.resealed,
+                fingerprints = r.fingerprinted,
+                moved = r.moved,
+                "key rotation: moved to the current keys"
+            ),
+            Err(e) => {
+                tracing::warn!(error = %e, "key rotation failed; trying again in a minute");
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            }
+        }
+    }
+}
+
+/// `SEAL_PRIVATE_KEY`, also holding the retired keys in `SEAL_PRIVATE_KEY_OLD` (one, or
+/// several separated by commas) during a rotation.
+fn load_opening_key() -> anyhow::Result<sealing::OpeningKey> {
+    let key = env::var("SEAL_PRIVATE_KEY")
+        .map(Zeroizing::new)
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "SEAL_PRIVATE_KEY must be set (generate keys with `settlement-app keygen`)"
+            )
+        })?;
+    let retired = keys_in("SEAL_PRIVATE_KEY_OLD")
+        .iter()
+        .map(|k| sealing::OpeningKey::from_base64(k))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| anyhow::anyhow!("SEAL_PRIVATE_KEY_OLD isn't a valid key"))?;
+    Ok(sealing::OpeningKey::from_base64(&key)?.with_retired(retired))
+}
+
+/// Only during a fingerprint rotation: `FINGERPRINT_KEY` (the Broker's new key) with
+/// `FINGERPRINT_KEY_OLD`. Neither set: none. One without the other is refused.
+fn fingerprint_keys() -> anyhow::Result<Option<sealing::Fingerprinter>> {
+    let current = env::var("FINGERPRINT_KEY")
+        .ok()
+        .map(Zeroizing::new)
+        .filter(|k| !k.trim().is_empty());
+    let retired = keys_in("FINGERPRINT_KEY_OLD");
+    match (current, retired.is_empty()) {
+        (None, true) => Ok(None),
+        (Some(key), false) => {
+            let retired = retired
+                .iter()
+                .map(|k| sealing::Fingerprinter::from_base64(k))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|_| anyhow::anyhow!("FINGERPRINT_KEY_OLD isn't a valid key"))?;
+            Ok(Some(
+                sealing::Fingerprinter::from_base64(&key)?.with_retired(retired),
+            ))
+        }
+        _ => anyhow::bail!(
+            "a fingerprint rotation needs both FINGERPRINT_KEY (the Broker's new key) and \
+             FINGERPRINT_KEY_OLD; otherwise set neither"
+        ),
+    }
+}
+
+/// The keys in setting `name`, separated by commas (none if it's unset or empty).
+fn keys_in(name: &str) -> Vec<Zeroizing<String>> {
+    env::var(name)
+        .map(|v| {
+            v.split(',')
+                .map(str::trim)
+                .filter(|k| !k.is_empty())
+                .map(|k| Zeroizing::new(k.to_string()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// `settlement-app keygen --rotate`: new seal and fingerprint keys for each service, with
+/// the current ones (`SEAL_PRIVATE_KEY` and `FINGERPRINT_KEY`, from the environment)
+/// carried as `*_OLD`.
+fn print_rotation_keys() -> anyhow::Result<()> {
+    let old_private = env::var("SEAL_PRIVATE_KEY")
+        .map(Zeroizing::new)
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "keygen --rotate needs the current SEAL_PRIVATE_KEY and FINGERPRINT_KEY set"
+            )
+        })?;
+    let old_fingerprint = env::var("FINGERPRINT_KEY")
+        .map(Zeroizing::new)
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "keygen --rotate needs the current SEAL_PRIVATE_KEY and FINGERPRINT_KEY set"
+            )
+        })?;
+    // Checked, so a typo doesn't become a rotation no one can finish.
+    let old = sealing::OpeningKey::from_base64(&old_private)?;
+    let old_fp = sealing::Fingerprinter::from_base64(&old_fingerprint)?;
+    let k = sealing::generate_keys();
+    let new_fp = sealing::Fingerprinter::from_base64(&k.fingerprint_key)?;
+    let new_seal = sealing::OpeningKey::from_base64(&k.seal_private_key)?;
+    println!(
+        "# Key rotation, generated {date}: seal key {old_seal} -> {new_seal_id}, fingerprint\n\
+         # key {old_fp_id} -> {new_fp_id}. Change the settings, then restart the Broker first,\n\
+         # then the Settlement app: it moves every number and fingerprint to the new keys and\n\
+         # its page says when it's done. Then remove every *_OLD line and restart both again.\n\
+         \n\
+         # Broker (k8s/broker-keys.env): replace SEAL_PUBLIC_KEY and FINGERPRINT_KEY, add\n\
+         SEAL_PUBLIC_KEY={public}\n\
+         FINGERPRINT_KEY={fp}\n\
+         FINGERPRINT_KEY_OLD={old_fp_key}\n\
+         \n\
+         # Settlement app (k8s/settlement-keys.env): replace SEAL_PRIVATE_KEY, add\n\
+         SEAL_PRIVATE_KEY={private}\n\
+         SEAL_PRIVATE_KEY_OLD={old_private_key}\n\
+         FINGERPRINT_KEY={fp}\n\
+         FINGERPRINT_KEY_OLD={old_fp_key}",
+        date = chrono::Utc::now().format("%Y-%m-%d"),
+        old_seal = old.sealing_key().key_id_hex(),
+        new_seal_id = new_seal.sealing_key().key_id_hex(),
+        old_fp_id = old_fp.key_id(),
+        new_fp_id = new_fp.key_id(),
+        public = k.seal_public_key,
+        fp = k.fingerprint_key.as_str(),
+        old_fp_key = old_fingerprint.trim(),
+        private = k.seal_private_key.as_str(),
+        old_private_key = old_private.trim(),
+    );
+    Ok(())
 }
 
 /// Delete the outbox's expired files, logging each one; a failure is logged and retried
@@ -232,6 +391,9 @@ async fn tidy(outbox: &Outbox) {
             }
             for file in done.sealed {
                 tracing::info!(file, "outbox: sealed a file left in plain text");
+            }
+            for file in done.resealed {
+                tracing::info!(file, "outbox: sealed a file again with the current key");
             }
         }
         Ok(Err(e)) => tracing::warn!(error = %e, "outbox: tidying failed"),

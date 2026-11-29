@@ -668,6 +668,43 @@ prints a fresh set:
 If the keys don't match, the Settlement page says so and won't write files. Losing the
 private key means the stored numbers can't be decrypted again: keep a copy safe.
 
+### Rotating keys
+
+The seal keys and the fingerprint key can be replaced without stopping anything:
+
+```bash
+# With the current SEAL_PRIVATE_KEY and FINGERPRINT_KEY in the environment:
+cargo run -p settlement-app -- keygen --rotate
+```
+
+prints new keys for each service, with the current ones carried as `*_OLD`:
+
+| Setting | Broker | Settlement app |
+|---|---|---|
+| `SEAL_PUBLIC_KEY` | new | |
+| `SEAL_PRIVATE_KEY` | | new |
+| `SEAL_PRIVATE_KEY_OLD` | | the old one |
+| `FINGERPRINT_KEY` | new | new (only during a rotation) |
+| `FINGERPRINT_KEY_OLD` | the old one | the old one |
+
+1. Put them in `k8s/broker-keys.env` and `k8s/settlement-keys.env` (Compose: `.env`,
+   where `FINGERPRINT_KEY` and `FINGERPRINT_KEY_OLD` serve both), apply, and restart the
+   **Broker first**, then the Settlement app.
+2. The Settlement app opens every sealed number with the old key and seals it again with
+   the new one, and works out each fingerprint again with the new key. It checks each
+   against the old fingerprint, so nothing it writes is a guess. The Broker swaps them all
+   in one transaction, with the key it records as active (`fingerprint_key`), so a
+   fingerprint is never compared with one made with another key: duplicates and payees at
+   this Bank are found throughout. One audit row (`keys.rotate`) records it.
+3. The outbox's files are sealed again with the new key when it's tidied (at start-up and
+   every hour), keeping their age.
+4. When the Settlement page says the rotation is finished, remove every `*_OLD` line (and
+   the Settlement app's `FINGERPRINT_KEY`) and restart both.
+
+The Broker won't start with a `FINGERPRINT_KEY` that isn't the active one unless it also
+has the active one as `FINGERPRINT_KEY_OLD`. Until the rotation is done it keeps
+fingerprinting with the old key.
+
 ### Who may do what
 
 - **People** sign in at Identity and get a session (below). Every page of every

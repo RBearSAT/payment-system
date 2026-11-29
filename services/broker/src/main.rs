@@ -5,7 +5,9 @@
 //! and its database connection.
 //!
 //! Keys (see `settlement-app keygen`): `SEAL_PUBLIC_KEY` seals account numbers (the
-//! Broker can't open them), `FINGERPRINT_KEY` spots duplicate accounts, and two tokens
+//! Broker can't open them), `FINGERPRINT_KEY` spots duplicate accounts (and, during a
+//! rotation, `FINGERPRINT_KEY_OLD` the key the stored fingerprints still use: see
+//! `fingerprint_key.rs` and `rotation.rs`), and two tokens
 //! say who's calling: `APP_TOKEN` (the web apps) and `SETTLEMENT_TOKEN` (the Settlement
 //! app). See `auth.rs` for what each may do. `IDENTITY_PUBLIC_KEY` (from `identity keygen`)
 //! checks the identity tokens the components send for the person signed in.
@@ -18,9 +20,11 @@ mod billers;
 mod database;
 mod error;
 mod expiry;
+mod fingerprint_key;
 mod fx;
 mod instructions;
 mod ledger;
+mod rotation;
 mod settlement;
 mod summary;
 
@@ -75,7 +79,8 @@ impl Keys {
         }
         Ok(Self {
             sealing: SealingKey::from_base64(&var("SEAL_PUBLIC_KEY")?)?,
-            fingerprints: Fingerprinter::from_base64(&var("FINGERPRINT_KEY")?)?,
+            fingerprints: Fingerprinter::from_base64(&var("FINGERPRINT_KEY")?)?
+                .with_retired(retired_fingerprint_keys()?),
             settlement_token,
             app_token,
             identity: common::identity_token::Verifier::from_base64(
@@ -86,6 +91,22 @@ impl Keys {
             )?,
         })
     }
+}
+
+/// `FINGERPRINT_KEY_OLD`, while a rotation is under way: one key, or several separated by
+/// commas (oldest last). Empty or unset: none.
+fn retired_fingerprint_keys() -> anyhow::Result<Vec<Fingerprinter>> {
+    let Ok(text) = env::var("FINGERPRINT_KEY_OLD").map(Zeroizing::new) else {
+        return Ok(Vec::new());
+    };
+    text.split(',')
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .map(|k| {
+            Fingerprinter::from_base64(k)
+                .map_err(|_| anyhow::anyhow!("FINGERPRINT_KEY_OLD isn't a valid key"))
+        })
+        .collect()
 }
 
 #[derive(Clone)]
@@ -171,6 +192,13 @@ async fn main() -> anyhow::Result<()> {
     // administer the database. If the database isn't reachable this fails and the Broker
     // exits; Kubernetes restarts it.
     database::check_runtime(&db).await?;
+    // The key the stored fingerprints use: without it, don't start.
+    let active = fingerprint_key::settle(&db, &keys.fingerprints).await?;
+    tracing::info!(
+        fingerprint_key = %active,
+        seal_key = %keys.sealing.key_id_hex(),
+        "keys in use"
+    );
 
     let bank = common::bank_identity::BankIdentity::from_env()?;
     tracing::info!(routing = %bank.routing_number, bin = %bank.card_bin, "the Bank's identity");

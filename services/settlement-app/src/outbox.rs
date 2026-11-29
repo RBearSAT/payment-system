@@ -34,11 +34,13 @@ use crate::files::File;
 /// What a sealed file's name ends in.
 pub const SEALED: &str = ".sealed";
 
-/// What the outbox did when tidied: files deleted, and files sealed, as `<rail>/<name>`.
+/// What the outbox did when tidied: files deleted, files sealed, and files sealed again
+/// with the current key (they had a retired one), as `<rail>/<name>`.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Tidied {
     pub removed: Vec<String>,
     pub sealed: Vec<String>,
+    pub resealed: Vec<String>,
 }
 
 /// How long a written file is kept, unless `OUTBOX_KEEP_DAYS` says otherwise.
@@ -120,6 +122,7 @@ impl Outbox {
     pub fn tidy(&self, now: SystemTime) -> io::Result<Tidied> {
         let mut removed = Vec::new();
         let mut sealed = Vec::new();
+        let mut resealed = Vec::new();
         for rail in fs::read_dir(&self.root)? {
             let rail = rail?;
             // DirEntry::file_type doesn't follow symlinks: only real folders and files.
@@ -143,6 +146,11 @@ impl Outbox {
                     // Left in plain text by an older version: seal it, keeping its age.
                     self.seal_in_place(&rail.path(), &name, changed)?;
                     sealed.push(shown);
+                } else if !name.starts_with('.')
+                    && self.reseal_in_place(&rail.path(), &name, changed)?
+                {
+                    // Sealed with a retired key (a rotation): sealed again, as old as it was.
+                    resealed.push(shown);
                 } else {
                     owner_only(&path, false)?;
                 }
@@ -150,7 +158,41 @@ impl Outbox {
         }
         removed.sort();
         sealed.sort();
-        Ok(Tidied { removed, sealed })
+        resealed.sort();
+        Ok(Tidied {
+            removed,
+            sealed,
+            resealed,
+        })
+    }
+
+    /// If the sealed file `dir/disk_name` was sealed with a retired key, seal it again
+    /// with the current one, as old as it was. Whether it did. One that doesn't open (a
+    /// key no longer held, or damaged) is left as it is, with a warning: it doesn't stop
+    /// the rest being tidied, and the keep period deletes it.
+    fn reseal_in_place(
+        &self,
+        dir: &Path,
+        disk_name: &str,
+        changed: SystemTime,
+    ) -> io::Result<bool> {
+        let Some(name) = disk_name.strip_suffix(SEALED) else {
+            return Ok(false);
+        };
+        let bytes = fs::read(dir.join(disk_name))?;
+        if self.key.is_current(&bytes) {
+            return Ok(false);
+        }
+        let plain = match self.key.open_file(name, &bytes) {
+            Ok(plain) => plain,
+            Err(e) => {
+                tracing::warn!(file = %disk_name, "outbox: can't open this file to seal it again: {e}");
+                return Ok(false);
+            }
+        };
+        let sealed = self.seal(name, &plain)?;
+        write_atomically(dir, &dir.join(disk_name), &sealed, Some(changed))?;
+        Ok(true)
     }
 
     /// Replace the plain file `dir/name` with `dir/name.sealed`, as old as it was.
@@ -484,6 +526,63 @@ mod tests {
         assert!(open_path(&outbox.key, &ach.join("new.ach")).is_err());
         fs::rename(&recent, ach.join("other.ach.sealed")).unwrap();
         assert!(open_path(&outbox.key, &ach.join("other.ach.sealed")).is_err());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn tidy_seals_again_what_a_retired_key_sealed() {
+        let dir = std::env::temp_dir().join(format!("outbox-rotate-{}", std::process::id()));
+        let (old, new) = (sealing::generate_keys(), sealing::generate_keys());
+        let opening = |k: &str| OpeningKey::from_base64(k).unwrap();
+        let ach = dir.join("ach");
+        fs::create_dir_all(&ach).unwrap();
+        let path = ach.join("ach-000001-x.ach.sealed");
+        let sealed = opening(&old.seal_private_key)
+            .sealing_key()
+            .seal_file("ach-000001-x.ach", b"the file")
+            .unwrap();
+        fs::write(&path, sealed).unwrap();
+        let now = SystemTime::now();
+        let then = now - Duration::from_secs(3 * 24 * 60 * 60);
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(then)
+            .unwrap();
+
+        let outbox = Outbox::new(
+            &dir,
+            14,
+            opening(&new.seal_private_key).with_retired(vec![opening(&old.seal_private_key)]),
+        );
+        let done = outbox.tidy(now).unwrap();
+        assert_eq!(done.resealed, ["ach/ach-000001-x.ach.sealed"]);
+        let bytes = fs::read(&path).unwrap();
+        assert!(outbox.key.is_current(&bytes), "sealed with the current key");
+        let only_new = opening(&new.seal_private_key);
+        assert_eq!(&open_path(&only_new, &path).unwrap()[..], b"the file");
+        assert_eq!(
+            fs::metadata(&path).unwrap().modified().unwrap(),
+            then,
+            "as old as it was"
+        );
+        assert_eq!(
+            outbox.tidy(now).unwrap(),
+            Tidied::default(),
+            "nothing more to do"
+        );
+
+        // One whose key is gone is left alone, and the rest is still tidied.
+        let stranger = sealing::generate_keys();
+        let lost = ach.join("ach-000002-x.ach.sealed");
+        let sealed = opening(&stranger.seal_private_key)
+            .sealing_key()
+            .seal_file("ach-000002-x.ach", b"y")
+            .unwrap();
+        fs::write(&lost, &sealed).unwrap();
+        assert_eq!(outbox.tidy(now).unwrap(), Tidied::default());
+        assert_eq!(fs::read(&lost).unwrap(), sealed);
         fs::remove_dir_all(&dir).unwrap();
     }
 

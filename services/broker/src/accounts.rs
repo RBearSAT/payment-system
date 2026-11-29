@@ -57,6 +57,7 @@ use crate::{
     AppState, audit,
     auth::{self, Actor, Scope},
     error::AppError,
+    fingerprint_key,
 };
 
 const DEFAULT_LIMIT: i64 = 50;
@@ -294,6 +295,7 @@ async fn create_bank(
     let bank: &BankIdentity = &s.bank;
 
     let mut tx = s.db.begin().await?;
+    let fp = fingerprint_key::active(&mut tx, &s.keys.fingerprints).await?;
     let account_ref = new_ref(&mut tx, AccountFamily::Bank).await?;
     let (account_type, limit, expiry) = match new.details {
         NewBankAccountDetails::Deposit { account_type } => (Some(account_type), None, None),
@@ -319,10 +321,7 @@ async fn create_bank(
             NewBankAccountDetails::Deposit { .. } => BankIdentity::random_account_number(),
             NewBankAccountDetails::CreditCard { .. } => bank.random_card_number(),
         });
-        let fingerprint = s
-            .keys
-            .fingerprints
-            .fingerprint(&Sensitive::new(format!("bank:{}", number.expose())));
+        let fingerprint = fp.of(&Sensitive::new(format!("bank:{}", number.expose())));
         let sealed = seal(&s, &account_ref, &number)?;
         let id: Option<i64> = sqlx::query_scalar(
             "INSERT INTO bank_accounts (account_ref, name, kind, routing_number, account_type,
@@ -375,14 +374,12 @@ async fn create_external(
     let new = account_body(payload, r#"{"name", "currency", "details": {"kind", …}}"#)?;
     let owner = new_owner(&actor, new.owner.as_deref())?;
     let valid = new.validate(&s.bank).map_err(AppError::BadRequest)?;
-    let fingerprint = s.keys.fingerprints.fingerprint(&valid.identity);
-    // Someone at this Bank: the fingerprint their deposit account has, to pay it by book.
-    let book_fingerprint = valid
-        .book_identity
-        .as_ref()
-        .map(|i| s.keys.fingerprints.fingerprint(i));
 
     let mut tx = s.db.begin().await?;
+    let fp = fingerprint_key::active(&mut tx, &s.keys.fingerprints).await?;
+    let fingerprint = fp.of(&valid.identity);
+    // Someone at this Bank: the fingerprint their deposit account has, to pay it by book.
+    let book_fingerprint = valid.book_identity.as_ref().map(|i| fp.of(i));
     let account_ref = new_ref(&mut tx, AccountFamily::External).await?;
     let sealed = seal(&s, &account_ref, &valid.number)?;
     let d = &valid.details;
@@ -477,9 +474,10 @@ async fn create_billing(
     let new = account_body(payload, r#"{"biller_id", "customer_number", "nickname"}"#)?;
     let owner = new_owner(&actor, new.owner.as_deref())?;
     let new = new.validate().map_err(AppError::BadRequest)?;
-    let fingerprint = s.keys.fingerprints.fingerprint(&new.identity);
 
     let mut tx = s.db.begin().await?;
+    let fp = fingerprint_key::active(&mut tx, &s.keys.fingerprints).await?;
+    let fingerprint = fp.of(&new.identity);
     // The biller, from the directory: locked so it can't be retired meanwhile. A retired
     // one, or someone else's private one (paid by check, not yet shared), is as missing
     // as one that doesn't exist; an admin may use any active one.
@@ -508,11 +506,7 @@ async fn create_billing(
     if !merged.is_empty() {
         let earlier: Vec<Vec<u8>> = merged
             .iter()
-            .map(|m| {
-                s.keys
-                    .fingerprints
-                    .fingerprint(&common::accounts::bill_identity(*m, &new.number))
-            })
+            .map(|m| fp.of(&common::accounts::bill_identity(*m, &new.number)))
             .collect();
         let open: Option<String> = sqlx::query_scalar(
             "SELECT account_ref FROM billing_accounts

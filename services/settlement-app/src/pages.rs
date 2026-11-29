@@ -41,7 +41,10 @@ use crate::{
 /// Everything the Settlement pages need besides the shared app context.
 pub struct Settlement {
     pub client: SettlementClient,
+    /// Opens every number: with the current key, or a retired one during a rotation.
     pub opening_key: OpeningKey,
+    /// Only during a fingerprint rotation: the Broker's new key and the retired one.
+    pub fingerprints: Option<sealing::Fingerprinter>,
     pub outbox: Outbox,
     pub originator: Originator,
     /// Where Bacs, SEPA and wire files go (`None`: those rails can't be sent).
@@ -52,8 +55,10 @@ pub struct Settlement {
 
 /// What the Settlement page shows, for the page and the API.
 pub(crate) struct OverviewView {
-    /// Set when the Broker seals with a different key than ours opens.
+    /// Set when the Broker seals with a key this app can't open.
     pub(crate) key_mismatch: Option<String>,
+    /// A key rotation under way, or finished with retired keys still configured.
+    pub(crate) rotation: Option<String>,
     pub(crate) rails: Vec<RailCard>,
     /// Submitted instructions waiting for the bank's answer.
     pub(crate) awaiting: Vec<AwaitingRow>,
@@ -253,7 +258,10 @@ pub(crate) fn query_notice(q: &OverviewQuery, batches: &[Batch]) -> Option<Notic
     }
     if let Some(id) = q.unsure {
         return Some(Notice::error(format!(
-            "Batch #{id} was sent to the correspondent, but it didn't answer, so it isn't known              whether it has the file. The batch stays claimed and isn't sent again: it's              checked with the correspondent every minute and finished once it answers              (written if it has the file, released if not).{skipped}"
+            "Batch #{id} was sent to the correspondent, but it didn't answer, so it isn't known \
+             whether it has the file. The batch stays claimed and isn't sent again: it's \
+             checked with the correspondent every minute and finished once it answers \
+             (written if it has the file, released if not).{skipped}"
         )));
     }
     match (
@@ -283,18 +291,70 @@ pub(crate) fn query_notice(q: &OverviewQuery, batches: &[Batch]) -> Option<Notic
     }
 }
 
+/// What the page says about a key rotation (see rotate.rs), if anything.
+async fn rotation_notice(s: &Settlement, broker_seal_key: &str) -> Option<String> {
+    let retired = !s.opening_key.retired_key_ids().is_empty()
+        || s.fingerprints
+            .as_ref()
+            .is_some_and(|f| !f.retired_key_ids().is_empty());
+    if broker_seal_key != s.opening_key.sealing_key().key_id_hex() {
+        // The Broker behind (it has a key this app has retired): say so. Ahead (a key
+        // this app doesn't hold): that's the key mismatch, said already.
+        return s
+            .opening_key
+            .retired_key_ids()
+            .iter()
+            .any(|k| k == broker_seal_key)
+            .then(|| {
+                format!(
+                    "Key rotation: the Broker still seals with the retired key {broker_seal_key}. \
+                     Give it the new SEAL_PUBLIC_KEY."
+                )
+            });
+    }
+    let list = match s.client.rotation_list().await {
+        Ok(list) => list,
+        Err(e) => return retired.then(|| format!("Key rotation: can't ask the Broker ({e}).")),
+    };
+    let moving = list.fingerprints_move();
+    if list.items.is_empty() && !moving {
+        return retired.then(|| {
+            "Key rotation finished: every number and fingerprint uses the current keys. \
+             SEAL_PRIVATE_KEY_OLD and FINGERPRINT_KEY_OLD can be removed once the outbox's \
+             files are sealed again (at start-up, and every hour)."
+                .to_string()
+        });
+    }
+    let reseal = list.items.iter().filter(|i| i.reseal).count();
+    let mut parts = vec![format!("{reseal} sealed numbers still use a retired key")];
+    if moving {
+        parts.push(format!(
+            "fingerprints move from key {} to {}",
+            list.fingerprint_active, list.fingerprint_key
+        ));
+    }
+    Some(format!(
+        "Key rotation under way: {}. This app does it in the background.",
+        parts.join("; ")
+    ))
+}
+
 /// The page's parts: the rails, what's awaiting the bank, the batches, the nostro check.
 pub(crate) async fn overview_view(
     s: &Settlement,
     overview: common::settlement::Overview,
 ) -> Result<OverviewView, PageError> {
     let ours = s.opening_key.sealing_key().key_id_hex();
-    let key_mismatch = (overview.seal_key_id != ours).then(|| {
-        format!(
-            "The Broker seals account numbers with key {} but this app's SEAL_PRIVATE_KEY is              for key {ours}. Files can't be written until they match.",
-            overview.seal_key_id
-        )
-    });
+    let retired = s.opening_key.retired_key_ids();
+    let key_mismatch = (overview.seal_key_id != ours && !retired.contains(&overview.seal_key_id))
+        .then(|| {
+            format!(
+                "The Broker seals account numbers with key {} but this app's SEAL_PRIVATE_KEY is \
+                 for key {ours}. Files can't be written until they match.",
+                overview.seal_key_id
+            )
+        });
+    let rotation = rotation_notice(s, &overview.seal_key_id).await;
     let awaiting = s
         .client
         .submitted()
@@ -322,6 +382,7 @@ pub(crate) async fn overview_view(
         nostro,
         nostro_error,
         key_mismatch,
+        rotation,
         rails,
         awaiting,
         batches: overview.batches.into_iter().map(BatchRow::from).collect(),
