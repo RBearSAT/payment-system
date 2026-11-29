@@ -91,37 +91,48 @@ pub fn routes(settlement: Arc<Settlement>) -> Router<AppContext> {
 struct OverviewPage {
     app: &'static AppInfo,
     notice: Option<Notice>,
-    /// Set when the Broker seals with a different key than ours opens.
     key_mismatch: Option<String>,
     rails: Vec<RailCard>,
-    /// Submitted instructions waiting for the bank's answer.
     awaiting: Vec<AwaitingRow>,
     batches: Vec<BatchRow>,
     outbox: String,
-    /// The nostro check, with a correspondent; why it couldn't be made, if it couldn't.
     nostro: Option<NostroView>,
     nostro_error: Option<String>,
 }
 
-/// The nostro accounts at the correspondent, checked against the ledger.
-struct NostroView {
-    rows: Vec<NostroRow>,
-    differences: usize,
-    /// The ledger's exchange gain or loss so far, e.g. "+12.34" (USD).
-    fx_gain_loss: String,
-    truncated: bool,
+/// What the Settlement page shows, for the page and the API.
+pub(crate) struct OverviewView {
+    /// Set when the Broker seals with a different key than ours opens.
+    pub(crate) key_mismatch: Option<String>,
+    pub(crate) rails: Vec<RailCard>,
+    /// Submitted instructions waiting for the bank's answer.
+    pub(crate) awaiting: Vec<AwaitingRow>,
+    pub(crate) batches: Vec<BatchRow>,
+    pub(crate) outbox: String,
+    /// The nostro check, with a correspondent; why it couldn't be made, if it couldn't.
+    pub(crate) nostro: Option<NostroView>,
+    pub(crate) nostro_error: Option<String>,
 }
 
-struct NostroRow {
-    currency: String,
-    balance: String,
-    since: String,
-    correspondent_moved: String,
-    ledger_moved: String,
-    waiting: usize,
+/// The nostro accounts at the correspondent, checked against the ledger.
+pub(crate) struct NostroView {
+    pub(crate) rows: Vec<NostroRow>,
+    pub(crate) differences: usize,
+    /// The ledger's exchange gain or loss so far, e.g. "+12.34" (USD).
+    pub(crate) fx_gain_loss: String,
+    pub(crate) truncated: bool,
+}
+
+pub(crate) struct NostroRow {
+    pub(crate) currency: String,
+    pub(crate) balance: String,
+    pub(crate) since: String,
+    pub(crate) correspondent_moved: String,
+    pub(crate) ledger_moved: String,
+    pub(crate) waiting: usize,
     /// In words, the first 20.
-    differences: Vec<String>,
-    more: usize,
+    pub(crate) differences: Vec<String>,
+    pub(crate) more: usize,
 }
 
 impl From<crate::reconcile::Reconciliation> for NostroView {
@@ -172,19 +183,19 @@ impl From<crate::reconcile::Reconciliation> for NostroView {
     }
 }
 
-struct AwaitingRow {
-    id: i64,
-    kind: &'static str,
-    reference: String,
-    amount: String,
-    currency: String,
-    rail: &'static str,
-    batch_id: i64,
+pub(crate) struct AwaitingRow {
+    pub(crate) id: i64,
+    pub(crate) kind: &'static str,
+    pub(crate) reference: String,
+    pub(crate) amount: String,
+    pub(crate) currency: String,
+    pub(crate) rail: &'static str,
+    pub(crate) batch_id: i64,
     /// Its file is in the outbox, so the bank can have answered. (A batch that's only
     /// claimed is still being written.)
-    file_written: bool,
+    pub(crate) file_written: bool,
     /// Abroad: the correspondent reports the result, and this app records it by itself.
-    from_correspondent: bool,
+    pub(crate) from_correspondent: bool,
 }
 
 impl AwaitingRow {
@@ -209,25 +220,25 @@ impl AwaitingRow {
     }
 }
 
-struct RailCard {
-    rail: Rail,
-    label: &'static str,
-    format: &'static str,
-    pending: i64,
+pub(crate) struct RailCard {
+    pub(crate) rail: Rail,
+    pub(crate) label: &'static str,
+    pub(crate) format: &'static str,
+    pub(crate) pending: i64,
 }
 
-struct BatchRow {
-    id: i64,
-    rail: &'static str,
-    status: BatchStatus,
-    count: i64,
-    totals: String,
-    file_name: String,
+pub(crate) struct BatchRow {
+    pub(crate) id: i64,
+    pub(crate) rail: &'static str,
+    pub(crate) status: BatchStatus,
+    pub(crate) count: i64,
+    pub(crate) totals: String,
+    pub(crate) file_name: String,
     /// The first 12 hex digits; the full hash is in the title.
-    sha_short: String,
-    sha: String,
-    error: String,
-    created: String,
+    pub(crate) sha_short: String,
+    pub(crate) sha: String,
+    pub(crate) error: String,
+    pub(crate) created: String,
 }
 
 impl From<Batch> for BatchRow {
@@ -259,8 +270,8 @@ impl From<Batch> for BatchRow {
     }
 }
 
-#[derive(Deserialize)]
-struct OverviewQuery {
+#[derive(Deserialize, Default)]
+pub(crate) struct OverviewQuery {
     /// Batch written.
     written: Option<i64>,
     /// Batch released after a failure.
@@ -288,7 +299,7 @@ async fn overview(
 }
 
 /// The notice for a redirect back here after a file was written, or a result recorded.
-fn query_notice(q: &OverviewQuery, batches: &[Batch]) -> Option<Notice> {
+pub(crate) fn query_notice(q: &OverviewQuery, batches: &[Batch]) -> Option<Notice> {
     let skipped = match q.skipped {
         0 => String::new(),
         1 => " 1 instruction was left out (an account changed since it was created) and is still pending.".into(),
@@ -339,6 +350,25 @@ async fn page(
     overview: common::settlement::Overview,
     notice: Option<Notice>,
 ) -> Result<Html<String>, PageError> {
+    let v = overview_view(s, overview).await?;
+    render(OverviewPage {
+        app: ctx.app,
+        notice,
+        key_mismatch: v.key_mismatch,
+        rails: v.rails,
+        awaiting: v.awaiting,
+        batches: v.batches,
+        outbox: v.outbox,
+        nostro: v.nostro,
+        nostro_error: v.nostro_error,
+    })
+}
+
+/// The page's parts: the rails, what's awaiting the bank, the batches, the nostro check.
+pub(crate) async fn overview_view(
+    s: &Settlement,
+    overview: common::settlement::Overview,
+) -> Result<OverviewView, PageError> {
     let ours = s.opening_key.sealing_key().key_id_hex();
     let key_mismatch = (overview.seal_key_id != ours).then(|| {
         format!(
@@ -369,11 +399,9 @@ async fn page(
             Err(e) => (None, Some(e)),
         },
     };
-    render(OverviewPage {
+    Ok(OverviewView {
         nostro,
         nostro_error,
-        app: ctx.app,
-        notice,
         key_mismatch,
         rails,
         awaiting,
@@ -385,8 +413,8 @@ async fn page(
 // ---- POST /results/{id} ----
 
 #[derive(Deserialize)]
-struct ResultForm {
-    status: String,
+pub(crate) struct ResultForm {
+    pub(crate) status: String,
     /// Sent from a batch page: go back there.
     #[serde(default)]
     batch: String,
@@ -399,7 +427,39 @@ async fn record_result(
     id: i64,
     form: ResultForm,
 ) -> Result<Response, PageError> {
-    let status: InstructionStatus = form.status.parse().map_err(PageError::BadRequest)?;
+    let from_batch = form.batch.trim().parse::<i64>().ok();
+    match record_step(&s, id, &form.status).await? {
+        Ok(status) => {
+            let back = match from_batch {
+                Some(b) => format!("{}/batches/{b}", common::webapp::base()),
+                None => common::webapp::base().to_string(),
+            };
+            Ok(Redirect::to(&format!("{back}?recorded={id}&to={status}")).into_response())
+        }
+        // E.g. it was already recorded, or its file isn't written yet: show why.
+        Err(why) if from_batch.is_some() => {
+            let b = from_batch.unwrap_or_default();
+            let detail = s.client.batch(b).await?;
+            Ok(render_batch(&ctx, detail, Some(Notice::error(why)))?)
+        }
+        Err(why) => {
+            let overview = s.client.overview().await?;
+            Ok(page(&s, &ctx, overview, Some(Notice::error(why)))
+                .await?
+                .into_response())
+        }
+    }
+}
+
+/// Record the bank's answer (`completed` or `failed`) for instruction `id`: its new
+/// status, or `Err(why)` when the Broker refuses it (already recorded, say, or its file
+/// isn't written yet).
+pub(crate) async fn record_step(
+    s: &Settlement,
+    id: i64,
+    status: &str,
+) -> Result<Result<InstructionStatus, String>, PageError> {
+    let status: InstructionStatus = status.parse().map_err(PageError::BadRequest)?;
     if !matches!(
         status,
         InstructionStatus::Completed | InstructionStatus::Failed
@@ -408,33 +468,12 @@ async fn record_result(
             "A bank result is either completed or failed.".into(),
         ));
     }
-    let from_batch = form.batch.trim().parse::<i64>().ok();
     match s.client.record_result(id, status, None, None).await {
         Ok(_) => {
             tracing::info!(instruction_id = id, %status, "bank result recorded");
-            let back = match from_batch {
-                Some(b) => format!("{}/batches/{b}", common::webapp::base()),
-                None => common::webapp::base().to_string(),
-            };
-            Ok(Redirect::to(&format!("{back}?recorded={id}&to={status}")).into_response())
+            Ok(Ok(status))
         }
-        // E.g. it was already recorded, or its file isn't written yet: show why.
-        Err(BrokerError::Rejected(msg)) if from_batch.is_some() => {
-            let b = from_batch.unwrap_or_default();
-            let detail = s.client.batch(b).await?;
-            Ok(render_batch(
-                &ctx,
-                detail,
-                Some(Notice::error(capitalize(&msg))),
-            )?)
-        }
-        Err(BrokerError::Rejected(msg)) => {
-            let overview = s.client.overview().await?;
-            let notice = Notice::error(capitalize(&msg));
-            Ok(page(&s, &ctx, overview, Some(notice))
-                .await?
-                .into_response())
-        }
+        Err(BrokerError::Rejected(msg)) => Ok(Err(capitalize(&msg))),
         Err(e) => Err(e.into()),
     }
 }
@@ -448,30 +487,85 @@ struct FileForm {
 
 async fn write_file(s: Arc<Settlement>, form: FileForm) -> Result<Response, PageError> {
     let rail: Rail = form.rail.parse().map_err(PageError::BadRequest)?;
+    let written = write_step(&s, rail).await?;
+    Ok(Redirect::to(&format!("{}?{}", common::webapp::base(), written.query())).into_response())
+}
+
+/// How writing a file went, as the overview's query says it (see [`query_notice`]).
+pub(crate) struct Written {
+    rail: Rail,
+    outcome: Outcome,
+    /// Pending instructions the claim left out.
+    skipped: usize,
+}
+
+enum Outcome {
+    Written(i64),
+    Failed(i64),
+    Unsure(i64),
+    Empty,
+}
+
+impl Written {
+    fn query(&self) -> String {
+        let skipped = self.skipped;
+        match self.outcome {
+            Outcome::Written(id) => format!("written={id}&skipped={skipped}"),
+            Outcome::Failed(id) => format!("failed={id}&skipped={skipped}"),
+            Outcome::Unsure(id) => format!("unsure={id}&skipped={skipped}"),
+            Outcome::Empty => format!("empty={}&skipped={skipped}", self.rail),
+        }
+    }
+
+    /// The overview's query for it, to say it in the same words.
+    pub(crate) fn as_query(&self) -> OverviewQuery {
+        let mut q = OverviewQuery {
+            skipped: self.skipped as i64,
+            ..Default::default()
+        };
+        match self.outcome {
+            Outcome::Written(id) => q.written = Some(id),
+            Outcome::Failed(id) => q.failed = Some(id),
+            Outcome::Unsure(id) => q.unsure = Some(id),
+            Outcome::Empty => q.empty = Some(self.rail.to_string()),
+        }
+        q
+    }
+
+    pub(crate) fn batch_id(&self) -> Option<i64> {
+        match self.outcome {
+            Outcome::Written(id) | Outcome::Failed(id) | Outcome::Unsure(id) => Some(id),
+            Outcome::Empty => None,
+        }
+    }
+}
+
+/// Claim what's pending on `rail`, write its file (and send it, abroad), and tell the
+/// Broker.
+pub(crate) async fn write_step(s: &Settlement, rail: Rail) -> Result<Written, PageError> {
     let claim: Claim = s.client.claim(rail).await?;
     let skipped = claim.skipped.len();
     for sk in &claim.skipped {
         tracing::info!(instruction_id = sk.instruction_id, reason = %sk.reason, "left out of the batch");
     }
     let Some(batch) = claim.batch else {
-        return Ok(Redirect::to(&format!(
-            "{}?empty={rail}&skipped={skipped}",
-            common::webapp::base()
-        ))
-        .into_response());
+        return Ok(Written {
+            rail,
+            outcome: Outcome::Empty,
+            skipped,
+        });
     };
 
     if rail.via_correspondent() && s.correspondent.is_none() {
         let reason = "there's no correspondent bank to send it to (CORRESPONDENT_TOKEN)";
         s.client.release(batch.id, reason).await?;
-        return Ok(Redirect::to(&format!(
-            "{}?failed={}&skipped={skipped}",
-            common::webapp::base(),
-            batch.id
-        ))
-        .into_response());
+        return Ok(Written {
+            rail,
+            outcome: Outcome::Failed(batch.id),
+            skipped,
+        });
     }
-    match produce(&s, rail, batch.id, claim.items) {
+    match produce(s, rail, batch.id, claim.items) {
         Ok((name, sha, contents)) => {
             // Payments abroad: the correspondent must take the file, or it was never sent.
             let mut correspondent_file_id = None;
@@ -481,12 +575,11 @@ async fn write_file(s: Arc<Settlement>, form: FileForm) -> Result<Response, Page
                     Sent::Unknown(reason) => {
                         // It may have arrived: releasing the batch could pay it twice.
                         tracing::error!(batch_id = batch.id, %rail, file = %name, %reason, "not known whether the correspondent has the file: the batch stays claimed");
-                        return Ok(Redirect::to(&format!(
-                            "{}?unsure={}&skipped={skipped}",
-                            common::webapp::base(),
-                            batch.id
-                        ))
-                        .into_response());
+                        return Ok(Written {
+                            rail,
+                            outcome: Outcome::Unsure(batch.id),
+                            skipped,
+                        });
                     }
                     Sent::Refused(reason) => {
                         tracing::error!(batch_id = batch.id, %rail, %reason, "the correspondent didn't take the file");
@@ -494,12 +587,11 @@ async fn write_file(s: Arc<Settlement>, form: FileForm) -> Result<Response, Page
                             tracing::warn!(file = %name, "couldn't take the unsent file out of the outbox: {e}");
                         }
                         s.client.release(batch.id, &reason).await?;
-                        return Ok(Redirect::to(&format!(
-                            "{}?failed={}&skipped={skipped}",
-                            common::webapp::base(),
-                            batch.id
-                        ))
-                        .into_response());
+                        return Ok(Written {
+                            rail,
+                            outcome: Outcome::Failed(batch.id),
+                            skipped,
+                        });
                     }
                 }
             }
@@ -533,22 +625,20 @@ async fn write_file(s: Arc<Settlement>, form: FileForm) -> Result<Response, Page
             if correspondent_file_id.is_some() {
                 crate::outbox::taken(&s.outbox, rail, &name);
             }
-            Ok(Redirect::to(&format!(
-                "{}?written={}&skipped={skipped}",
-                common::webapp::base(),
-                batch.id
-            ))
-            .into_response())
+            Ok(Written {
+                rail,
+                outcome: Outcome::Written(batch.id),
+                skipped,
+            })
         }
         Err(reason) => {
             tracing::error!(batch_id = batch.id, %rail, %reason, "couldn't write the transaction file");
             s.client.release(batch.id, &reason).await?;
-            Ok(Redirect::to(&format!(
-                "{}?failed={}&skipped={skipped}",
-                common::webapp::base(),
-                batch.id
-            ))
-            .into_response())
+            Ok(Written {
+                rail,
+                outcome: Outcome::Failed(batch.id),
+                skipped,
+            })
         }
     }
 }
@@ -652,19 +742,19 @@ struct BatchPage {
     abroad: bool,
 }
 
-struct EntryRow {
-    id: i64,
-    kind: &'static str,
-    reference: String,
-    from: String,
-    to: String,
-    amount: String,
-    currency: String,
+pub(crate) struct EntryRow {
+    pub(crate) id: i64,
+    pub(crate) kind: &'static str,
+    pub(crate) reference: String,
+    pub(crate) from: String,
+    pub(crate) to: String,
+    pub(crate) amount: String,
+    pub(crate) currency: String,
     /// Abroad: "for 100.00 USD + 5.00 USD fee at 0.7821".
-    fx_note: String,
-    status: InstructionStatus,
-    failure_reason: String,
-    awaiting: bool,
+    pub(crate) fx_note: String,
+    pub(crate) status: InstructionStatus,
+    pub(crate) failure_reason: String,
+    pub(crate) awaiting: bool,
 }
 
 #[derive(Deserialize)]
@@ -701,6 +791,34 @@ fn render_batch(
     detail: BatchDetail,
     notice: Option<Notice>,
 ) -> Result<Response, PageError> {
+    let v = batch_view(detail);
+    let status = if notice.as_ref().is_some_and(|n| n.is_error) {
+        axum::http::StatusCode::BAD_REQUEST
+    } else {
+        axum::http::StatusCode::OK
+    };
+    let page = render(BatchPage {
+        app: ctx.app,
+        notice,
+        batch: v.batch,
+        correspondent_file_id: v.correspondent_file_id,
+        entries: v.entries,
+        can_record: v.can_record,
+        abroad: v.abroad,
+    })?;
+    Ok((status, page).into_response())
+}
+
+/// One batch, as its page shows it.
+pub(crate) struct BatchView {
+    pub(crate) batch: BatchRow,
+    pub(crate) correspondent_file_id: String,
+    pub(crate) entries: Vec<EntryRow>,
+    pub(crate) can_record: bool,
+    pub(crate) abroad: bool,
+}
+
+pub(crate) fn batch_view(detail: BatchDetail) -> BatchView {
     let written = detail.batch.status == BatchStatus::Written;
     let abroad = detail.batch.rail.via_correspondent();
     let correspondent_file_id = detail
@@ -748,19 +866,11 @@ fn render_batch(
             }
         })
         .collect();
-    let status = if notice.as_ref().is_some_and(|n| n.is_error) {
-        axum::http::StatusCode::BAD_REQUEST
-    } else {
-        axum::http::StatusCode::OK
-    };
-    let page = render(BatchPage {
-        app: ctx.app,
-        notice,
+    BatchView {
         batch: BatchRow::from(detail.batch),
         correspondent_file_id,
         entries,
         can_record: written && !abroad,
         abroad,
-    })?;
-    Ok((status, page).into_response())
+    }
 }

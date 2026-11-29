@@ -12,6 +12,7 @@ import { Funding } from "./pages/Funding";
 import { Home } from "./pages/Home";
 import { Instructions } from "./pages/Instructions";
 import { Overview } from "./pages/Overview";
+import { Batch, Settlement } from "./pages/Settlement";
 import { Statement } from "./pages/Statement";
 import { Users } from "./pages/Users";
 import { WebCheck } from "./pages/WebCheck";
@@ -34,6 +35,8 @@ export const PAGES: Record<string, () => JSX.Element> = {
   "/money/bill-payments": Instructions,
   "/money/bill-payments/bills": Bills,
   "/money/bill-payments/billers": Billers,
+  "/money/settlement": Settlement,
+  "/money/settlement/batches/:id": Batch,
   "/identity/account": YourAccount,
   "/identity/users": Users,
   // Every component's: one page, which reads the component from its path.

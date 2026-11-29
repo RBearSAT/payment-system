@@ -17,6 +17,7 @@ serde.workspace = true
 rust_decimal.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+ts-rs.workspace = true
 zeroize.workspace = true
 deunicode = "1"
 getrandom = "0.4"
