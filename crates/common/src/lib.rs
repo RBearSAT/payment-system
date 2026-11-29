@@ -9,6 +9,7 @@
 //! - [`instruction_pages`] and [`instruction_api`]: the list / create / cancel API for one
 //!   collection of instructions.
 //! - [`html`]: the few pages still drawn on the server (sign-in, errors).
+//! - [`request_id`]: one ID per browser request, carried to every service it reaches.
 //! - [`money`]: parsing and formatting amounts with each currency's decimals.
 //! - [`sensitive`]: [`sensitive::Sensitive`] for plain-text numbers, and masking.
 //! - [`settlement`]: what the Broker and the Settlement app exchange to write
@@ -60,6 +61,7 @@ pub mod instructions;
 pub mod ledger;
 pub mod money;
 pub mod owner_groups;
+pub mod request_id;
 pub mod sensitive;
 pub mod server;
 pub mod session;

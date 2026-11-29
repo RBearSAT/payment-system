@@ -28,7 +28,8 @@ use crate::{
 };
 
 /// Add a row for a change `actor` just made (in the caller's transaction). `detail` is
-/// shown as-is, so it must never include account numbers or other sealed details.
+/// shown as-is, so it must never include account numbers or other sealed details. The
+/// row keeps the request's ID ([`common::request_id`]), to find its log lines.
 pub async fn record(
     conn: &mut PgConnection,
     actor: &Actor,
@@ -40,13 +41,15 @@ pub async fn record(
     // their token (at most a minute ago; a component asks again every 10 s).
     let user = actor.user()?;
     sqlx::query(
-        "INSERT INTO audit_log (actor, via, action, target, detail) VALUES ($1, $2, $3, $4, $5)",
+        "INSERT INTO audit_log (actor, via, action, target, detail, request_id)
+         VALUES ($1, $2, $3, $4, $5, $6)",
     )
     .bind(user)
     .bind(actor.caller.via())
     .bind(action)
     .bind(target)
     .bind(detail)
+    .bind(common::request_id::current().as_deref())
     .execute(conn)
     .await?;
     tracing::info!(user, action, target, detail, "audit");
@@ -74,6 +77,7 @@ struct Row {
     action: String,
     target: String,
     detail: String,
+    request_id: Option<String>,
 }
 
 async fn list(
@@ -97,7 +101,7 @@ async fn list(
         }
     }
     let rows = sqlx::query_as::<_, Row>(
-        "SELECT id, at, actor, via, action, target, detail FROM audit_log
+        "SELECT id, at, actor, via, action, target, detail, request_id FROM audit_log
          WHERE $1::text IS NULL OR actor = $1
          ORDER BY id DESC
          LIMIT $2",
@@ -116,6 +120,7 @@ async fn list(
                 action: r.action,
                 target: r.target,
                 detail: r.detail,
+                request_id: r.request_id,
             })
             .collect(),
     ))

@@ -170,9 +170,7 @@ impl SessionChecker {
     }
 
     async fn ask(&self, token: &str) -> Checked {
-        let response = self
-            .http
-            .post(&self.url)
+        let response = crate::request_id::with_request_id(self.http.post(&self.url))
             .bearer_auth(self.check_token.as_str())
             .json(&SessionCheck {
                 session: token.to_string(),

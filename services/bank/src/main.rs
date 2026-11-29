@@ -81,7 +81,7 @@ async fn main() -> anyhow::Result<()> {
         .fallback(route)
         .layer(middleware::from_fn_with_state(state.clone(), old_hosts))
         .with_state(state);
-    server::serve(
+    server::serve_edge(
         server::security_headers(router),
         server::port_from_env(3000),
     )

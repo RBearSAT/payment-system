@@ -126,6 +126,10 @@ pub struct AuditEntry {
     /// e.g. "instruction 12".
     pub target: String,
     pub detail: String,
+    /// The request that made the change (see [`crate::request_id`]); none for rows from
+    /// before request IDs, or made by the Broker itself.
+    #[serde(default)]
+    pub request_id: Option<String>,
 }
 
 /// What went wrong calling the Broker.
@@ -518,6 +522,8 @@ impl BrokerClient {
         };
         // Who asked, for the Broker's audit log: the person signed in to this web app.
         let request = crate::users::with_acting_user(request);
+        // And which request, so the Broker's logs and audit row can be matched to ours.
+        let request = crate::request_id::with_request_id(request);
         let resp = request.send().await.map_err(unavailable)?;
         let status = resp.status();
         if status.is_success() {

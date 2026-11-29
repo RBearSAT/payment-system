@@ -223,7 +223,8 @@ impl CorrespondentClient {
             .http
             .get(format!("{}/files", self.base_url))
             .query(&[("name", file_name)])
-            .bearer_auth(self.token.as_str())
+            .bearer_auth(self.token.as_str());
+        let response = crate::request_id::with_request_id(response)
             .send()
             .await
             .map_err(|e| CorrespondentError::Unavailable(e.without_url().to_string()))?;
@@ -259,8 +260,7 @@ impl CorrespondentClient {
         &self,
         request: reqwest::RequestBuilder,
     ) -> Result<T, CorrespondentError> {
-        let response = request
-            .bearer_auth(self.token.as_str())
+        let response = crate::request_id::with_request_id(request.bearer_auth(self.token.as_str()))
             .send()
             .await
             .map_err(|e| CorrespondentError::Unavailable(e.without_url().to_string()))?;

@@ -168,6 +168,8 @@ impl SettlementClient {
         );
         // Who asked, for the Broker's audit log.
         let request = common::users::with_acting_user(request);
+        // And which request (or background round), to match the Broker's logs to ours.
+        let request = common::request_id::with_request_id(request);
         let unavailable = |e: reqwest::Error| {
             BrokerError::Unavailable(format!("settlement call to the Broker failed: {e}"))
         };

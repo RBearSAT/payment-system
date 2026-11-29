@@ -176,9 +176,15 @@ pub async fn run(s: Arc<Settlement>, every: std::time::Duration, after: TimeDelt
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         ticks.tick().await;
-        if let Err(e) = once(&s, after).await {
-            tracing::warn!("couldn't recover batches left claimed: {e}");
-        }
+        // One request ID per round, as for the correspondent's (see correspondent::run).
+        let id = common::request_id::generate();
+        let span = tracing::info_span!("round", request_id = %id);
+        let round = async {
+            if let Err(e) = once(&s, after).await {
+                tracing::warn!("couldn't recover batches left claimed: {e}");
+            }
+        };
+        common::request_id::scope(id.into(), tracing::Instrument::instrument(round, span)).await;
     }
 }
 

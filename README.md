@@ -811,6 +811,25 @@ or delete them, so the log can't be rewritten from the Broker.
 The Money hub's **Activity** page (`/activity`, `?actor=<name>` for one person) shows the
 newest 200 changes; the Broker's `GET /audit` gives them to the web apps.
 
+#### Request IDs
+
+Every browser request gets an ID from the Bank (`R-` and 16 hex digits). The Bank ignores
+any `X-Request-Id` the browser sends. The ID then goes, in `X-Request-Id`, to the
+component, to Identity's session check, to the Broker and to the correspondent. Every
+service but the Bank keeps a well-formed ID it's given (8-64 letters, digits, `.`, `_`
+or `-`) and makes its own for anything else. While a request is handled:
+
+- every log line carries it (`request{request_id=R-…}`);
+- the answer carries it back in `X-Request-Id`;
+- error pages show it as a **Reference**, and so does the frontend's error card;
+- each `audit_log` row it causes stores it in `request_id`, shown on the Activity page.
+
+To follow one change, take the row's ID and search the Bank's, the component's and the
+Broker's logs for it. Each background round of the Settlement app (collecting the
+correspondent's results, recovery) makes an ID of its own (`round{request_id=…}`). Rows
+from before request IDs, and the Broker's own expiries, have none. The ID only labels
+log lines: nothing is decided by it.
+
 ### TLS
 
 ```bash

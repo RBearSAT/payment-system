@@ -16,6 +16,8 @@ use hyper_util::rt::TokioExecutor;
 use tower_http::{set_header::SetResponseHeaderLayer, timeout::TimeoutLayer, trace::TraceLayer};
 use tracing_subscriber::EnvFilter;
 
+use crate::request_id;
+
 /// The system's version (all crates share the workspace version).
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -99,16 +101,43 @@ pub fn install_crypto() {
 ///
 /// With `TLS_CERT` and `TLS_KEY` (PEM file paths, from `settlement-app certgen`) it
 /// serves HTTPS only; the Broker always runs this way outside `cargo run`.
+///
+/// Each request keeps the request ID its caller sent ([`request_id::accept`]): for every
+/// service but the Bank, which uses [`serve_edge`].
 pub async fn serve(router: Router, port: u16) -> anyhow::Result<()> {
+    serve_with(router, port, false).await
+}
+
+/// [`serve`] for the Bank, the one service browsers reach: every request gets a new
+/// request ID, whatever the browser sent ([`request_id::make_new`]).
+pub async fn serve_edge(router: Router, port: u16) -> anyhow::Result<()> {
+    serve_with(router, port, true).await
+}
+
+/// Every log line written while a request is handled names its request ID. The
+/// request ID middleware (outside the trace layer) has put a valid one in the headers.
+fn request_span(request: &axum::http::Request<axum::body::Body>) -> tracing::Span {
+    let id = request_id::from_headers(request.headers()).unwrap_or("-");
+    tracing::info_span!("request", request_id = %id)
+}
+
+async fn serve_with(router: Router, port: u16, edge: bool) -> anyhow::Result<()> {
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
-    let app = router
+    let router = router
         // A request (headers and body) that isn't answered in time gets 408, so a slow or
         // stalled client can't hold a handler open.
         .layer(TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,
             REQUEST_TIMEOUT,
         ))
-        .layer(TraceLayer::new_for_http())
+        .layer(TraceLayer::new_for_http().make_span_with(request_span));
+    // Outermost, so the ID is settled before anything else sees the request.
+    let router = if edge {
+        router.layer(axum::middleware::from_fn(request_id::make_new))
+    } else {
+        router.layer(axum::middleware::from_fn(request_id::accept))
+    };
+    let app = router
         // So handlers can see who connected (the sign-in limits are per address).
         .into_make_service_with_connect_info::<SocketAddr>();
     let handle = axum_server::Handle::<SocketAddr>::new();

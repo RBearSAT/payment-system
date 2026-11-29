@@ -31,3 +31,7 @@ serde_json = "1"
 # The JSON API's types, written as TypeScript for the frontend by `cargo test` (webapi.rs).
 ts-rs.workspace = true
 
+
+[dev-dependencies]
+# ServiceExt::oneshot, to call a router in tests (already in the build via axum).
+tower = { version = "0.5", features = ["util"] }
