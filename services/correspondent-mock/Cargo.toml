@@ -19,4 +19,4 @@ tokio.workspace = true
 tracing.workspace = true
 zeroize.workspace = true
 # Reads the SEPA and wire pain.001 files (read-only, no DTDs, no entity expansion).
-roxmltree = "0.20"
+roxmltree = "0.21"
