@@ -360,6 +360,173 @@ impl Fingerprinter {
     }
 }
 
+/// Binds what a transaction file is made from (an account's payment details, an
+/// instruction's parties and amount) with a keyed MAC: `BINDING_KEY`, held only by the
+/// Broker, which binds them when they're legitimately written, and the Settlement app,
+/// which checks them before writing a file. The database never sees the key, so whoever
+/// can only write to the database (a leaked password, an injected query, a doctored
+/// backup) can't change where money goes without the check failing.
+///
+/// A binding is the key's id (8 bytes) and the MAC (32). During a change of key
+/// (`BINDING_KEY_OLD`) one made with a retired key still checks, as [`Bound::Retired`].
+pub struct Binder {
+    key: Zeroizing<Vec<u8>>,
+    key_id: [u8; KEY_ID_LEN],
+    retired: Vec<Binder>,
+}
+
+/// What a binding key's id is the keyed hash of.
+const BINDING_KEY_ID_INFO: &[u8] = b"payment-system/binding-key-id/v1";
+/// A binding's length: the key id and an HMAC-SHA256.
+pub const BINDING_LEN: usize = KEY_ID_LEN + 32;
+
+/// How a binding checked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Bound {
+    /// Made with the current key over exactly this.
+    Current,
+    /// Made with a retired key over exactly this: good, but due to be made again.
+    Retired,
+    /// Not a binding of this, with any key held (or none at all).
+    No,
+}
+
+impl Binder {
+    /// From the base64 in `BINDING_KEY` (at least 32 bytes).
+    pub fn from_base64(text: &str) -> Result<Self, SealError> {
+        let key = Zeroizing::new(
+            BASE64
+                .decode(text.trim())
+                .map_err(|_| SealError::BadKey("BINDING_KEY"))?,
+        );
+        if key.len() < 32 {
+            return Err(SealError::BadKey("BINDING_KEY"));
+        }
+        let mut key_id = [0u8; KEY_ID_LEN];
+        key_id.copy_from_slice(&hmac(&key, BINDING_KEY_ID_INFO)[..KEY_ID_LEN]);
+        Ok(Self {
+            key,
+            key_id,
+            retired: Vec::new(),
+        })
+    }
+
+    /// This key, also accepting bindings made with the `retired` keys.
+    pub fn with_retired(mut self, retired: Vec<Binder>) -> Self {
+        for mut old in retired {
+            if old.key_id != self.key_id && self.retired.iter().all(|r| r.key_id != old.key_id) {
+                old.retired.clear();
+                self.retired.push(old);
+            }
+        }
+        self
+    }
+
+    /// Which key this is, as 16 hex digits (safe to show).
+    pub fn key_id_hex(&self) -> String {
+        self.key_id.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// From `BINDING_KEY`, and `BINDING_KEY_OLD` (one key, or several separated by
+    /// commas) during a change of key. `Err`: what's wrong, for the start-up error.
+    pub fn from_env() -> Result<Self, String> {
+        let current = std::env::var("BINDING_KEY")
+            .map(Zeroizing::new)
+            .map_err(|_| {
+                "BINDING_KEY must be set (generate keys with `settlement-app keygen`)".to_string()
+            })?;
+        let mut retired = Vec::new();
+        if let Ok(text) = std::env::var("BINDING_KEY_OLD").map(Zeroizing::new) {
+            for k in text.split(',').map(str::trim).filter(|k| !k.is_empty()) {
+                retired.push(
+                    Self::from_base64(k)
+                        .map_err(|_| "BINDING_KEY_OLD isn't a valid key".to_string())?,
+                );
+            }
+        }
+        Ok(Self::from_base64(&current)
+            .map_err(|e| e.to_string())?
+            .with_retired(retired))
+    }
+
+    /// Whether an item of a claim is exactly as the Broker wrote it: its instruction and
+    /// both parties, each against its binding (base64). `Err`: which isn't.
+    pub fn check_item(&self, item: &common::settlement::SettlementItem) -> Result<(), String> {
+        use common::settlement::{
+            INSTRUCTION_BINDING, PARTY_BINDING, instruction_binding_input, party_binding_input,
+        };
+        let ok = |domain, data: &[u8], binding: &str| {
+            from_base64(binding).is_ok_and(|b| self.check(domain, data, &b) != Bound::No)
+        };
+        let b = &item.bindings;
+        if !ok(
+            INSTRUCTION_BINDING,
+            &instruction_binding_input(&item.instruction),
+            &b.instruction,
+        ) {
+            return Err(format!("instruction #{}", item.instruction.id));
+        }
+        for (what, party, binding) in [
+            ("debtor", &item.debtor, &b.debtor),
+            ("creditor", &item.creditor, &b.creditor),
+        ] {
+            if !ok(PARTY_BINDING, &party_binding_input(party), binding) {
+                return Err(format!(
+                    "instruction #{}'s {what}, {}",
+                    item.instruction.id, party.account_ref
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// How many retired keys it accepts.
+    pub fn retired(&self) -> usize {
+        self.retired.len()
+    }
+
+    fn mac(&self, domain: &str, data: &[u8]) -> Vec<u8> {
+        let mut input = Vec::with_capacity(domain.len() + 1 + data.len());
+        input.extend_from_slice(domain.as_bytes());
+        input.push(0);
+        input.extend_from_slice(data);
+        hmac(&self.key, &input)
+    }
+
+    /// The binding of `data`, with the current key. `domain` says what it is (e.g.
+    /// "payment-system/binding/party/v1"), so a binding of one thing is never taken for
+    /// another's.
+    pub fn bind(&self, domain: &str, data: &[u8]) -> Vec<u8> {
+        let mut out = self.key_id.to_vec();
+        out.extend_from_slice(&self.mac(domain, data));
+        out
+    }
+
+    /// Whether `binding` is one of `data`'s, in constant time for the MAC itself.
+    pub fn check(&self, domain: &str, data: &[u8], binding: &[u8]) -> Bound {
+        if binding.len() != BINDING_LEN {
+            return Bound::No;
+        }
+        let (id, mac) = binding.split_at(KEY_ID_LEN);
+        let Some((k, current)) = std::iter::once((self, true))
+            .chain(self.retired.iter().map(|r| (r, false)))
+            .find(|(k, _)| k.key_id == id)
+        else {
+            return Bound::No;
+        };
+        let mut m =
+            <Hmac<Sha256> as KeyInit>::new_from_slice(&k.key).expect("HMAC takes any key size");
+        m.update(domain.as_bytes());
+        m.update(&[0]);
+        m.update(data);
+        match (m.verify_slice(mac).is_ok(), current) {
+            (true, true) => Bound::Current,
+            (true, false) => Bound::Retired,
+            (false, _) => Bound::No,
+        }
+    }
+}
+
 fn hmac(key: &[u8], data: &[u8]) -> Vec<u8> {
     // Can't fail: HMAC accepts a key of any length.
     let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(key).expect("HMAC takes any key size");
@@ -390,6 +557,8 @@ pub struct GeneratedKeys {
     pub broker_db_password: Zeroizing<String>,
     /// For the correspondent bank: the Broker and the Settlement app present it.
     pub correspondent_token: Zeroizing<String>,
+    /// The Broker's and the Settlement app's (see [`Binder`]).
+    pub binding_key: Zeroizing<String>,
 }
 
 pub fn generate_keys() -> GeneratedKeys {
@@ -418,11 +587,47 @@ pub fn generate_keys() -> GeneratedKeys {
         app_token: random(32),
         broker_db_password: hex(24),
         correspondent_token: random(32),
+        binding_key: random(32),
     }
 }
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn bindings() {
+        let k = generate_keys();
+        let b = Binder::from_base64(&k.binding_key).unwrap();
+        let mac = b.bind("d/v1", b"ACC-1 to EXT-2, 100 USD");
+        assert_eq!(mac.len(), BINDING_LEN);
+        assert_eq!(
+            b.check("d/v1", b"ACC-1 to EXT-2, 100 USD", &mac),
+            Bound::Current
+        );
+        // Anything else: other data, another domain, damaged, empty, another key.
+        assert_eq!(b.check("d/v1", b"ACC-1 to EXT-9, 100 USD", &mac), Bound::No);
+        assert_eq!(b.check("e/v1", b"ACC-1 to EXT-2, 100 USD", &mac), Bound::No);
+        let mut bad = mac.clone();
+        bad[20] ^= 1;
+        assert_eq!(b.check("d/v1", b"ACC-1 to EXT-2, 100 USD", &bad), Bound::No);
+        assert_eq!(b.check("d/v1", b"ACC-1 to EXT-2, 100 USD", &[]), Bound::No);
+        let other = Binder::from_base64(&generate_keys().binding_key).unwrap();
+        assert_eq!(
+            other.check("d/v1", b"ACC-1 to EXT-2, 100 USD", &mac),
+            Bound::No
+        );
+        // During a change of key the old binding still checks, as retired.
+        let new = Binder::from_base64(&generate_keys().binding_key)
+            .unwrap()
+            .with_retired(vec![Binder::from_base64(&k.binding_key).unwrap()]);
+        assert_eq!(new.retired(), 1);
+        assert_eq!(
+            new.check("d/v1", b"ACC-1 to EXT-2, 100 USD", &mac),
+            Bound::Retired
+        );
+        assert_ne!(new.key_id_hex(), b.key_id_hex());
+        assert!(Binder::from_base64("c2hvcnQ=").is_err());
+    }
 
     #[test]
     fn files_seal_to_their_name() {

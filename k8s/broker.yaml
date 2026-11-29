@@ -121,6 +121,11 @@ spec:
             # fingerprints still use.
             - name: FINGERPRINT_KEY_OLD
               valueFrom: { secretKeyRef: { name: broker-keys, key: FINGERPRINT_KEY_OLD, optional: true } }
+            # Binds what files are made from (the Settlement app checks it): same in both.
+            - name: BINDING_KEY
+              valueFrom: { secretKeyRef: { name: broker-keys, key: BINDING_KEY } }
+            - name: BINDING_KEY_OLD
+              valueFrom: { secretKeyRef: { name: broker-keys, key: BINDING_KEY_OLD, optional: true } }
             - name: SETTLEMENT_TOKEN
               valueFrom: { secretKeyRef: { name: broker-keys, key: SETTLEMENT_TOKEN } }
             - name: APP_TOKEN

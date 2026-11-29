@@ -29,14 +29,12 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use common::{
-    accounts::AccountKind,
-    billers::MailingAddress,
     instructions::{Instruction, Rail},
     settlement::{
         Batch, BatchDetail, BatchEntry, BatchFinish, BatchReleased, BatchStatus, BatchWritten,
-        CheckPayee, Claim, ClaimRequest, CurrencyTotal, FINISH_BY_HAND_AFTER_MINUTES, FinishAction,
-        MAX_BATCH, Overview, RailCount, ResealItem, ResealList, Resealed, SettlementItem,
-        SettlementParty, Skipped, is_outbox_id,
+        Claim, ClaimRequest, CurrencyTotal, FINISH_BY_HAND_AFTER_MINUTES, FinishAction,
+        ItemBindings, MAX_BATCH, Overview, RailCount, ResealItem, ResealList, Resealed,
+        SettlementItem, Skipped, is_outbox_id,
     },
 };
 use sqlx::{AssertSqlSafe, PgConnection};
@@ -47,6 +45,7 @@ use crate::{
     accounts::{self, PUBLIC_COLUMNS},
     audit,
     auth::{self, Actor},
+    bindings,
     error::AppError,
     instructions,
 };
@@ -249,23 +248,6 @@ async fn batch_detail(
 
 /// An account with its sealed number (`account_seals`): what goes into a settlement
 /// party.
-#[derive(sqlx::FromRow)]
-struct SealedRow {
-    #[sqlx(flatten)]
-    account: accounts::Row,
-    sealed_ref: String,
-    number_sealed: Vec<u8>,
-    customer_number_sealed: Option<Vec<u8>>,
-    payee_routing_number: Option<String>,
-    payee_account_type: Option<String>,
-    payee_name: Option<String>,
-    payee_line1: Option<String>,
-    payee_line2: Option<String>,
-    payee_city: Option<String>,
-    payee_state: Option<String>,
-    payee_postal_code: Option<String>,
-}
-
 async fn claim(
     State(s): State<AppState>,
     Extension(actor): Extension<Actor>,
@@ -343,6 +325,64 @@ async fn claim(
         }
     }
 
+    // Each one exactly as the Broker wrote it, parties and all (see bindings.rs), or left
+    // out, pending, for an admin to look into.
+    let refs: Vec<&str> = ok
+        .iter()
+        .flat_map(|i| [i.debtor_account.as_str(), i.creditor_account.as_str()])
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let parties = bindings::parties(&mut tx, Some(&refs)).await?;
+    let party_bound = bindings::party_bindings(&mut tx, &refs).await?;
+    let ids: Vec<i64> = ok.iter().map(|i| i.id).collect();
+    let instruction_bound = bindings::instruction_bindings(&mut tx, &ids).await?;
+    let mut checked = Vec::with_capacity(ok.len());
+    for i in ok {
+        let side = |r: &str| {
+            parties
+                .get(r)
+                .map(|p| (p, party_bound.get(r).map(Vec::as_slice)))
+        };
+        let result = match (side(&i.debtor_account), side(&i.creditor_account)) {
+            (Some(d), Some(c)) => bindings::check(
+                &s.keys.binder,
+                &i,
+                instruction_bound.get(&i.id).map(Vec::as_slice),
+                d,
+                c,
+            ),
+            _ => Err("one of its accounts' details".to_string()),
+        };
+        match result {
+            Ok(()) => checked.push(i),
+            Err(what) => {
+                tracing::error!(
+                    instruction_id = i.id,
+                    "left out of a batch: {what} isn't as the Broker wrote it"
+                );
+                audit::record(
+                    &mut tx,
+                    &actor,
+                    "settlement.binding_failed",
+                    &format!("instruction {}", i.id),
+                    &format!(
+                        "left out of the {} batch: {what} isn't as the Broker wrote it",
+                        req.rail
+                    ),
+                )
+                .await?;
+                skipped.push(Skipped {
+                    instruction_id: i.id,
+                    reason: format!(
+                        "{what} isn't as the Broker wrote it (its binding doesn't check):                          an admin must look into it"
+                    ),
+                });
+            }
+        }
+    }
+    let ok = checked;
+
     if ok.is_empty() {
         tx.commit().await?;
         return Ok((
@@ -396,70 +436,6 @@ async fn claim(
     .map(instructions::Row::into_instruction)
     .collect::<Result<_, _>>()?;
 
-    // Both parties' details, with the sealed number (still sealed: the Broker can't open it).
-    let party_refs: Vec<&str> = submitted
-        .iter()
-        .flat_map(|i| [i.debtor_account.as_str(), i.creditor_account.as_str()])
-        .collect();
-    let mut parties: HashMap<String, SettlementParty> = HashMap::new();
-    for row in sqlx::query_as::<_, SealedRow>(AssertSqlSafe(format!(
-        "SELECT {PUBLIC_COLUMNS}, sealed_ref, number_sealed, customer_number_sealed,
-                payee_routing_number, payee_account_type, payee_name, payee_line1,
-                payee_line2, payee_city, payee_state, payee_postal_code
-         FROM account_directory JOIN account_seals USING (account_ref)
-         WHERE account_ref = ANY($1)"
-    )))
-    .bind(&party_refs)
-    .fetch_all(&mut *tx)
-    .await?
-    {
-        let mut account = row.account.into_account()?;
-        // A bill is paid to its biller: by ACH into the biller's bank account (the file
-        // needs its routing number and type; its number is the sealed one), or by a check
-        // made out to its name and mailed to its address.
-        let mut payee = None;
-        if account.kind == AccountKind::Biller {
-            account.details.routing_number = row.payee_routing_number;
-            account.details.account_type = row
-                .payee_account_type
-                .map(|t| t.parse().map_err(AppError::Internal))
-                .transpose()?;
-            if let (Some(name), Some(line1), Some(city), Some(state), Some(postal_code)) = (
-                row.payee_name,
-                row.payee_line1,
-                row.payee_city,
-                row.payee_state,
-                row.payee_postal_code,
-            ) {
-                payee = Some(CheckPayee {
-                    name,
-                    address: MailingAddress {
-                        line1,
-                        line2: row.payee_line2.unwrap_or_default(),
-                        city,
-                        state,
-                        postal_code,
-                    },
-                });
-            }
-        }
-        parties.insert(
-            account.account_ref.clone(),
-            SettlementParty {
-                account_ref: account.account_ref,
-                name: account.name,
-                kind: account.kind,
-                details: account.details,
-                number_sealed: sealing::to_base64(&row.number_sealed),
-                sealed_ref: row.sealed_ref,
-                customer_number_sealed: row
-                    .customer_number_sealed
-                    .as_deref()
-                    .map(sealing::to_base64),
-                payee,
-            },
-        );
-    }
     let party = |r: &str| {
         parties
             .get(r)
@@ -470,10 +446,17 @@ async fn claim(
     for i in submitted {
         let debtor = party(&i.debtor_account)?;
         let creditor = party(&i.creditor_account)?;
+        let b64 = |b: Option<&Vec<u8>>| b.map(|b| sealing::to_base64(b)).unwrap_or_default();
+        let bindings = ItemBindings {
+            instruction: b64(instruction_bound.get(&i.id)),
+            debtor: b64(party_bound.get(&i.debtor_account)),
+            creditor: b64(party_bound.get(&i.creditor_account)),
+        };
         items.push(SettlementItem {
             instruction: i,
             debtor,
             creditor,
+            bindings,
         });
     }
     items.sort_by_key(|item| item.instruction.id);
@@ -957,6 +940,8 @@ async fn reseal(
             expected.len()
         )));
     }
+    let renamed: Vec<String> = new.items.iter().map(|i| i.account_ref.clone()).collect();
+    let checked = bindings::check_parties(&mut tx, &s.keys.binder, &renamed).await?;
     for item in &new.items {
         let sealed = sealing::from_base64(&item.number_sealed)
             .ok()
@@ -975,6 +960,7 @@ async fn reseal(
         .execute(&mut *tx)
         .await?;
     }
+    checked.rebind(&mut tx, &s.keys.binder).await?;
     let count = new.items.len();
     if count > 0 {
         audit::record(

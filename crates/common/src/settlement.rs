@@ -87,6 +87,64 @@ pub struct SettlementItem {
     pub instruction: Instruction,
     pub debtor: SettlementParty,
     pub creditor: SettlementParty,
+    /// The Broker's bindings of the three (see [`party_binding_input`],
+    /// [`instruction_binding_input`]): the Settlement app checks them before it writes a
+    /// file, with `BINDING_KEY`.
+    #[serde(default)]
+    pub bindings: ItemBindings,
+}
+
+/// Bindings (base64), each made with `BINDING_KEY` when the Broker wrote what it binds.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ItemBindings {
+    pub instruction: String,
+    pub debtor: String,
+    pub creditor: String,
+}
+
+/// What a party's binding is a MAC of, and of which kind.
+pub const PARTY_BINDING: &str = "payment-system/binding/party/v1";
+/// What an instruction's binding is a MAC of, and of which kind.
+pub const INSTRUCTION_BINDING: &str = "payment-system/binding/instruction/v1";
+
+/// The bytes a party's binding covers: everything a file is written from (its reference,
+/// name, kind, routing and other details, the sealed numbers and the reference they're
+/// sealed to, and a bill's payee), as JSON.
+pub fn party_binding_input(party: &SettlementParty) -> Vec<u8> {
+    serde_json::to_vec(party).expect("a party serializes")
+}
+
+/// The parts of an instruction that say who pays whom, how much and how: what its
+/// binding covers. Not its status, batch or results, which change as it's settled.
+#[derive(Serialize)]
+struct BoundInstruction<'a> {
+    id: i64,
+    kind: crate::instructions::InstructionKind,
+    amount_minor: i64,
+    currency: &'a str,
+    debtor_account: &'a str,
+    creditor_account: &'a str,
+    reference: &'a str,
+    rail: Rail,
+    fx: &'a Option<crate::fx::FxDetails>,
+    submitted_by: &'a str,
+}
+
+/// The bytes an instruction's binding covers (see `BoundInstruction`), as JSON.
+pub fn instruction_binding_input(i: &Instruction) -> Vec<u8> {
+    serde_json::to_vec(&BoundInstruction {
+        id: i.id,
+        kind: i.kind,
+        amount_minor: i.amount_minor,
+        currency: &i.currency,
+        debtor_account: &i.debtor_account,
+        creditor_account: &i.creditor_account,
+        reference: &i.reference,
+        rail: i.rail,
+        fx: &i.fx,
+        submitted_by: &i.submitted_by,
+    })
+    .expect("an instruction serializes")
 }
 
 /// A pending instruction left out of the batch, and why (e.g. an account was frozen

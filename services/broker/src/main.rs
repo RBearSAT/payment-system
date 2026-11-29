@@ -17,6 +17,7 @@ mod accounts;
 mod audit;
 mod auth;
 mod billers;
+mod bindings;
 mod database;
 mod error;
 mod expiry;
@@ -52,6 +53,9 @@ use zeroize::Zeroizing;
 pub struct Keys {
     pub sealing: SealingKey,
     pub fingerprints: Fingerprinter,
+    /// Binds what files are made from (see bindings.rs), with `BINDING_KEY_OLD` during a
+    /// change of key.
+    pub binder: sealing::Binder,
     /// Each with the one it's replacing, during a change (`*_OLD`).
     pub settlement_token: common::shared_token::SharedToken,
     pub app_token: common::shared_token::SharedToken,
@@ -89,6 +93,7 @@ impl Keys {
             sealing: SealingKey::from_base64(&var("SEAL_PUBLIC_KEY")?)?,
             fingerprints: Fingerprinter::from_base64(&var("FINGERPRINT_KEY")?)?
                 .with_retired(retired_fingerprint_keys()?),
+            binder: sealing::Binder::from_env().map_err(|e| anyhow::anyhow!(e))?,
             settlement_token,
             app_token,
             identity: common::identity_token::Verifier::from_base64(
@@ -205,8 +210,16 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!(
         fingerprint_key = %active,
         seal_key = %keys.sealing.key_id_hex(),
+        binding_key = %keys.binder.key_id_hex(),
         "keys in use"
     );
+    // Bind what's from before bindings (once), and move bindings to a new key.
+    bindings::backfill(&db, &keys.binder)
+        .await
+        .map_err(|e| anyhow::anyhow!("binding what's from before bindings failed: {e}"))?;
+    bindings::rebind_retired(&db, &keys.binder)
+        .await
+        .map_err(|e| anyhow::anyhow!("binding again with the new BINDING_KEY failed: {e}"))?;
 
     let bank = common::bank_identity::BankIdentity::from_env()?;
     tracing::info!(routing = %bank.routing_number, bin = %bank.card_bin, "the Bank's identity");

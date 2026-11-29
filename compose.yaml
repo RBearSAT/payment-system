@@ -138,6 +138,8 @@ services:
       # The Broker's fingerprint key, but only while FINGERPRINT_KEY_OLD is set.
       FINGERPRINT_KEY: ${FINGERPRINT_KEY_OLD:+${FINGERPRINT_KEY}}
       FINGERPRINT_KEY_OLD: ${FINGERPRINT_KEY_OLD:-}
+      BINDING_KEY: ${BINDING_KEY}
+      BINDING_KEY_OLD: ${BINDING_KEY_OLD:-}
       SETTLEMENT_TOKEN: ${SETTLEMENT_TOKEN}
       # Its own token instead of APP_TOKEN.
       # Bacs, SEPA and wire files go to the correspondent bank, over HTTPS.
@@ -224,6 +226,8 @@ services:
       SEAL_PUBLIC_KEY: ${SEAL_PUBLIC_KEY}
       FINGERPRINT_KEY: ${FINGERPRINT_KEY}
       FINGERPRINT_KEY_OLD: ${FINGERPRINT_KEY_OLD:-}
+      BINDING_KEY: ${BINDING_KEY}
+      BINDING_KEY_OLD: ${BINDING_KEY_OLD:-}
       SETTLEMENT_TOKEN: ${SETTLEMENT_TOKEN}
       APP_TOKEN: ${APP_TOKEN}
       # Only while a token is changed (README: Rotating tokens).

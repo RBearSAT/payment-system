@@ -49,6 +49,8 @@ pub struct Settlement {
     pub originator: Originator,
     /// Where Bacs, SEPA and wire files go (`None`: those rails can't be sent).
     pub correspondent: Option<common::correspondent::CorrespondentClient>,
+    /// Checks that what a claim hands over is as the Broker wrote it (`BINDING_KEY`).
+    pub binder: sealing::Binder,
 }
 
 // ---- GET / ----
@@ -476,6 +478,22 @@ pub(crate) async fn write_step(s: &Settlement, rail: Rail) -> Result<Written, Pa
         });
     };
 
+    // The Broker left out anything whose bindings don't check; check again here, so no
+    // file is written from details changed in the database since (see bindings.rs).
+    if let Some(what) = claim
+        .items
+        .iter()
+        .find_map(|i| s.binder.check_item(i).err())
+    {
+        tracing::error!(batch_id = batch.id, %rail, "not written: {what} isn't as the Broker wrote it");
+        let reason = format!("{what} isn't as the Broker wrote it (its binding doesn't check)");
+        s.client.release(batch.id, &reason).await?;
+        return Ok(Written {
+            rail,
+            outcome: Outcome::Failed(batch.id),
+            skipped,
+        });
+    }
     if rail.via_correspondent() && s.correspondent.is_none() {
         let reason = "there's no correspondent bank to send it to (CORRESPONDENT_TOKEN)";
         s.client.release(batch.id, reason).await?;

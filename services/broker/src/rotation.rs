@@ -270,6 +270,22 @@ pub async fn swap(
             expected.len()
         )));
     }
+    // A sealed number is part of its account's party, and a biller's of its bills' (see
+    // bindings.rs): check them before, bind them again after.
+    let mut affected = Vec::new();
+    for item in &done.items {
+        match item.table {
+            RotationTable::Biller => {
+                let id: i64 = item
+                    .key
+                    .parse()
+                    .map_err(|_| AppError::BadRequest(format!("{} isn't a biller id", item.key)))?;
+                affected.extend(crate::bindings::bills_of(&mut tx, id).await?);
+            }
+            _ => affected.push(item.key.clone()),
+        }
+    }
+    let checked = crate::bindings::check_parties(&mut tx, &s.keys.binder, &affected).await?;
     let moving = now.fingerprints_move();
     let seal_id = hex(now.seal_key.as_bytes())?;
     let (mut resealed, mut fingerprinted) = (0, 0);
@@ -373,6 +389,7 @@ pub async fn swap(
         resealed += usize::from(sealed.is_some());
         fingerprinted += usize::from(fp.is_some()) + usize::from(book.is_some());
     }
+    checked.rebind(&mut tx, &s.keys.binder).await?;
     if moving {
         sqlx::query("UPDATE fingerprint_key SET active = $1, changed_at = now()")
             .bind(&now.fingerprint_key)

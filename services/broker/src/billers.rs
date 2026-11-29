@@ -543,6 +543,9 @@ async fn change(
             },
         ));
     }
+    // Its details are part of every one of its bills' (see bindings.rs).
+    let bills = crate::bindings::bills_of(&mut tx, id).await?;
+    let checked = crate::bindings::check_parties(&mut tx, &s.keys.binder, &bills).await?;
     let updated = sqlx::query(
         "UPDATE billers SET
              name = COALESCE($2, name),
@@ -591,16 +594,25 @@ async fn change(
     // Electronic from now on: its pending check payments (no check file yet) go by ACH.
     let mut moved = 0;
     if bank.is_some() {
-        moved = sqlx::query(
+        let ids: Vec<i64> = sqlx::query_scalar(
             "UPDATE payment_instructions SET rail = 'ach', updated_at = now()
              WHERE status = 'pending' AND rail = 'check'
-               AND creditor_account IN (SELECT account_ref FROM billing_accounts WHERE biller_id = $1)",
+               AND creditor_account IN (SELECT account_ref FROM billing_accounts WHERE biller_id = $1)
+             RETURNING id",
         )
         .bind(id)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
+        .fetch_all(&mut *tx)
+        .await?;
+        moved = ids.len();
+        crate::bindings::rebind_rail_change(
+            &mut tx,
+            &s.keys.binder,
+            &ids,
+            common::instructions::Rail::Check,
+        )
+        .await?;
     }
+    checked.rebind(&mut tx, &s.keys.binder).await?;
 
     let mut what = Vec::new();
     if name.as_ref().is_some_and(|n| *n != before.name) {
@@ -705,6 +717,8 @@ async fn merge(
         )));
     }
 
+    let moving = crate::bindings::bills_of(&mut tx, id).await?;
+    let checked = crate::bindings::check_parties(&mut tx, &s.keys.binder, &moving).await?;
     let bills = sqlx::query(
         "UPDATE billing_accounts SET biller_id = $2, updated_at = now() WHERE biller_id = $1",
     )
@@ -713,15 +727,25 @@ async fn merge(
     .execute(&mut *tx)
     .await?
     .rows_affected();
-    let moved = sqlx::query(
+    let moved_ids: Vec<i64> = sqlx::query_scalar(
         "UPDATE payment_instructions SET rail = 'ach', updated_at = now()
          WHERE status = 'pending' AND rail = 'check'
-           AND creditor_account IN (SELECT account_ref FROM billing_accounts WHERE biller_id = $1)",
+           AND creditor_account IN (SELECT account_ref FROM billing_accounts WHERE biller_id = $1)
+         RETURNING id",
     )
     .bind(into.id)
-    .execute(&mut *tx)
-    .await?
-    .rows_affected();
+    .fetch_all(&mut *tx)
+    .await?;
+    let moved = moved_ids.len();
+    crate::bindings::rebind_rail_change(
+        &mut tx,
+        &s.keys.binder,
+        &moved_ids,
+        common::instructions::Rail::Check,
+    )
+    .await?;
+    // The bills moved here are now paid as this biller's (see bindings.rs).
+    checked.rebind(&mut tx, &s.keys.binder).await?;
     sqlx::query(
         "UPDATE billers SET status = 'retired', merged_into = $2, updated_at = now() WHERE id = $1",
     )

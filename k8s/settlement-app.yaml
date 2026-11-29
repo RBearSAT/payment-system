@@ -108,6 +108,11 @@ spec:
               valueFrom: { secretKeyRef: { name: settlement-keys, key: FINGERPRINT_KEY, optional: true } }
             - name: FINGERPRINT_KEY_OLD
               valueFrom: { secretKeyRef: { name: settlement-keys, key: FINGERPRINT_KEY_OLD, optional: true } }
+            # The Broker's BINDING_KEY: claims are checked with it before a file is written.
+            - name: BINDING_KEY
+              valueFrom: { secretKeyRef: { name: settlement-keys, key: BINDING_KEY } }
+            - name: BINDING_KEY_OLD
+              valueFrom: { secretKeyRef: { name: settlement-keys, key: BINDING_KEY_OLD, optional: true } }
             - name: SETTLEMENT_TOKEN
               valueFrom: { secretKeyRef: { name: settlement-keys, key: SETTLEMENT_TOKEN } }
           securityContext:
