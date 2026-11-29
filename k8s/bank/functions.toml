@@ -34,7 +34,7 @@ old_prefixes = ["/money/payments", "/money/instructions"]
 [[function]]
 name = "Bill Payment"
 prefix = "/money/bill-payments"
-url = "https://bill-payment-app:3000"
+url = "https://instruction-app:3000"
 slug = "bill-payments"
 description = "Pay your bills from your accounts at this Bank, and add the bills and billers you pay."
 links = [
@@ -63,7 +63,7 @@ old_hosts = ["money.localhost"]
 [[function]]
 name = "Disbursements"
 prefix = "/money/disbursements"
-url = "https://disbursement-app:3000"
+url = "https://instruction-app:3000"
 card = false
 
 [[function]]

@@ -46,7 +46,7 @@ spec:
             matchExpressions:
               - key: app.kubernetes.io/name
                 operator: In
-                values: [instruction-app, disbursement-app, bill-payment-app, account-app, external-account-app, money-app, settlement-app]
+                values: [instruction-app, account-app, external-account-app, money-app, settlement-app]
       ports:
         - port: 8080
   egress:
@@ -99,7 +99,7 @@ spec:
     matchExpressions:
       - key: app.kubernetes.io/name
         operator: In
-        values: [instruction-app, disbursement-app, bill-payment-app, account-app, external-account-app, settlement-app]
+        values: [instruction-app, account-app, external-account-app, settlement-app]
   policyTypes: ["Ingress", "Egress"]
   ingress:
     - from:
@@ -164,7 +164,7 @@ spec:
             matchExpressions:
               - key: app.kubernetes.io/name
                 operator: In
-                values: [instruction-app, disbursement-app, bill-payment-app, account-app, external-account-app, settlement-app]
+                values: [instruction-app, account-app, external-account-app, settlement-app]
       ports:
         - port: 3000
     - to:
@@ -201,7 +201,7 @@ spec:
             matchExpressions:
               - key: app.kubernetes.io/name
                 operator: In
-                values: [bank, instruction-app, disbursement-app, bill-payment-app, account-app, external-account-app, money-app, settlement-app]
+                values: [bank, instruction-app, account-app, external-account-app, money-app, settlement-app]
       ports:
         - port: 3000
   egress:
@@ -249,7 +249,7 @@ spec:
             matchExpressions:
               - key: app.kubernetes.io/name
                 operator: In
-                values: [identity, instruction-app, disbursement-app, bill-payment-app, account-app, external-account-app, money-app, settlement-app]
+                values: [identity, instruction-app, account-app, external-account-app, money-app, settlement-app]
       ports:
         - port: 3000
     # The frontend's page shell (and /assets/…, if Traefik ever doesn't take them first).

@@ -2,7 +2,7 @@
 // user's own billers waiting for review, and an admin's whole directory with its tabs
 // and actions (clear for electronic payment, merge, edit), from
 // /money/bill-payments/api. The same page as
-// services/bill-payment-app/templates/billers.html.
+// services/bill-payment-app/templates/billers.html (that app is now part of instruction-app).
 //
 // A biller's account number is sent once and never shown again (only masked).
 import { useState, type FormEvent, type ReactNode } from "react";
