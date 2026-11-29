@@ -901,10 +901,11 @@ cargo run -p settlement-app -- certgen certs        # Compose and `cargo run`
 cargo run -p settlement-app -- certgen k8s/certs    # Kubernetes (its own CA)
 ```
 
-writes a private CA (`ca.crt`; its key is thrown away) and certificates signed by it
-(`*.key` are secrets; both folders are git-ignored and kept out of Docker builds). They
-last two years: to renew, or if a key leaks, run `certgen` into an empty folder and
-replace every file. Where each one is used:
+writes a private CA (`ca.crt`, and its key `ca.key`) and certificates signed by it
+(`*.key` are secrets; both folders are git-ignored and kept out of Docker builds). The
+CA lasts ten years, the certificates two. `ca.key` is only for `certgen renew`: no
+service is given it (Compose and Kubernetes name each file they mount). Where each
+certificate is used:
 
 | Hop | Protection |
 |---|---|
@@ -922,9 +923,20 @@ In Kubernetes, then, nothing crosses the cluster network unencrypted. Every serv
 without them (only sensible for `cargo run` and Compose's web apps) it serves plain
 HTTP, and its callers log a warning.
 
-> **Replacing the certificates** (to renew, or to add the web apps' certificates to a
-> folder made before they existed): `certgen` makes a new CA every time (the old CA's
-> key is gone), so generate a whole new folder, replace `k8s/certs/`, re-apply, and
+> **Renewing, or a new service's certificate:** issue them again from the same CA,
+>
+> ```bash
+> cargo run -p settlement-app -- certgen renew k8s/certs            # every certificate
+> cargo run -p settlement-app -- certgen renew k8s/certs broker web # just these
+> ```
+>
+> then re-apply (or restart, in Compose). `ca.crt` doesn't change, so nothing needs to
+> trust anything new. A service key that leaked is replaced the same way. `renew`
+> refuses a `ca.key` that isn't `ca.crt`'s, and never issues past the CA's end.
+>
+> **A new CA** is only needed if `ca.key` leaks, the CA nears its end, or the folder was
+> made by an older `certgen` (it threw the CA's key away, so there's no `ca.key`):
+> `certgen` into an empty folder, replace every file in `k8s/certs/`, re-apply, and
 > trust the new `ca.crt` in your browser.
 
 > **On this laptop:** Norton's Web/Mail Shield intercepts TLS on `localhost` and re-signs

@@ -11,7 +11,8 @@
 //! (`RECOVER_STALE_MINUTES`, `RECOVER_SECONDS`).
 //!
 //! `settlement-app keygen` prints a fresh set of keys for the Broker and this app, and
-//! `settlement-app certgen <dir>` writes the TLS certificates (see `certgen.rs`).
+//! `settlement-app certgen <dir>` writes the TLS certificates, and `certgen renew <dir>
+//! [name ...]` issues them again from the same CA (see `certgen.rs`).
 
 mod api;
 mod certgen;
@@ -63,10 +64,17 @@ async fn main() -> anyhow::Result<()> {
             return Ok(());
         }
         Some("certgen") => {
-            let dir = env::args()
-                .nth(2)
-                .ok_or_else(|| anyhow::anyhow!("usage: settlement-app certgen <folder>"))?;
-            return certgen::run(std::path::Path::new(&dir));
+            let usage = "usage: settlement-app certgen <empty folder>   (a new CA and every \
+                         certificate)\n       settlement-app certgen renew <folder> [name ...]   \
+                         (issued again from its CA; all if none is named)";
+            let args: Vec<String> = env::args().skip(2).collect();
+            return match args.as_slice() {
+                [renew, dir, names @ ..] if renew == "renew" => {
+                    certgen::renew(std::path::Path::new(dir), names)
+                }
+                [dir] if dir != "renew" => certgen::run(std::path::Path::new(dir)),
+                _ => anyhow::bail!("{usage}"),
+            };
         }
         // An outbox file's plain contents on stdout, for whoever takes it to the bank.
         Some("open-file") => {
