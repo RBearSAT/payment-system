@@ -36,14 +36,14 @@ Broker**, the only thing that talks to the Postgres database:
 | `money-app` | `services/money-app/` | **Money**: the overview of its components, with live status and headline numbers, and the Activity page. |
 | `common` | `crates/common/` | Shared code: server setup, the Broker client and its API types, account rules, and the web app shell. |
 | `sealing` | `crates/sealing/` | Encrypts ("seals") account numbers to a public key and opens them with the private key. |
-| `frontend` | `frontend/` | **The React frontend** (Vite, TypeScript), served by nginx. Pages are moving to it one at a time (see [The React frontend](#the-react-frontend)). |
+| `frontend` | `frontend/` | **The React frontend** (Vite, TypeScript), served by nginx. It draws every user-facing page (see [The React frontend](#the-react-frontend)). |
 
 All of it is Rust (axum, sqlx, askama) in one Cargo workspace, except the React frontend
 (`frontend/`).
 
 ### The React frontend
 
-The pages are moving, one at a time, from server-rendered askama templates to a React
+The pages have moved, one at a time, from server-rendered askama templates to a React
 app (`frontend/`: Vite, TypeScript, React Router, TanStack Query), served by its own
 nginx. The Bank stays the one router:
 
@@ -70,15 +70,34 @@ browser ──▶ Traefik ──┬─ /assets/…  ─────────�
   sends the browser to sign in), never a redirect. Every error is
   `{"error", "title", "message"}`, with the error pages' own words. Nothing is cached
   (`no-store`). A write must be `Content-Type: application/json` and must come from the
-  Bank's own pages. Every app has `GET {base}/api/app` (its header: name, theme, links,
-  who's signed in), and the Bank has `GET /api/shell` (who's signed in and their
-  functions).
+  Bank's own pages. A write that works answers `{"message", "id"}`. Every app has
+  `GET {base}/api/app` (its header: name, theme, links, who's signed in), and the Bank
+  has `GET /api/shell` (who's signed in and their functions) and `GET /api/home`.
+  Identity has the same under `/identity/api` (your account: sessions, password).
+- **One set of rules.** A page and its API call the same steps (e.g.
+  `instruction_pages`' load, create, confirm and cancel), so a refusal reads the same in
+  both. Account, card and customer numbers are never sent back: lists carry masked
+  numbers only.
 - **Types.** The API's Rust types derive `ts_rs::TS`, and `cargo test` writes them as
   TypeScript to `frontend/src/api/generated/` (`.cargo/config.toml`). Commit them: CI
   fails if they're out of date.
 
-So far the frontend draws only `/web-check`, a page that shows it's wired up: the shell,
-the script, and `/api/shell` answering as you.
+The frontend draws every user-facing page (`frontend/src/App.tsx` lists them; the
+Bank's tests check each one in `[web] pages` is there):
+
+| Function | Pages |
+|---|---|
+| Bank | the home page (`/`), `/web-check` (shows it's wired up) |
+| Account Management | the accounts list (`/accounts`), statements (`/accounts/accounts/{id}`) |
+| Money | the overview (`/money`), Activity (`/money/activity`), External accounts (`/money/accounts`) |
+| Funds Transfer, Disbursements, Bill Payment | the instructions page (`/money/transfers`, `/money/disbursements`, `/money/bill-payments`), with the quote for a payee abroad |
+| Bill Payment | My bills (`/money/bill-payments/bills`), the biller directory (`/money/bill-payments/billers`) |
+| Identity | Your account (`/identity/account`) |
+| Every component | its Connectivity page |
+
+Still server-rendered: sign-in (for good), and the admin pages (Settlement, Identity's
+users). Those askama pages that React replaced stay in place for now, so taking a path off
+`[web] pages` gives the page back to its component.
 
 ```bash
 cd frontend
