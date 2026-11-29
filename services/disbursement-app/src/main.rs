@@ -37,5 +37,10 @@ static PAGES: InstructionPages = InstructionPages {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    webapp::run(&APP, instruction_pages::routes(&PAGES)).await
+    webapp::run_with_api(
+        &APP,
+        instruction_pages::routes(&PAGES),
+        common::instruction_api::routes(&PAGES),
+    )
+    .await
 }

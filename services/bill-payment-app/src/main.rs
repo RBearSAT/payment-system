@@ -69,7 +69,7 @@ async fn main() -> anyhow::Result<()> {
     webapp::run_with_api(
         &APP,
         instruction_pages::routes(&PAGES).merge(bills::routes()),
-        api::routes(),
+        api::routes().merge(common::instruction_api::routes(&PAGES)),
     )
     .await
 }

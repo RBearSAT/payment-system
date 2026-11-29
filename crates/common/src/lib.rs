@@ -55,6 +55,7 @@ pub mod broker;
 pub mod correspondent;
 pub mod fx;
 pub mod identity_token;
+pub mod instruction_api;
 pub mod instruction_pages;
 pub mod instructions;
 pub mod ledger;

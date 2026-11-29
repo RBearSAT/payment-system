@@ -4346,6 +4346,76 @@ def api_tests():
         s, js, _, _ = req(b, "POST", f"{am}/{dep}/status", body={"status": "frozen"})
         check("... again: a 400, already frozen", s == 400 and "already frozen" in js["message"], f"{s} {js}")
 
+    # Instructions (Funds Transfer, Disbursements, Bill Payment): one API for all three.
+    # alice pays from a fresh account with 50.00 in it, so nothing else's balance matters.
+    s, js, _, _ = req(b, "POST", am, body={"kind": "deposit", "name": "API Payer", "account_type": "checking",
+                                           "credit_limit": "", "owner": ""})
+    payer_id = (js or {}).get("id")
+    payer = re.search(r"ACC-\d+", (js or {}).get("message", ""))
+    payer = payer.group(0) if payer else ""
+    if payer_id:
+        req(b, "POST", f"{am}/{payer_id}/deposit", body={"amount": "50.00", "text": "API payer"})
+    ft = "/money/transfers/api/transfers"
+    s, js, _, _ = req(b, "GET", ft)
+    froms = [c["account_ref"] for c in (js or {}).get("from_choices", [])]
+    tos = (js or {}).get("to_choices", [])
+    check(f"GET {ft}: Funds Transfer's list, words and pickers (payments and transfers together)",
+          s == 200 and js["slug"] == "transfers" and js["mixed"] is True and js["noun"] == "Transfer"
+          and payer in froms and isinstance(js["rows"], list) and "<a href=" in js["form_note"],
+          f"{s} {str(js)[:300]}")
+    home = next((c["account_ref"] for c in tos if c["account_ref"].startswith("EXT-") and "abroad" not in c["label"]),
+                None)
+    abroad = next((c["account_ref"] for c in tos if "abroad" in c["label"]), None)
+    check("... its To picker has a US bank and one abroad (with its fee)", home and abroad, str(tos)[:300])
+    key = lambda: "api-" + secrets.token_hex(14)
+    new = lambda to, amount, k=None: {"amount": amount, "currency": "USD", "debtor_account": payer,
+                                      "creditor_account": to, "reference": "API", "idempotency_key": k or key()}
+    s, js, _, _ = req(b, "POST", ft, body=new(home, "lots"))
+    check("... an amount that isn't one: a 400 that says why", s == 400 and "amount" in js["message"].lower(),
+          f"{s} {js}")
+    k = key()
+    s, js, _, _ = req(b, "POST", ft, body=new(home, "1.00", k))
+    made = (js or {}).get("id")
+    check("... 1.00 to a US bank: created, going by the next file",
+          s == 200 and js["step"] == "created" and re.fullmatch(r"(Payment|Transfer) #\d+ created\. It's sent to the bank in "
+                                                                 r"the next transaction file\.", js["message"]),
+          f"{s} {js}")
+    s, js, _, _ = req(b, "POST", ft, body=new(home, "1.00", k))
+    check("... the same form again (its key): the same one, not a second",
+          s == 200 and js.get("id") == made, f"{s} {js} (first {made})")
+    s, js, _, _ = req(b, "GET", ft + "?status=pending")
+    mine = [r for r in (js or {}).get("rows", []) if r["id"] == made]
+    check("... it's pending, from the payer to the US bank, cancellable",
+          s == 200 and len(mine) == 1 and mine[0]["from"]["account_ref"] == payer
+          and mine[0]["to"]["account_ref"] == home and mine[0]["can_cancel"] and mine[0]["kind"] in ("Payment", "Transfer"),
+          f"{s} {mine}")
+    s, js, _, _ = req(b, "POST", f"{ft}/{made}/cancel", body={})
+    check("... cancelled", s == 200 and js["message"] == f"Transfer #{made} is now cancelled.", f"{s} {js}")
+    s, js, _, _ = req(b, "POST", f"{ft}/{made}/cancel", body={})
+    check("... again: a 400, already cancelled", s == 400 and "already cancelled" in js["message"], f"{s} {js}")
+    s, js, _, _ = req(b, "POST", ft, body=new(abroad, "10.00"))
+    q = (js or {}).get("quote") or {}
+    check("... 10.00 abroad: a quote to confirm, with the fee and the total",
+          s == 200 and js["step"] == "quote" and q.get("send") == "10.00" and q.get("source_currency") == "USD"
+          and q.get("total") not in (None, "10.00") and q.get("debtor_account") == payer, f"{s} {js}")
+    confirm = {f: q.get(f, "") for f in ("quote_id", "amount_minor", "currency", "debtor_account",
+                                         "creditor_account", "reference", "idempotency_key")}
+    s, js, _, _ = req(b, "POST", f"{ft}/confirm", body=confirm)
+    check("... confirmed: created", s == 200 and js["step"] == "created" and re.match(r"(Payment|Transfer) #\d+ created", js["message"]),
+          f"{s} {js}")
+    s, js, _, _ = req(b, "POST", f"{ft}/confirm", body={**confirm, "idempotency_key": key()})
+    check("... that quote again, as a new payment: used, so a fresh quote that says why",
+          s == 200 and js["step"] == "quote" and js["quote"]["quote_id"] != confirm["quote_id"]
+          and "used already" in (js["notice"] or ""), f"{s} {js}")
+    for path, slug, mixed in (("/money/disbursements/api/disbursements", "disbursements", False),
+                              ("/money/bill-payments/api/bill-payments", "bill-payments", False)):
+        s, js, _, _ = req(b, "GET", path)
+        check(f"GET {path}: its own list and words", s == 200 and js["slug"] == slug and js["mixed"] is mixed,
+              f"{s} {str(js)[:200]}")
+    s, js, _, _ = req(b, "GET", ft, headers=bob_h)
+    check("... bob's Funds Transfer pickers never offer alice's payer",
+          s == 200 and payer not in [c["account_ref"] for c in js["from_choices"]], f"{s}")
+
     # An account's statement, as the frontend reads it: one with lines, not bob's.
     row = psql("SELECT b.id || ' ' || b.account_ref FROM bank_accounts b WHERE b.kind = 'deposit' "
                "AND b.owner <> 'bob' AND EXISTS (SELECT 1 FROM ledger_lines l WHERE l.account = b.account_ref) "

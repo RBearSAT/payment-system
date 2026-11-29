@@ -56,7 +56,7 @@ use crate::{
 };
 
 /// How many instructions the list shows (newest first).
-const LIST_LIMIT: i64 = 50;
+pub(crate) const LIST_LIMIT: i64 = 50;
 /// How many accounts are loaded to label the list and fill the From/To pickers.
 const ACCOUNT_LIMIT: i64 = 200;
 
@@ -120,7 +120,7 @@ impl InstructionPages {
     }
 
     /// What a new one is called before the Broker says which kind it is: "Payment".
-    fn kind_noun(&self, kind: InstructionKind) -> String {
+    pub(crate) fn kind_noun(&self, kind: InstructionKind) -> String {
         if self.mixed() {
             capitalize(kind.label())
         } else {
@@ -180,42 +180,42 @@ fn choice_label(a: &Account) -> String {
 }
 
 /// One option in an account picker.
-struct Choice {
-    account_ref: String,
-    label: String,
+pub(crate) struct Choice {
+    pub(crate) account_ref: String,
+    pub(crate) label: String,
 }
 
 /// One side of an instruction, as shown: the reference plus what it is.
-struct Party {
-    account_ref: String,
+pub(crate) struct Party {
+    pub(crate) account_ref: String,
     /// e.g. "Jane Doe · US bank XXXXX6789"; empty if the account isn't loaded.
-    detail: String,
+    pub(crate) detail: String,
 }
 
 /// One instruction, formatted for display.
-struct Row {
-    id: i64,
+pub(crate) struct Row {
+    pub(crate) id: i64,
     /// "Payment" or "Transfer", shown when the page holds more than one kind.
-    kind: String,
-    created: String,
+    pub(crate) kind: String,
+    pub(crate) created: String,
     /// Who submitted it.
-    submitted_by: String,
-    from: Party,
-    to: Party,
-    reference: String,
-    amount: String,
-    currency: String,
-    rail: &'static str,
-    status: InstructionStatus,
-    can_cancel: bool,
+    pub(crate) submitted_by: String,
+    pub(crate) from: Party,
+    pub(crate) to: Party,
+    pub(crate) reference: String,
+    pub(crate) amount: String,
+    pub(crate) currency: String,
+    pub(crate) rail: &'static str,
+    pub(crate) status: InstructionStatus,
+    pub(crate) can_cancel: bool,
     /// Submitted: the bank's answer is recorded in the Settlement app.
-    awaiting_bank: bool,
+    pub(crate) awaiting_bank: bool,
     /// Admins: the settlement batch it went in, for a link to its page.
-    batch: Option<i64>,
+    pub(crate) batch: Option<i64>,
     /// Paid abroad: what it cost, at what rate ("for 100.84 USD at 148.7475").
-    fx_note: Option<String>,
+    pub(crate) fx_note: Option<String>,
     /// Failed: why, when the bank said.
-    failure_reason: Option<String>,
+    pub(crate) failure_reason: Option<String>,
 }
 
 impl Row {
@@ -314,14 +314,19 @@ fn list_url(filter: Option<InstructionStatus>) -> String {
 }
 
 /// Fetch this kind's instructions and render the list page.
-async fn list_page(
+/// What the list and its form show: the rows, and the From/To pickers' accounts.
+pub(crate) struct Loaded {
+    pub(crate) rows: Vec<Row>,
+    pub(crate) from_choices: Vec<Choice>,
+    pub(crate) to_choices: Vec<Choice>,
+}
+
+/// The list (one status, or all) and the pickers, for the page and the API.
+pub(crate) async fn load(
     pages: &'static InstructionPages,
     ctx: &AppContext,
     filter: Option<InstructionStatus>,
-    notice: Option<Notice>,
-    form: NewForm,
-    form_error: Option<String>,
-) -> Result<Response, PageError> {
+) -> Result<Loaded, PageError> {
     let (instructions, accounts) = tokio::join!(
         ctx.broker
             .list_instructions(Some(pages.collection), filter, LIST_LIMIT),
@@ -347,7 +352,25 @@ async fn list_page(
             })
             .collect()
     };
+    Ok(Loaded {
+        rows: instructions
+            .into_iter()
+            .map(|i| Row::new(i, &by_ref))
+            .collect(),
+        from_choices: choices(pages.from),
+        to_choices: choices(pages.to),
+    })
+}
 
+async fn list_page(
+    pages: &'static InstructionPages,
+    ctx: &AppContext,
+    filter: Option<InstructionStatus>,
+    notice: Option<Notice>,
+    form: NewForm,
+    form_error: Option<String>,
+) -> Result<Response, PageError> {
+    let loaded = load(pages, ctx, filter).await?;
     let status = if form_error.is_some() || notice.as_ref().is_some_and(|n| n.is_error) {
         StatusCode::BAD_REQUEST
     } else {
@@ -358,22 +381,18 @@ async fn list_page(
         pages,
         tabs: tabs(filter),
         filter,
-        rows: instructions
-            .into_iter()
-            .map(|i| Row::new(i, &by_ref))
-            .collect(),
+        rows: loaded.rows,
         limit: LIST_LIMIT,
         notice,
         form,
         form_error,
-        from_choices: choices(pages.from),
-        to_choices: choices(pages.to),
+        from_choices: loaded.from_choices,
+        to_choices: loaded.to_choices,
     })?;
     Ok((status, page).into_response())
 }
 
-/// An empty `?status=` (or none) means "all"; anything else must be a real status.
-fn parse_filter(raw: Option<&str>) -> Result<Option<InstructionStatus>, PageError> {
+pub(crate) fn parse_filter(raw: Option<&str>) -> Result<Option<InstructionStatus>, PageError> {
     match raw {
         None | Some("") => Ok(None),
         Some(s) => s.parse().map(Some).map_err(PageError::BadRequest),
@@ -412,12 +431,7 @@ async fn list(
         .filter(|k| pages.collection.holds(*k))
         .map_or_else(|| pages.noun.to_string(), |k| pages.kind_noun(k));
     let notice = match (q.created, q.changed, q.to.as_deref().map(str::parse)) {
-        (Some(id), _, _) if q.booked.is_some() => Some(Notice::info(format!(
-            "{made} #{id} completed: the money stays at this Bank, so it was booked at once."
-        ))),
-        (Some(id), _, _) => Some(Notice::info(format!(
-            "{made} #{id} created. It's sent to the bank in the next transaction file."
-        ))),
+        (Some(id), _, _) => Some(Notice::info(created_message(&made, id, q.booked.is_some()))),
         (_, Some(id), Some(Ok(status))) => {
             let status: InstructionStatus = status;
             Some(Notice::info(format!(
@@ -433,21 +447,21 @@ async fn list(
 // ---- POST /{slug} ----
 
 #[derive(Clone, Deserialize)]
-struct NewForm {
+pub(crate) struct NewForm {
     #[serde(default)]
-    amount: String,
+    pub(crate) amount: String,
     #[serde(default)]
-    currency: String,
+    pub(crate) currency: String,
     #[serde(default)]
-    debtor_account: String,
+    pub(crate) debtor_account: String,
     #[serde(default)]
-    creditor_account: String,
+    pub(crate) creditor_account: String,
     #[serde(default)]
-    reference: String,
+    pub(crate) reference: String,
     /// One per form shown, kept through a refusal or a quote, so the same form sent
     /// twice makes one instruction (see `IDEMPOTENCY_HEADER`).
     #[serde(default)]
-    idempotency_key: String,
+    pub(crate) idempotency_key: String,
 }
 
 impl Default for NewForm {
@@ -465,7 +479,7 @@ impl Default for NewForm {
 
 /// The form's key, or a fresh one if it came without a usable one (a page from before
 /// keys): that submit is then simply unprotected.
-fn key_or_new(key: &str) -> String {
+pub(crate) fn key_or_new(key: &str) -> String {
     if valid_idempotency_key(key.trim()) {
         key.trim().to_string()
     } else {
@@ -476,7 +490,7 @@ fn key_or_new(key: &str) -> String {
 impl NewForm {
     /// Turn the form into a validated instruction, using the same rules as the Broker.
     /// (`kind` is only for the checks: the collection the page sends it to decides.)
-    fn to_instruction(&self, kind: InstructionKind) -> Result<NewInstruction, String> {
+    pub(crate) fn to_instruction(&self, kind: InstructionKind) -> Result<NewInstruction, String> {
         let currency = self.currency.trim().to_ascii_uppercase();
         let amount_minor = money::parse_amount(&self.amount, &currency)?;
         NewInstruction {
@@ -492,11 +506,23 @@ impl NewForm {
     }
 }
 
-async fn create(
+/// What a new instruction's form led to (the page and the API answer each the same).
+#[allow(clippy::large_enum_variant)] // returned once per request, then matched
+pub(crate) enum Step {
+    /// Made: a domestic one, or one abroad at a confirmed quote.
+    Created(Instruction),
+    /// A payee abroad: the quote to confirm (with why a fresh one, after a stale one).
+    Quote(Quote, Option<String>),
+    /// Refused: why, for the form (shown again with what was typed).
+    Refused(String),
+}
+
+/// Create one from the form, or (a payee abroad) quote it first.
+pub(crate) async fn create_step(
     pages: &'static InstructionPages,
-    ctx: AppContext,
-    mut form: NewForm,
-) -> Result<Response, PageError> {
+    ctx: &AppContext,
+    form: &mut NewForm,
+) -> Result<Step, PageError> {
     form.idempotency_key = key_or_new(&form.idempotency_key);
     // A payee abroad: quote it first, and pay once it's confirmed.
     let accounts = ctx
@@ -508,13 +534,11 @@ async fn create(
     if let Some(payee) = find(&form.creditor_account).filter(|a| a.kind == AccountKind::ForeignBank)
     {
         let payer = find(&form.debtor_account);
-        return quote_step(pages, &ctx, &form, payer, payee).await;
+        return quote_for(pages, ctx, form, payer, payee).await;
     }
     let new = match form.to_instruction(pages.collection.kinds()[0]) {
         Ok(new) => new,
-        Err(msg) => {
-            return list_page(pages, &ctx, None, None, form, Some(capitalize(&msg))).await;
-        }
+        Err(msg) => return Ok(Step::Refused(capitalize(&msg))),
     };
     match ctx
         .broker
@@ -525,12 +549,32 @@ async fn create(
         )
         .await
     {
-        Ok(created) => Ok(Redirect::to(&created_url(pages, &created)).into_response()),
+        Ok(created) => Ok(Step::Created(created)),
         // Our checks passed but the Broker still refused: show its reason on the form.
-        Err(BrokerError::Rejected(msg)) => {
-            list_page(pages, &ctx, None, None, form, Some(capitalize(&msg))).await
-        }
+        Err(BrokerError::Rejected(msg)) => Ok(Step::Refused(capitalize(&msg))),
         Err(e) => Err(e.into()),
+    }
+}
+
+async fn create(
+    pages: &'static InstructionPages,
+    ctx: AppContext,
+    mut form: NewForm,
+) -> Result<Response, PageError> {
+    match create_step(pages, &ctx, &mut form).await? {
+        Step::Created(created) => Ok(Redirect::to(&created_url(pages, &created)).into_response()),
+        Step::Quote(quote, notice) => {
+            quote_page(
+                pages,
+                &ctx,
+                quote,
+                form.reference.trim(),
+                &form.idempotency_key,
+                notice.map(Notice::error),
+            )
+            .await
+        }
+        Step::Refused(msg) => list_page(pages, &ctx, None, None, form, Some(msg)).await,
     }
 }
 
@@ -546,37 +590,31 @@ struct QuotePage {
     from: String,
     to: String,
     send: String,
-    /// The Bank's fee, and what leaves the account with it.
     fee: String,
     total: String,
     receive: String,
     margin: String,
     rail: &'static str,
-    /// "wire", "Bacs", "SEPA".
     rail_short: &'static str,
     expires: String,
     reference: String,
-    /// Carried to the confirm form: the form's own key.
     idempotency_key: String,
 }
 
-/// Quote the form's payment to `payee` (abroad) and show it to confirm.
-async fn quote_step(
+/// Quote paying `payee` abroad from `payer`, in whichever of their currencies the form's
+/// amount is in.
+async fn quote_for(
     pages: &'static InstructionPages,
     ctx: &AppContext,
     form: &NewForm,
     payer: Option<&Account>,
     payee: &Account,
-) -> Result<Response, PageError> {
-    let refuse = |msg: String| async move {
-        list_page(pages, ctx, None, None, form.clone(), Some(msg)).await
-    };
+) -> Result<Step, PageError> {
     let Some(payer) = payer else {
-        return refuse(format!(
+        return Ok(Step::Refused(format!(
             "Choose the {} account.",
             pages.from_label.to_lowercase()
-        ))
-        .await;
+        )));
     };
     let currency = form.currency.trim().to_ascii_uppercase();
     let sending = if currency == payer.currency {
@@ -584,15 +622,14 @@ async fn quote_step(
     } else if currency == payee.currency {
         false
     } else {
-        return refuse(format!(
+        return Ok(Step::Refused(format!(
             "Give the amount in {} (what leaves {}) or in {} (what {} receives).",
             payer.currency, payer.account_ref, payee.currency, payee.name
-        ))
-        .await;
+        )));
     };
     let amount = match money::parse_amount(&form.amount, &currency) {
         Ok(a) => a,
-        Err(msg) => return refuse(capitalize(&msg)).await,
+        Err(msg) => return Ok(Step::Refused(capitalize(&msg))),
     };
     let new = NewQuote {
         debtor_account: payer.account_ref.clone(),
@@ -601,34 +638,31 @@ async fn quote_step(
         receive_amount_minor: (!sending).then_some(amount),
     };
     match ctx.broker.create_quote(&new).await {
-        Ok(quote) => {
-            quote_page(
-                pages,
-                ctx,
-                quote,
-                form.reference.trim(),
-                &form.idempotency_key,
-                None,
-            )
-            .await
-        }
-        Err(BrokerError::Rejected(msg)) => refuse(capitalize(&msg)).await,
+        Ok(quote) => Ok(Step::Quote(quote, None)),
+        Err(BrokerError::Rejected(msg)) => Ok(Step::Refused(capitalize(&msg))),
         Err(BrokerError::Unavailable(msg)) => {
             tracing::warn!("couldn't get a quote: {msg}");
-            refuse("Payments abroad aren't available right now: the exchange rate couldn't be fetched. Try again in a minute.".into()).await
+            Ok(Step::Refused("Payments abroad aren't available right now: the exchange rate couldn't be fetched. Try again in a minute.".into()))
         }
         Err(e) => Err(e.into()),
     }
 }
 
-async fn quote_page(
-    pages: &'static InstructionPages,
-    ctx: &AppContext,
-    quote: Quote,
-    reference: &str,
-    idempotency_key: &str,
-    notice: Option<Notice>,
-) -> Result<Response, PageError> {
+/// A quote, worded for a person (the page and the API show the same).
+pub(crate) struct QuoteWords {
+    pub(crate) from: String,
+    pub(crate) to: String,
+    pub(crate) send: String,
+    pub(crate) fee: String,
+    pub(crate) total: String,
+    pub(crate) receive: String,
+    pub(crate) margin: String,
+    pub(crate) rail: &'static str,
+    pub(crate) rail_short: &'static str,
+    pub(crate) expires: String,
+}
+
+pub(crate) async fn quote_words(ctx: &AppContext, quote: &Quote) -> QuoteWords {
     // Who's who, by name (the quote has only references); without them it still shows.
     let accounts = ctx
         .broker
@@ -649,10 +683,7 @@ async fn quote_page(
             })
             .unwrap_or_default()
     };
-    let page = render(QuotePage {
-        app: ctx.app,
-        pages,
-        notice,
+    QuoteWords {
         from: name(&quote.debtor_account),
         to: name(&quote.creditor_account),
         send: money::format_amount(quote.source_amount_minor, &quote.source_currency),
@@ -674,6 +705,32 @@ async fn quote_page(
             other => other.label(),
         },
         expires: quote.expires_at.format("%H:%M:%S").to_string(),
+    }
+}
+
+async fn quote_page(
+    pages: &'static InstructionPages,
+    ctx: &AppContext,
+    quote: Quote,
+    reference: &str,
+    idempotency_key: &str,
+    notice: Option<Notice>,
+) -> Result<Response, PageError> {
+    let w = quote_words(ctx, &quote).await;
+    let page = render(QuotePage {
+        app: ctx.app,
+        pages,
+        notice,
+        from: w.from,
+        to: w.to,
+        send: w.send,
+        fee: w.fee,
+        total: w.total,
+        receive: w.receive,
+        margin: w.margin,
+        rail: w.rail,
+        rail_short: w.rail_short,
+        expires: w.expires,
         reference: reference.to_string(),
         idempotency_key: idempotency_key.to_string(),
         quote,
@@ -682,23 +739,32 @@ async fn quote_page(
 }
 
 #[derive(Deserialize)]
-struct ConfirmForm {
-    quote_id: String,
-    amount_minor: String,
-    currency: String,
-    debtor_account: String,
-    creditor_account: String,
+pub(crate) struct ConfirmForm {
+    pub(crate) quote_id: String,
+    pub(crate) amount_minor: String,
+    pub(crate) currency: String,
+    pub(crate) debtor_account: String,
+    pub(crate) creditor_account: String,
     #[serde(default)]
-    reference: String,
+    pub(crate) reference: String,
     #[serde(default)]
-    idempotency_key: String,
+    pub(crate) idempotency_key: String,
 }
 
-async fn confirm(
+/// Pay abroad at the quote confirmed. A stale quote (run out, used, or not theirs) is a
+/// fresh one for the same amount received, to confirm again: the rate may have moved.
+/// Refused, the form comes back as it was ([`Confirmed::Refused`]).
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum Confirmed {
+    Step(Step),
+    Refused(NewForm, String),
+}
+
+pub(crate) async fn confirm_step(
     pages: &'static InstructionPages,
-    ctx: AppContext,
-    form: ConfirmForm,
-) -> Result<Response, PageError> {
+    ctx: &AppContext,
+    form: &ConfirmForm,
+) -> Result<Confirmed, PageError> {
     let amount_minor: i64 = form
         .amount_minor
         .trim()
@@ -716,14 +782,13 @@ async fn confirm(
     }
     .normalized()
     .map_err(|e| PageError::BadRequest(capitalize(&e)))?;
+    let refused = |msg: String| Confirmed::Refused(refused_form(&new, &key), capitalize(&msg));
     match ctx
         .broker
         .create_instruction(pages.collection, &NewTransaction::from(&new), &key)
         .await
     {
-        Ok(created) => Ok(Redirect::to(&created_url(pages, &created)).into_response()),
-        // The quote ran out, was used, or isn't theirs: offer a fresh one for the same
-        // amount received, to confirm again. The rate may have moved, so it's shown.
+        Ok(created) => Ok(Confirmed::Step(Step::Created(created))),
         Err(BrokerError::Rejected(msg)) if stale_quote(&msg) => {
             let again = NewQuote {
                 debtor_account: new.debtor_account.clone(),
@@ -732,24 +797,50 @@ async fn confirm(
                 receive_amount_minor: Some(new.amount_minor),
             };
             match ctx.broker.create_quote(&again).await {
-                Ok(quote) => {
-                    let notice = Notice::error(format!(
+                Ok(quote) => Ok(Confirmed::Step(Step::Quote(
+                    quote,
+                    Some(format!(
                         "{}. Here's a new quote: check it and confirm again.",
                         capitalize(msg.split(':').next().unwrap_or(&msg))
-                    ));
-                    quote_page(pages, &ctx, quote, &new.reference, &key, Some(notice)).await
-                }
-                Err(BrokerError::Rejected(m)) => refused(pages, &ctx, &new, &key, m).await,
+                    )),
+                ))),
+                Err(BrokerError::Rejected(m)) => Ok(refused(m)),
                 Err(e) => Err(e.into()),
             }
         }
-        Err(BrokerError::Rejected(msg)) => refused(pages, &ctx, &new, &key, msg).await,
+        Err(BrokerError::Rejected(msg)) => Ok(refused(msg)),
         Err(e) => Err(e.into()),
     }
 }
 
-/// Back to the list after a create, saying what was made: which kind (on a page of more
-/// than one) and whether it was booked at once.
+async fn confirm(
+    pages: &'static InstructionPages,
+    ctx: AppContext,
+    form: ConfirmForm,
+) -> Result<Response, PageError> {
+    match confirm_step(pages, &ctx, &form).await? {
+        Confirmed::Step(Step::Created(created)) => {
+            Ok(Redirect::to(&created_url(pages, &created)).into_response())
+        }
+        Confirmed::Step(Step::Quote(quote, notice)) => {
+            let key = key_or_new(&form.idempotency_key);
+            quote_page(
+                pages,
+                &ctx,
+                quote,
+                form.reference.trim(),
+                &key,
+                notice.map(Notice::error),
+            )
+            .await
+        }
+        Confirmed::Step(Step::Refused(msg)) => {
+            list_page(pages, &ctx, None, None, NewForm::default(), Some(msg)).await
+        }
+        Confirmed::Refused(form, msg) => list_page(pages, &ctx, None, None, form, Some(msg)).await,
+    }
+}
+
 fn created_url(pages: &InstructionPages, created: &Instruction) -> String {
     let mut url = format!("{}?created={}", crate::webapp::base(), created.id);
     if pages.mixed() {
@@ -761,28 +852,29 @@ fn created_url(pages: &InstructionPages, created: &Instruction) -> String {
     url
 }
 
-/// Whether the Broker turned the quote down for being out of date, used or someone else's.
+/// What to say once `made` #`id` is created (the list after a redirect, and the API).
+pub(crate) fn created_message(made: &str, id: i64, booked: bool) -> String {
+    if booked {
+        format!("{made} #{id} completed: the money stays at this Bank, so it was booked at once.")
+    } else {
+        format!("{made} #{id} created. It's sent to the bank in the next transaction file.")
+    }
+}
+
 fn stale_quote(msg: &str) -> bool {
     msg.contains("quote") && (msg.contains("get a new one") || msg.contains("get your own"))
 }
 
-/// Back to the form, filled in with what they were paying, and why it was refused.
-async fn refused(
-    pages: &'static InstructionPages,
-    ctx: &AppContext,
-    new: &NewInstruction,
-    idempotency_key: &str,
-    msg: String,
-) -> Result<Response, PageError> {
-    let form = NewForm {
+/// The form again after a refused confirm: what was being paid, to try again.
+fn refused_form(new: &NewInstruction, idempotency_key: &str) -> NewForm {
+    NewForm {
         amount: money::format_amount(new.amount_minor, &new.currency).replace(',', ""),
         currency: new.currency.clone(),
         debtor_account: new.debtor_account.clone(),
         creditor_account: new.creditor_account.clone(),
         reference: new.reference.clone(),
         idempotency_key: idempotency_key.to_string(),
-    };
-    list_page(pages, ctx, None, None, form, Some(capitalize(&msg))).await
+    }
 }
 
 // ---- POST /{slug}/{id}/status ----
@@ -790,9 +882,34 @@ async fn refused(
 #[derive(Deserialize)]
 struct StatusForm {
     status: String,
-    /// The list's current status tab, so we can return to it.
     #[serde(default)]
     filter: String,
+}
+
+/// Cancel instruction `id`: `Ok(None)` when it was, else why not.
+pub(crate) async fn cancel_step(
+    pages: &'static InstructionPages,
+    ctx: &AppContext,
+    id: i64,
+) -> Result<Option<String>, PageError> {
+    // Only this app's kinds: the Broker's path for them (`/v1/instructions/{id}/cancel`)
+    // answers 404 for a bill payment, so Funds Transfer can't change one.
+    match ctx.broker.cancel_instruction(pages.collection, id).await {
+        Ok(_) => Ok(None),
+        // E.g. it was cancelled elsewhere, or its file was written meanwhile: say why.
+        Err(BrokerError::Rejected(msg)) => {
+            let latest = ctx.broker.get_instruction(pages.collection, id).await?;
+            Ok(Some(if latest.status.is_final() {
+                format!(
+                    "{} #{id} is already {} and can't be changed.",
+                    pages.noun, latest.status
+                )
+            } else {
+                capitalize(&msg)
+            }))
+        }
+        Err(e) => Err(e.into()),
+    }
 }
 
 async fn change_status(
@@ -809,29 +926,22 @@ async fn change_status(
                 .into(),
         ));
     }
-
-    // Only this app's kinds: the Broker's path for them (`/v1/instructions/{id}/cancel`)
-    // answers 404 for a bill payment, so Funds Transfer can't change one.
-    match ctx.broker.cancel_instruction(pages.collection, id).await {
-        Ok(_) => {
+    match cancel_step(pages, &ctx, id).await? {
+        None => {
             let back = list_url(filter);
             let sep = if back.contains('?') { '&' } else { '?' };
             Ok(Redirect::to(&format!("{back}{sep}changed={id}&to={next}")).into_response())
         }
-        // E.g. it was cancelled elsewhere, or its file was written meanwhile: re-show the
-        // list with the reason.
-        Err(BrokerError::Rejected(msg)) => {
-            let latest = ctx.broker.get_instruction(pages.collection, id).await?;
-            let notice = if latest.status.is_final() {
-                Notice::error(format!(
-                    "{} #{id} is already {} and can't be changed.",
-                    pages.noun, latest.status
-                ))
-            } else {
-                Notice::error(capitalize(&msg))
-            };
-            list_page(pages, &ctx, filter, Some(notice), NewForm::default(), None).await
+        Some(why) => {
+            list_page(
+                pages,
+                &ctx,
+                filter,
+                Some(Notice::error(why)),
+                NewForm::default(),
+                None,
+            )
+            .await
         }
-        Err(e) => Err(e.into()),
     }
 }
