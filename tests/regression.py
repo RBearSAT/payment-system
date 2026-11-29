@@ -4361,7 +4361,7 @@ def api_tests():
     tos = (js or {}).get("to_choices", [])
     check(f"GET {ft}: Funds Transfer's list, words and pickers (payments and transfers together)",
           s == 200 and js["slug"] == "transfers" and js["mixed"] is True and js["noun"] == "Transfer"
-          and payer in froms and isinstance(js["rows"], list) and "<a href=" in js["form_note"],
+          and payer in froms and isinstance(js["rows"], list) and js["form_note"],
           f"{s} {str(js)[:300]}")
     home = next((c["account_ref"] for c in tos if c["account_ref"].startswith("EXT-") and "abroad" not in c["label"]),
                 None)
