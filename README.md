@@ -597,9 +597,22 @@ keeps it on the batch (`outbox`), and refuses a written or a release that names 
 (409). A second Settlement app with its own outbox (another replica, say) leaves the
 first one's batches alone, so recovery can stay on everywhere; apps sharing one outbox
 folder share its id, and see the same files. `RECOVER_STALE_MINUTES=0` turns recovery
-off. A batch claimed by an outbox that's gone for good stays claimed: nothing can tell
-whether its file was sent. (A batch claimed through the API without an `outbox` is
-finished by whoever claimed it, and never recovered.)
+off. A batch claimed by an outbox that's gone for good isn't recovered, since nothing
+here can tell whether its file was sent: an admin **finishes it by hand** on its batch
+page (`finish.rs`), once it's been claimed 10 minutes.
+
+| The batch | Abroad: the correspondent (`GET /files?prefix=`) | May be |
+|---|---|---|
+| ACH, checks | — | released or marked written, once the admin ticks that they checked whether the file was sent |
+| abroad | has one file for it | marked written, with that file and its id (its results are collected as usual) |
+| abroad | never got one | released |
+| abroad | has several, or can't be asked | nothing yet |
+
+A reason is required, and one `settlement.finish_by_hand` audit row records it. A batch
+marked written by hand has no SHA-256 (and, at home, maybe no file name): no one has
+them (`by_hand`). The Broker allows it only for a named admin, for the outbox the batch
+is still claimed by. (A batch claimed through the API without an `outbox` is finished
+by whoever claimed it, and never recovered.)
 
 The correspondent answers for each payment later. Every `CORRESPONDENT_POLL_SECONDS`
 (15) the app asks about each batch still waiting and records the results itself,

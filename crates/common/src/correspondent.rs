@@ -11,6 +11,7 @@
 //! | GET    | `/rates?base=USD`       | Mid-market rates ([`crate::fx::RateSheet`])       |
 //! | POST   | `/files`                | Upload a Bacs, SEPA or wire file ([`FileUpload`]); 201 [`FileAccepted`], or 400 if it's malformed |
 //! | GET    | `/files?name=…`         | The file it took under that name ([`FileAccepted`]), or 404 if it never got one |
+//! | GET    | `/files?prefix=…`       | Every file whose name starts so ([`FoundFiles`]; a batch's names start `{rail}-{batch:06}-`) |
 //! | GET    | `/files/{id}/results`   | How each payment in it went ([`FileResults`])     |
 //! | GET    | `/nostro`               | The Bank's balances there ([`NostroStatement`])   |
 
@@ -60,6 +61,24 @@ pub struct FileAccepted {
     /// The correspondent's id for it, to ask for its results.
     pub file_id: String,
     pub payments: usize,
+}
+
+/// `GET /files?prefix=…`: the files it took whose names start so.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FoundFiles {
+    pub files: Vec<FoundFile>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FoundFile {
+    pub file_name: String,
+    pub file_id: String,
+}
+
+/// How a batch's file names start, whenever they were written: so the correspondent can
+/// be asked about a batch whose file isn't in this outbox.
+pub fn batch_prefix(rail: Rail, batch_id: i64) -> String {
+    format!("{rail}-{batch_id:06}-")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -237,6 +256,16 @@ impl CorrespondentClient {
                 .map_err(|e| CorrespondentError::Unavailable(format!("unexpected answer: {e}"))),
             s => Err(CorrespondentError::Unavailable(format!("HTTP {s}"))),
         }
+    }
+
+    /// The files it took whose names start with `prefix` (see [`batch_prefix`]).
+    pub async fn find_prefix(&self, prefix: &str) -> Result<FoundFiles, CorrespondentError> {
+        self.send(
+            self.http
+                .get(format!("{}/files", self.base_url))
+                .query(&[("prefix", prefix)]),
+        )
+        .await
     }
 
     pub async fn results(&self, file_id: &str) -> Result<FileResults, CorrespondentError> {

@@ -18,6 +18,7 @@ mod certgen;
 mod client;
 mod correspondent;
 mod files;
+mod finish;
 mod outbox;
 mod pages;
 mod reconcile;

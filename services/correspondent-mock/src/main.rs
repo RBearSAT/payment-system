@@ -509,13 +509,37 @@ async fn upload(
 
 #[derive(Deserialize)]
 struct FindQuery {
-    name: String,
+    name: Option<String>,
+    /// Instead of `name`: every file whose name starts so.
+    prefix: Option<String>,
 }
 
 /// The file it took under that name, if any.
 async fn find(State(s): State<AppState>, Query(q): Query<FindQuery>) -> Response {
     let inner = s.inner.lock().expect("state lock");
-    match inner.by_name.get(&q.name) {
+    let name = match (q.name, q.prefix) {
+        (Some(name), None) => name,
+        (None, Some(prefix)) if !prefix.is_empty() => {
+            let mut files: Vec<_> = inner
+                .by_name
+                .iter()
+                .filter(|(n, _)| n.starts_with(&prefix))
+                .map(|(n, id)| common::correspondent::FoundFile {
+                    file_name: n.clone(),
+                    file_id: id.clone(),
+                })
+                .collect();
+            files.sort_by(|a, b| a.file_name.cmp(&b.file_name));
+            return Json(common::correspondent::FoundFiles { files }).into_response();
+        }
+        _ => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "give name or prefix (not empty), not both",
+            );
+        }
+    };
+    match inner.by_name.get(&name) {
         Some(id) => Json(FileAccepted {
             file_id: id.clone(),
             payments: inner.files[id].payments.len(),
