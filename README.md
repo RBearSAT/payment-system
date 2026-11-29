@@ -38,12 +38,12 @@ Broker**, the only thing that talks to the Postgres database:
 | `sealing` | `crates/sealing/` | Encrypts ("seals") account numbers to a public key and opens them with the private key. |
 | `frontend` | `frontend/` | **The React frontend** (Vite, TypeScript), served by nginx. It draws every user-facing page (see [The React frontend](#the-react-frontend)). |
 
-All of it is Rust (axum, sqlx, askama) in one Cargo workspace, except the React frontend
+All of it is Rust (axum, sqlx) in one Cargo workspace, except the React frontend
 (`frontend/`).
 
 ### The React frontend
 
-The pages have moved, one at a time, from server-rendered askama templates to a React
+Every page is drawn by a React
 app (`frontend/`: Vite, TypeScript, React Router, TanStack Query), served by its own
 nginx. The Bank stays the one router:
 
@@ -92,12 +92,15 @@ Bank's tests check each one in `[web] pages` is there):
 | Money | the overview (`/money`), Activity (`/money/activity`), External accounts (`/money/accounts`) |
 | Funds Transfer, Disbursements, Bill Payment | the instructions page (`/money/transfers`, `/money/disbursements`, `/money/bill-payments`), with the quote for a payee abroad |
 | Bill Payment | My bills (`/money/bill-payments/bills`), the biller directory (`/money/bill-payments/billers`) |
-| Identity | Your account (`/identity/account`) |
+| Settlement (admins) | the overview (`/money/settlement`), a batch (`/money/settlement/batches/{id}`) |
+| Identity | Your account (`/identity/account`), Users (`/identity/users`, admins) |
 | Every component | its Connectivity page |
 
-Still server-rendered: sign-in (for good), and the admin pages (Settlement, Identity's
-users). Those askama pages that React replaced stay in place for now, so taking a path off
-`[web] pages` gives the page back to its component.
+Only sign-in (for good) and the error pages are still drawn on the server: a few lines of
+escaped HTML in `crates/common/src/html.rs`, with the same stylesheet
+(`frontend/src/style.css`, which the Bank compiles in and serves at `/static/style.css`).
+The components have no pages of their own any more, so every page path must be in
+`[web] pages`.
 
 ```bash
 cd frontend
@@ -1064,8 +1067,6 @@ cargo audit                    # known vulnerabilities in dependencies (cargo in
 ```
 
 CI runs `cargo audit` on every change and every Monday, and fails on a vulnerability.
-`chrono` and `basic-toml` (via askama's templates) are flagged as unmaintained, with no
-replacement yet. That's a warning only, and nothing to fix today.
 
 The regression test needs Docker, cargo and Python 3.9+ (no packages). It builds the
 workspace, then starts a **throwaway** stack: its own Postgres container, every service,
@@ -1128,23 +1129,23 @@ outbox files for a look afterwards; `--no-build` skips the build. Postgres uses 
 | Change how files reach the correspondent or results come back | `services/settlement-app/src/correspondent.rs`; the API in `crates/common/src/correspondent.rs` |
 | Change the mock correspondent bank | `services/correspondent-mock/` (`files.rs` checks files, `rates.rs` the rates); deployed by `k8s/correspondent-mock.yaml` |
 | Change how batches are claimed | `services/broker/src/settlement.rs` (types: `crates/common/src/settlement.rs`) |
-| Change Account Management (the Bank's own accounts) | `services/account-app/src/pages.rs`, `services/account-app/templates/accounts.html` |
-| Change the External accounts page | `services/external-account-app/src/pages.rs`, `services/external-account-app/templates/` |
-| Change the My bills or Billers pages | `services/bill-payment-app/src/bills.rs`, `services/bill-payment-app/templates/` |
+| Change Account Management (the Bank's own accounts) | `services/account-app/src/` (`api.rs`, `pages.rs`), `frontend/src/pages/` |
+| Change the External accounts page | `services/external-account-app/src/` (`api.rs`, `pages.rs`), `frontend/src/pages/` |
+| Change the My bills or Billers pages | `services/bill-payment-app/src/` (`api.rs`, `bills.rs`), `frontend/src/pages/` |
 | Change a Bank home-page card | `k8s/bank/functions.toml` and `services/bank/functions.compose.toml` (cards show in the file's order) |
 | Change the Bank's routing number or card BIN, or how it numbers accounts | `crates/common/src/bank_identity.rs` (settings `BANK_ROUTING_NUMBER`, `BANK_CARD_BIN`) |
-| Change Money's overview | `services/money-app/src/hub.rs`, `services/money-app/templates/hub.html`; its numbers come from `services/broker/src/summary.rs` |
+| Change Money's overview | `services/money-app/src/hub.rs`, `frontend/src/pages/`; its numbers come from `services/broker/src/summary.rs` |
 | Change a type the Broker returns | `crates/common/src/broker.rs` (shared by the Broker and the apps) |
 | Call a new Broker endpoint from the apps | `crates/common/src/broker.rs` (`BrokerClient`) |
-| Change the shared layout, connectivity or error pages, or styles | `crates/common/templates/`, `crates/common/static/style.css` |
+| Change the shared layout, connectivity pages, or styles | `frontend/src/` (`Layout.tsx`, `style.css`); the server-drawn sign-in and error pages: `crates/common/src/html.rs` |
 | Change how amounts are typed or shown | `crates/common/src/money.rs` |
-| Change the payment / transfer / disbursement / bill payment pages (all at once) | `crates/common/src/instruction_pages.rs`, `crates/common/templates/instructions.html` |
+| Change the payment / transfer / disbursement / bill payment pages (all at once) | `crates/common/src/instruction_pages.rs` (rules and words), `instruction_api.rs`, `frontend/src/pages/` |
 | Change one app's wording (labels, placeholders) or which families its pickers offer | the `PAGES` settings in its `src/main.rs` |
-| Give an app pages of its own | add `src/pages.rs` + `templates/` and pass the routes to `webapp::run`. To extend the shared `base.html`, add an `askama.toml` with `[general] dirs = ["templates", "../../crates/common/templates"]` |
+| Give an app pages of its own | a JSON API in the app (`src/api.rs`, passed to `webapp::run_api`; types with `ts-rs`), a page in `frontend/src/pages/` routed in `App.tsx`, and its path in `[web] pages` in both functions files |
 | Add a function to the Bank, or move one | `k8s/bank/functions.toml` (and `services/bank/functions.compose.toml`); the component's `AppInfo.base` |
-| Change the Bank's routing, proxying or home page | `services/bank/src/` (`functions.rs`, `proxy.rs`, `pages.rs`), `services/bank/templates/` |
+| Change the Bank's routing, proxying or home page | `services/bank/src/` (`functions.rs`, `proxy.rs`, `pages.rs`), `frontend/src/pages/` |
 | Change how components check sessions | `crates/common/src/session.rs`, `require_session` in `crates/common/src/webapp.rs` |
-| Change sign-in, sessions or the account / users pages | `services/identity/src/` (`sessions.rs`, `web.rs`, `users.rs`), `services/identity/templates/` |
+| Change sign-in, sessions or the account / users pages | `services/identity/src/` (`sessions.rs`, `web.rs`, `api.rs`, `users.rs`), `frontend/src/pages/` |
 | Change Identity's database | add a new file in `services/identity/migrations/` |
 | Change the identity token | `crates/common/src/identity_token.rs` |
 | Change Kubernetes settings | `k8s/` |
@@ -1194,7 +1195,9 @@ Without the right one: 401 (none or unknown) or 403 (the other token).
 
 | Method | Path | What |
 |---|---|---|
-| GET | `/` | Home page: a card per function for your role, with its health and `summary.json` numbers |
+| GET | a path in `[web] pages` | The frontend's page shell (after the session check); `/` is the home page |
+| GET | `/api/shell`, `/api/home` | Who you are, and a card per function for your role, with its health and `summary.json` numbers |
+| GET | `/static/style.css` | The stylesheet, for sign-in and the error pages (open) |
 | any | everything else | Passed to the function with the longest matching `prefix`; 404 if none |
 | GET | `/health` | Process is up (open) |
 
@@ -1208,23 +1211,36 @@ Settings: `FUNCTIONS_FILE` (the list), `PUBLIC_URL` (where old hosts are sent),
 |---|---|---|---|
 | GET / POST | `/identity/sign-in` | anyone | The form; `?return=<path>` says where to go after. Sets `__Host-session` |
 | POST | `/identity/sign-out` | anyone | End this browser's session, clear the cookie |
-| GET | `/identity/account` | signed in | Who you are, your sessions, change your password |
-| POST | `/identity/account/password` | signed in | Change it; other sessions end, this browser gets a fresh one |
-| POST | `/identity/account/sessions/{id}/end` | signed in | End one of your other sessions |
-| POST | `/identity/account/sign-out-everywhere` | signed in | End all of yours |
-| GET / POST | `/identity/users` | admins | List; add someone |
-| POST | `/identity/users/{id}` | admins | `to=admin\|user\|disable\|enable` |
-| POST | `/identity/users/{id}/password` | admins | Set their password; their sessions end |
+| GET | `/identity/api/account` | signed in | Who you are, your sessions (the Your account page) |
+| POST | `/identity/api/account/password` | signed in | `{current_password, new_password, confirm_password}`: other sessions end, this browser gets a fresh one |
+| POST | `/identity/api/account/sessions/{id}/end` | signed in | End one of your other sessions |
+| POST | `/identity/api/account/sign-out-everywhere` | signed in | End all of yours |
+| GET / POST | `/identity/api/users` | admins | List; add someone (`{name, role, password, confirm_password}`) |
+| POST | `/identity/api/users/{id}` | admins | `{to}`: `admin`, `user`, `disable` or `enable` |
+| POST | `/identity/api/users/{id}/password` | admins | Set their password; their sessions end |
 | POST | `/internal/sessions/validate` | `SESSION_CHECK_TOKEN` | `{"session"}` → 200 `{user, role, expires_at, token}` or 401 (not routed by the Bank) |
 | GET | `/health`, `/health/db` | none | Process / database |
 
-Each component's paths below are under its own path on the Bank: `/` is the component's
-page itself.
+The components draw no pages: the frontend does (see [The React frontend](#the-react-frontend)).
+Each answers a JSON API under its own path on the Bank, at `{base}/api` (so Funds
+Transfer's list is `/money/transfers/api/transfers`). Every API path needs a session: without
+one it's a 401 `{"error": "sign_in"}`, not a redirect. A write must be JSON (415 otherwise)
+from the Bank's own pages (403 otherwise), and no answer is kept by the browser. A refusal
+is a 400 whose `message` says why, in the words the page shows.
+
+**Every component** (port 3000 in the container)
+
+| Method | Path | What |
+|---|---|---|
+| GET | `/api/app` | Its header: name, links, theme |
+| GET | `/api/connectivity` | Component → Broker → database, every hop (its Connectivity page) |
+| GET | `/status` | The same check as JSON (session) |
+| GET | `/health` | Process is up (open; at the root, not under the path) |
 
 **Funds Transfer** (`/money/transfers`), **Disbursements** (`/money/disbursements`) and
 **Bill Payment** (`/money/bill-payments`)
 
-Same pages; `{kind}` is `transfers`, `disbursements` or `bill-payments`. The pickers
+The same API; `{kind}` is `transfers`, `disbursements` or `bill-payments`. The pickers
 offer active deposit accounts: ACC- deposits and EXT- bank accounts for the first two;
 ACC- deposits to pay from, and bills and the Bank's credit cards to pay, for bill
 payments. Funds Transfer lists payments and transfers together, with each one's kind.
@@ -1233,30 +1249,33 @@ anything under them) to `/money/transfers` (308).
 
 | Method | Path | What |
 |---|---|---|
-| GET | `/` | List (`?status=pending` etc.) and the new-instruction form |
-| POST | `/{kind}` | Create one, then redirect to the list |
-| POST | `/{kind}/{id}/status` | Cancel a pending one, then redirect (bank results are recorded in the Settlement app) |
+| GET | `/api/{kind}?status=` | The list, the pickers and the page's words |
+| POST | `/api/{kind}` | Create one (`{amount, currency, debtor_account, creditor_account, reference, idempotency_key}`): created, or a quote to confirm for a payee abroad |
+| POST | `/api/{kind}/confirm` | Pay abroad at a quote (its fields) |
+| POST | `/api/{kind}/{id}/cancel` | Cancel a pending one (bank results are recorded in the Settlement app) |
 
-Bill Payment's other tabs:
+Bill Payment's My bills and Billers:
 
 | Method | Path | What |
 |---|---|---|
-| GET | `/bills` | My bills (admins: everyone's; `?status=` tabs) and adding one: `?q=` searches the directory, `?biller=` picks a biller, `?add=1` opens the form |
-| POST | `/bills` | Add a bill, then redirect |
-| POST | `/bills/{id}/status` | Freeze / unfreeze / close a bill, then redirect (admins) |
-| POST | `/bills/{id}/owner` | Give a bill to someone else (admins) |
-| GET | `/billers` | The directory: search it (`?q=`), and your own billers waiting for review; admins see all of it (`?status=`, `review` for the review list), with bank details masked |
-| POST | `/billers` | Add a biller (private; with bank details, admins: shared), then redirect |
-| POST | `/billers/{id}` | Correct a biller, add bank details, retire it (admins), then redirect |
-| POST | `/billers/{id}/clear` | Clear a private biller for electronic payment with its bank details (admins) |
-| POST | `/billers/{id}/merge` | Merge a private biller into shared biller `into` (admins) |
+| GET | `/api/bills?status=` | My bills (admins: everyone's, grouped by owner) |
+| POST | `/api/bills` | Add one (`{biller_id, nickname, customer_number, owner}`) |
+| POST | `/api/bills/{id}/status` | Freeze / unfreeze / close a bill (admins) |
+| POST | `/api/bills/{id}/owner` | Give a bill to someone else (admins) |
+| GET | `/api/billers?q=` | Search the directory, to add a bill |
+| GET | `/api/billers/{id}` | One biller |
+| GET | `/api/directory?q=&status=` | The Billers page: your billers waiting for review; admins all of it (`status=review` for the review list), bank details masked |
+| POST | `/api/billers` | Add a biller (private; with bank details, admins: shared) |
+| POST | `/api/billers/{id}` | Correct a biller, add bank details, retire it (admins) |
+| POST | `/api/billers/{id}/clear` | Clear a private biller for electronic payment with its bank details (admins) |
+| POST | `/api/billers/{id}/merge` | Merge a private biller into shared biller `into` (admins) |
 
 **Money** (`/money`)
 
 | Method | Path | What |
 |---|---|---|
-| GET | `/` | The overview |
-| GET | `/activity` | Recent changes, with who made them |
+| GET | `/api/overview` | The overview: a card per component, with its health and numbers |
+| GET | `/api/activity?actor=` | Recent changes, with who made them |
 | GET | `/summary.json` | The Bank's home-page numbers |
 
 Settings: `INSTRUCTIONS_URL` / `DISBURSEMENTS_URL` / `BILL_PAYMENTS_URL` /
@@ -1268,36 +1287,29 @@ Kubernetes.
 
 | Method | Path | What |
 |---|---|---|
-| GET | `/` | The Bank's own accounts (`?status=frozen` etc.) and the open-account form (`?new=deposit` / `credit_card`) |
-| POST | `/accounts` | Open a deposit or issue a credit card, then redirect to the list |
-| POST | `/accounts/{id}/status` | Freeze / unfreeze / close, then redirect |
+| GET | `/api/accounts?status=` | The Bank's own accounts (admins: everyone's, grouped by owner) |
+| POST | `/api/accounts` | Open a deposit or issue a credit card (`{kind, name, account_type, credit_limit, owner}`) |
+| GET | `/api/accounts/{id}` | One account's statement: its lines, each with the balance after |
+| POST | `/api/accounts/{id}/status` | Freeze / unfreeze / close (admins) |
+| POST | `/api/accounts/{id}/owner` | Give it to someone else (admins) |
+| POST | `/api/accounts/{id}/deposit`, `/charge` | `{amount, text}`: a cash deposit or a card charge (admins) |
 | GET | `/summary.json` | The Bank's home-page numbers (active and frozen accounts) |
 
 **External accounts** (`/money/accounts`)
 
 | Method | Path | What |
 |---|---|---|
-| GET | `/` | Outside accounts (`?status=` tabs) and the open-account form (`?new=us_bank` / `uk_bank` / `eu_bank` / `other_bank`; `card` goes to Bill Payment) |
-| POST | `/accounts` | Open one, then redirect to the list |
-| POST | `/accounts/{id}/status` | Freeze / unfreeze / close, then redirect |
+| GET | `/api/accounts?status=` | Outside accounts, masked (admins: everyone's, grouped by owner) |
+| POST | `/api/accounts` | Open one (`us_bank`, `uk_bank`, `eu_bank` or `other_bank`; cards are bills, in Bill Payment) |
+| POST | `/api/accounts/{id}/status` | Freeze / unfreeze / close (admins) |
+| POST | `/api/accounts/{id}/owner` | Give it to someone else (admins) |
 | any | `/bills…`, `/billers…` | Moved to Bill Payment: 308 to the same path there |
 
-**Settlement** (`/money/settlement`)
+**Settlement** (`/money/settlement`; admins only, 403 otherwise)
 
 | Method | Path | What |
 |---|---|---|
-| GET | `/` | Pending per rail, write buttons, instructions awaiting the bank, and the latest batches |
-| POST | `/files` | `rail=ach` etc.: write that rail's file, then redirect |
-| POST | `/results/{id}` | `status=completed` or `failed`: record the bank's answer, then redirect (to the batch page, with `batch=`) |
-| GET | `/batches/{id}` | One batch: rail, status, file name and SHA-256, totals, and every entry (parties masked, from the Bank's records, never the file), with Complete / Fail for each check or ACH entry awaiting the bank |
-
-**Every component** (port 3000 in the container). Every page above needs a session, and
-every `POST` must come from the Bank's own pages; `/health` and the stylesheet are the
-only open paths:
-
-| Method | Path | What |
-|---|---|---|
-| GET | `/connectivity` | Connectivity page (session) |
-| GET | `/status` | The same check as JSON (session) |
-| GET | `/health` | Process is up (open; at the root, not under the path) |
-| GET | `/static/style.css` | Stylesheet, compiled into the binary (open) |
+| GET | `/api/overview` | Pending per rail, instructions awaiting the bank, the latest batches, and the nostro check |
+| POST | `/api/files` | `{rail}`: write that rail's file |
+| POST | `/api/results/{id}` | `{status}`: `completed` or `failed`, the bank's answer for a check or ACH entry |
+| GET | `/api/batches/{id}` | One batch: rail, status, file name and SHA-256, totals, and every entry (parties masked, from the Bank's records, never the file) |
