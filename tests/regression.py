@@ -3292,7 +3292,7 @@ def access_tests(R):
     e = next((x for x in (js or {}).get("entries", []) if x["id"] == str(a2["id"])), {})
     check("the batch: its entry masked, awaiting, with Complete / Fail allowed",
           s == 200 and js["can_record"] is True and js["abroad"] is False and e.get("awaiting") is True
-          and e.get("status") == "submitted" and "444" in e.get("amount", ""), f"{s} {js}")
+          and e.get("status") == "submitted" and e.get("amount") == "4.44" and "XXX" in e.get("from", ""), f"{s} {js}")
     s, js, _, _ = req(P["settlement"], "GET", "/api/batches/999999")
     check("... no such batch: 404 not_found", s == 404 and js["error"] == "not_found", f"{s} {js}")
     s, js, _, _ = req(P["settlement"], "POST", f"/api/results/{a2['id']}", body={"status": "cancelled"})
