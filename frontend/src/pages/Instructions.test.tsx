@@ -31,6 +31,7 @@ const row: InstructionRow = {
   currency: "USD",
   rail: "Book",
   status: "pending",
+  payment_date: "Tue 1 Dec 2026",
   can_cancel: true,
   awaiting_bank: false,
   batch: null,
@@ -51,8 +52,14 @@ const list: Instructions = {
   filter: null,
   rows: [row],
   limit: 50,
-  from_choices: [{ account_ref: "ACC-00000012", label: "Bob checking · XXXXXX0007" }],
-  to_choices: [{ account_ref: "EXT-00000020", label: "Anna · IBAN XXXX1234 · abroad: 25.00 USD fee" }],
+  from_choices: [{ account_ref: "ACC-00000012", label: "Bob checking · XXXXXX0007", by_check: false }],
+  to_choices: [
+    { account_ref: "EXT-00000020", label: "Anna · IBAN XXXX1234 · abroad: 25.00 USD fee", by_check: false },
+    { account_ref: "BIL-00000030", label: "Water Co · paid by check", by_check: true },
+  ],
+  earliest: "2026-12-01",
+  earliest_check: "2026-12-07",
+  latest: "2027-12-01",
 };
 
 const quote: FxQuote = {
@@ -62,6 +69,7 @@ const quote: FxQuote = {
   debtor_account: "ACC-00000012",
   creditor_account: "EXT-00000020",
   reference: "gift",
+  payment_date: "2026-12-01",
   idempotency_key: "k".repeat(32),
   from: "Bob checking",
   to: "Anna",
@@ -137,9 +145,48 @@ test("abroad: the quote, then confirming it with the same key", async () => {
   fireEvent.click(screen.getByRole("button", { name: "Confirm and pay" }));
   expect(await screen.findByText("Payment #8 created. It's sent…")).toBeTruthy();
   const [made, confirmed] = calls.filter((c) => c.method === "POST");
-  expect(made.body).toMatchObject({ amount: "100", currency: "USD", creditor_account: "EXT-00000020" });
+  expect(made.body).toMatchObject({
+    amount: "100",
+    currency: "USD",
+    creditor_account: "EXT-00000020",
+    payment_date: "2026-12-01",
+  });
   expect(made.body!.idempotency_key).toMatch(/^[\w-]{16,64}$/);
-  expect(confirmed.body).toMatchObject({ quote_id: "q-1", amount_minor: "9200", currency: "EUR" });
+  expect(confirmed.body).toMatchObject({ quote_id: "q-1", amount_minor: "9200", currency: "EUR", payment_date: "2026-12-01" });
+});
+
+test("the payment date: the earliest by default, later by check, typed or picked on a weekday", async () => {
+  const calls = show("/money/transfers", (c) =>
+    c.method === "POST" ? Response.json({ step: "created", message: "Payment #9 scheduled.", id: "9" }) : undefined,
+  );
+  await screen.findByText("Bob · Savings deposit XXXXXX0008");
+  expect(screen.getByRole("cell", { name: "Tue 1 Dec 2026" })).toBeTruthy();
+  const date = screen.getByLabelText(/^Payment date/) as HTMLInputElement;
+  expect(date.value).toBe("2026-12-01");
+  // A biller paid by check: 5 weekdays out at the earliest.
+  fireEvent.change(screen.getByLabelText(/^To/), { target: { value: "BIL-00000030" } });
+  expect((screen.getByLabelText(/^Payment date/) as HTMLInputElement).value).toBe("2026-12-07");
+  // Typed, US style.
+  fireEvent.change(screen.getByLabelText(/^Payment date/), { target: { value: "12/9/2026" } });
+  expect(screen.queryByText(/pick a Monday/)).toBeNull();
+  // The calendar: a weekend can't be picked, a weekday can.
+  fireEvent.click(screen.getByRole("button", { name: "Choose a date" }));
+  expect((screen.getByRole("button", { name: "2026-12-12" }) as HTMLButtonElement).disabled).toBe(true);
+  expect((screen.getByRole("button", { name: "2026-12-04" }) as HTMLButtonElement).disabled).toBe(true);
+  fireEvent.click(screen.getByRole("button", { name: "2026-12-10" }));
+  expect((screen.getByLabelText(/^Payment date/) as HTMLInputElement).value).toBe("2026-12-10");
+  fireEvent.change(screen.getByLabelText("Amount"), { target: { value: "5" } });
+  fireEvent.change(screen.getByLabelText(/^From/), { target: { value: "ACC-00000012" } });
+  fireEvent.click(screen.getByRole("button", { name: "Create transfer" }));
+  expect(await screen.findByText("Payment #9 scheduled.")).toBeTruthy();
+  expect(calls.find((c) => c.method === "POST")!.body).toMatchObject({ payment_date: "2026-12-10" });
+});
+
+test("a weekend typed in is flagged", async () => {
+  show("/money/transfers");
+  await screen.findByText("Bob · Savings deposit XXXXXX0008");
+  fireEvent.change(screen.getByLabelText(/^Payment date/), { target: { value: "2026-12-05" } });
+  expect(screen.getByText(/pick a Monday to Friday/)).toBeTruthy();
 });
 
 test("a refusal: the form stays open with what was typed, and why", async () => {

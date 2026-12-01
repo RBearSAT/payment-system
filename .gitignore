@@ -14,3 +14,6 @@ __pycache__/
 
 # Reports from scripts/scan-images.sh
 trivy-reports/
+
+# tsc output: the frontend is built by vite (tsc only typechecks)
+frontend/src/**/*.js

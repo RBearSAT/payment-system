@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::{
+    dates,
     fx::Quote,
     instruction_pages::{
         self as ip, ConfirmForm, Confirmed, InstructionPages, LIST_LIMIT, NewForm, Step,
@@ -73,6 +74,12 @@ pub struct Instructions {
     pub limit: i32,
     pub from_choices: Vec<AccountChoice>,
     pub to_choices: Vec<AccountChoice>,
+    /// The payment date picker's bounds ("2026-12-01"): the earliest for a payment made
+    /// now (the next weekday), the earliest by check (5 weekdays), and the latest (a
+    /// year). Weekdays only (see `dates`).
+    pub earliest: String,
+    pub earliest_check: String,
+    pub latest: String,
 }
 
 #[derive(Debug, Serialize, TS)]
@@ -81,6 +88,8 @@ pub struct AccountChoice {
     pub account_ref: String,
     /// Masked: "Bob checking · XXXXXX0007", and a fee for one abroad.
     pub label: String,
+    /// Paid by check: dated `earliest_check` at the earliest.
+    pub by_check: bool,
 }
 
 #[derive(Debug, Serialize, TS)]
@@ -106,6 +115,8 @@ pub struct InstructionRow {
     pub currency: String,
     pub rail: String,
     pub status: String,
+    /// "Tue 1 Dec 2026": the day it should arrive.
+    pub payment_date: String,
     pub can_cancel: bool,
     /// Its file has gone to the bank: the answer is recorded in the Settlement app.
     pub awaiting_bank: bool,
@@ -134,6 +145,7 @@ impl From<ip::Row> for InstructionRow {
             currency: r.currency,
             rail: r.rail.into(),
             status: r.status.to_string(),
+            payment_date: r.payment_date,
             can_cancel: r.can_cancel,
             awaiting_bank: r.awaiting_bank,
             batch: r.batch.map(|b| b.to_string()),
@@ -170,6 +182,8 @@ pub struct FxQuote {
     pub debtor_account: String,
     pub creditor_account: String,
     pub reference: String,
+    /// "2026-12-07", or empty for the earliest.
+    pub payment_date: String,
     pub idempotency_key: String,
     // Shown.
     pub from: String,
@@ -202,12 +216,14 @@ async fn list(
     q: ListQuery,
 ) -> Result<Json<Instructions>, ApiError> {
     let filter = ip::parse_filter(q.status.as_deref())?;
+    let today = dates::today();
     let loaded = ip::load(pages, &ctx, filter).await?;
     let choices = |c: Vec<ip::Choice>| {
         c.into_iter()
             .map(|c| AccountChoice {
                 account_ref: c.account_ref,
                 label: c.label,
+                by_check: c.by_check,
             })
             .collect()
     };
@@ -229,6 +245,9 @@ async fn list(
         limit: LIST_LIMIT as i32,
         from_choices: choices(loaded.from_choices),
         to_choices: choices(loaded.to_choices),
+        earliest: dates::earliest(false, today).to_string(),
+        earliest_check: dates::earliest(true, today).to_string(),
+        latest: dates::latest(today).to_string(),
     }))
 }
 
@@ -253,6 +272,7 @@ async fn quoted(
     quote: Quote,
     notice: Option<String>,
     reference: &str,
+    payment_date: &str,
     idempotency_key: &str,
 ) -> InstructionStep {
     let w = ip::quote_words(ctx, &quote).await;
@@ -264,6 +284,7 @@ async fn quoted(
             debtor_account: quote.debtor_account,
             creditor_account: quote.creditor_account,
             reference: reference.trim().to_string(),
+            payment_date: payment_date.trim().to_string(),
             idempotency_key: idempotency_key.to_string(),
             from: w.from,
             to: w.to,
@@ -289,12 +310,13 @@ async fn answer(
     ctx: &AppContext,
     step: Step,
     reference: &str,
+    payment_date: &str,
     idempotency_key: &str,
 ) -> Result<Json<InstructionStep>, ApiError> {
     match step {
         Step::Created(i) => Ok(Json(created(pages, &i))),
         Step::Quote(q, notice) => Ok(Json(
-            quoted(ctx, q, notice, reference, idempotency_key).await,
+            quoted(ctx, q, notice, reference, payment_date, idempotency_key).await,
         )),
         Step::Refused(msg) => Err(refused(msg)),
     }
@@ -306,7 +328,15 @@ async fn create(
     mut form: NewForm,
 ) -> Result<Json<InstructionStep>, ApiError> {
     let step = ip::create_step(pages, &ctx, &mut form).await?;
-    answer(pages, &ctx, step, &form.reference, &form.idempotency_key).await
+    answer(
+        pages,
+        &ctx,
+        step,
+        &form.reference,
+        &form.payment_date,
+        &form.idempotency_key,
+    )
+    .await
 }
 
 async fn confirm(
@@ -318,7 +348,7 @@ async fn confirm(
         // A fresh quote keeps the key: it's still the same payment being confirmed.
         Confirmed::Step(step) => {
             let key = ip::key_or_new(&form.idempotency_key);
-            answer(pages, &ctx, step, &form.reference, &key).await
+            answer(pages, &ctx, step, &form.reference, &form.payment_date, &key).await
         }
         Confirmed::Refused(msg) => Err(refused(msg)),
     }

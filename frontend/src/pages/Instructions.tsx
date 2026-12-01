@@ -12,6 +12,7 @@ import type { FxQuote } from "../api/generated/FxQuote";
 import type { InstructionRow } from "../api/generated/InstructionRow";
 import type { InstructionStep } from "../api/generated/InstructionStep";
 import type { Instructions as Data } from "../api/generated/Instructions";
+import { DateField } from "../DateField";
 import { ErrorCard, Layout } from "../Layout";
 
 /** Each app's page, by its base: which instructions its API path names. */
@@ -30,6 +31,8 @@ type Form = {
   debtor_account: string;
   creditor_account: string;
   reference: string;
+  /** "2026-12-07"; empty until the page knows the earliest, then that. */
+  payment_date: string;
   idempotency_key: string;
 };
 
@@ -45,6 +48,7 @@ const blank = (): Form => ({
   debtor_account: "",
   creditor_account: "",
   reference: "",
+  payment_date: "",
   idempotency_key: newKey(),
 });
 
@@ -87,7 +91,10 @@ export function Instructions() {
       setProblem(said(e));
     },
   };
-  const create = useMutation({ mutationFn: () => api.post<InstructionStep>(api_path, form), ...answered });
+  const create = useMutation({
+    mutationFn: (body: Form) => api.post<InstructionStep>(api_path, body),
+    ...answered,
+  });
   const confirm = useMutation({
     mutationFn: (q: FxQuote) =>
       api.post<InstructionStep>(`${api_path}/confirm`, {
@@ -97,6 +104,7 @@ export function Instructions() {
         debtor_account: q.debtor_account,
         creditor_account: q.creditor_account,
         reference: q.reference,
+        payment_date: q.payment_date,
         idempotency_key: q.idempotency_key,
       }),
     ...answered,
@@ -132,9 +140,9 @@ export function Instructions() {
             setForm={setForm}
             problem={problem}
             busy={create.isPending}
-            onSubmit={() => {
+            onSubmit={(date) => {
               setNotice(null);
-              create.mutate();
+              create.mutate({ ...form, payment_date: date });
             }}
           />
           <nav className="tabs" aria-label="Filter by status">
@@ -170,16 +178,21 @@ function NewInstruction({
   setForm: (f: (old: Form) => Form) => void;
   problem: string | null;
   busy: boolean;
-  onSubmit: () => void;
+  onSubmit: (paymentDate: string) => void;
 }) {
   const [open, setOpen] = useState(false);
   const field = (name: keyof Form) => (e: { target: { value: string } }) =>
     setForm((f) => ({ ...f, [name]: e.target.value }));
+  // What's sent is the date shown: the earliest, until one is picked.
   const submit = (e: FormEvent) => {
     e.preventDefault();
-    onSubmit();
+    onSubmit(date);
   };
   const noun = data.noun.toLowerCase();
+  // A check is mailed 5 weekdays ahead: paying a biller by check moves the earliest on.
+  const byCheck = data.to_choices.some((c) => c.account_ref === form.creditor_account && c.by_check);
+  const min = byCheck ? data.earliest_check : data.earliest;
+  const date = form.payment_date && form.payment_date >= min ? form.payment_date : min;
   return (
     <details
       className="card new-form"
@@ -236,6 +249,16 @@ function NewInstruction({
             ))}
           </select>
         </label>
+        <div className="wide">
+          <DateField
+            label="Payment date"
+            hint={byCheck ? "mailed as a check 5 weekdays ahead" : "weekdays, from the next one"}
+            value={date}
+            min={min}
+            max={data.latest}
+            onChange={(d) => setForm((f) => ({ ...f, payment_date: d }))}
+          />
+        </div>
         <label className="wide">
           Reference <span className="hint">optional</span>
           <input
@@ -311,6 +334,7 @@ function Rows({
               <th>Created (UTC)</th>
               <th>From → To</th>
               <th>Reference</th>
+              <th>Pay date</th>
               <th>Rail</th>
               <th className="num">Amount</th>
               <th>Status</th>
@@ -368,6 +392,7 @@ function Row({
         </div>
       </td>
       <td>{p.reference}</td>
+      <td className="nowrap">{p.payment_date}</td>
       <td className="nowrap">
         {p.rail}
         {p.batch && (
@@ -450,13 +475,15 @@ function QuoteCard({
           <dd>
             <strong>{q.receive}</strong> {q.target_currency}
           </dd>
-          <dt>Rate</dt>
+          <dt>Rate today</dt>
           <dd>
             1 {q.source_currency} = {q.rate} {q.target_currency}{" "}
             <span className="muted">
               (mid-market {q.mid_rate}, less the Bank's {q.margin})
             </span>
           </dd>
+          <dt>Payment date</dt>
+          <dd>{q.payment_date || "the next weekday"}</dd>
           <dt>Goes by</dt>
           <dd>{q.rail}</dd>
           {q.reference && (
@@ -467,8 +494,10 @@ function QuoteCard({
           )}
         </dl>
         <p>
-          This rate holds until <strong>{q.expires} UTC</strong> (two minutes from the quote). After that, you'll be
-          offered a new one.
+          <strong>This is an estimate.</strong> The rate is fixed when the payment is sent, the weekday before its
+          date: they receive exactly {q.receive} {q.target_currency}, and the dollars it costs may differ a little
+          (the fee doesn't). Confirm by <strong>{q.expires} UTC</strong> (two minutes from the quote); after that,
+          you'll be offered a new one.
         </p>
         <div className="inline-form">
           <button onClick={onConfirm} disabled={busy}>

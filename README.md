@@ -270,7 +270,11 @@ weekdays count: there's no holiday list (`common::dates`).
 | check | 5 weekdays from today | 5 weekdays before its date (mailed) |
 
 A date on a weekend, too early, or more than a year away is refused (400, saying the
-earliest). Each instruction shows its `payment_date` and `sends_on` (when its window
+earliest). **On the pages** the form has a **Payment date**: type it (2026-12-07 or
+12/07/2026) or pick it from a calendar that offers only the weekdays allowed
+(`frontend/src/DateField.tsx`). It starts at the earliest, and moves to 5 weekdays out
+when the payee is a biller paid by check. The lists show each one's pay date, and a
+quote abroad says it's an estimate (its rate is fixed when it's sent). Each instruction shows its `payment_date` and `sends_on` (when its window
 opens). Until then nothing is held and nothing is checked; from then on it's being sent:
 
 - **In a file:** the Settlement app's claim takes only instructions whose window has

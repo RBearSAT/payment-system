@@ -5328,6 +5328,32 @@ def api_tests():
     check("... cancelled", s == 200 and js["message"] == f"Transfer #{made} is now cancelled.", f"{s} {js}")
     s, js, _, _ = req(b, "POST", f"{ft}/{made}/cancel", body={})
     check("... again: a 400, already cancelled", s == 400 and "already cancelled" in js["message"], f"{s} {js}")
+    # The payment date: the picker's bounds, a date chosen, and the list shows it.
+    s, js, _, _ = req(b, "GET", ft)
+    today = eastern_today()
+    check("... the date picker's bounds: the next weekday, 5 weekdays by check, a year on",
+          s == 200 and js["earliest"] == str(add_weekdays(today, 1))
+          and js["earliest_check"] == str(add_weekdays(today, 5))
+          and js["latest"] == str(today + datetime.timedelta(days=366)), f"{s} {str(js)[-200:]}")
+    later = add_weekdays(today, 7)
+    s, js, _, _ = req(b, "POST", ft, body={**new(home, "1.50"), "payment_date": str(later)})
+    dated = (js or {}).get("id")
+    check("... a payment date chosen: kept", s == 200 and dated
+          and broker("GET", f"/v1/transactions/{dated}", user="alice")[1].get("payment_date") == str(later), f"{s} {js}")
+    rows = req(b, "GET", ft + "?status=pending")[1]["rows"]
+    check("... and the list shows it", any(r["id"] == dated and r["payment_date"] == later.strftime("%a %-d %b %Y")
+                                           for r in rows), str([r for r in rows if r["id"] == dated])[:200])
+    s, js, _, _ = req(b, "POST", ft, body={**new(home, "1.50"), "payment_date": "next week"})
+    check("... one that isn't a date: a 400 that says why", s == 400 and "isn't a date" in js["message"], f"{s} {js}")
+    if dated:
+        req(b, "POST", f"{ft}/{dated}/cancel", body={})
+    s, js, _, _ = req(b, "GET", "/money/bill-payments/api/bill-payments")
+    checks = [c for c in (js or {}).get("to_choices", []) if c["by_check"]]
+    check("... Bill Payment marks the billers paid by check (later dates)",
+          s == 200 and checks and all(c["account_ref"].startswith("BIL-") for c in checks), f"{s} {checks}")
+    s, js, _, _ = req(b, "POST", ft, body={**new(abroad, "10.00"), "payment_date": str(later)})
+    check("... abroad: the quote carries the date to confirm", s == 200 and js["step"] == "quote"
+          and js["quote"]["payment_date"] == str(later), f"{s} {str(js)[:200]}")
     s, js, _, _ = req(b, "POST", ft, body=new(abroad, "10.00"))
     q = (js or {}).get("quote") or {}
     check("... 10.00 abroad: a quote to confirm, with the fee and the total",
