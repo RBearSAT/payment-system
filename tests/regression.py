@@ -5339,7 +5339,7 @@ def api_tests():
     s, js, _, _ = req(b, "POST", ft, body={**new(home, "1.50"), "payment_date": str(later)})
     dated = (js or {}).get("id")
     check("... a payment date chosen: kept", s == 200 and dated
-          and broker("GET", f"/v1/transactions/{dated}")[1]["payment_date"] == str(later), f"{s} {js}")
+          and broker("GET", f"/v1/transactions/{dated}", user="alice")[1].get("payment_date") == str(later), f"{s} {js}")
     rows = req(b, "GET", ft + "?status=pending")[1]["rows"]
     check("... and the list shows it", any(r["id"] == dated and r["payment_date"] == later.strftime("%a %-d %b %Y")
                                            for r in rows), str([r for r in rows if r["id"] == dated])[:200])
