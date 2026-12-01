@@ -92,6 +92,8 @@ async fn main() -> anyhow::Result<()> {
             out.flush()?;
             return Ok(());
         }
+        // A fingerprint key lost for good: every fingerprint made again (see rotate.rs).
+        Some("recover-fingerprints") => return recover_fingerprints().await,
         _ => {}
     }
     // Before the outbox sweep below, so the files it deletes are logged.
@@ -278,6 +280,40 @@ async fn rotate_until_done(s: Arc<Settlement>) {
             }
         }
     }
+}
+
+/// `settlement-app recover-fingerprints`: with the Broker started with
+/// `FINGERPRINT_KEY_LOST`, every fingerprint is made again with `FINGERPRINT_KEY` (the
+/// Broker's) from the sealed numbers. Uses this app's own settings (`SEAL_PRIVATE_KEY`,
+/// `SETTLEMENT_TOKEN`, `BROKER_URL`), so it's run where the app runs.
+async fn recover_fingerprints() -> anyhow::Result<()> {
+    let key = env::var("FINGERPRINT_KEY")
+        .map(Zeroizing::new)
+        .ok()
+        .filter(|k| !k.trim().is_empty())
+        .ok_or_else(|| {
+            anyhow::anyhow!("recover-fingerprints needs FINGERPRINT_KEY: the Broker's own")
+        })?;
+    let fingerprints = sealing::Fingerprinter::from_base64(&key)?;
+    let token = env::var("SETTLEMENT_TOKEN")
+        .map(Zeroizing::new)
+        .map_err(|_| anyhow::anyhow!("SETTLEMENT_TOKEN must be set"))?;
+    let broker_url = env::var("BROKER_URL").unwrap_or_else(|_| "http://localhost:8080".into());
+    let client = SettlementClient::new(
+        &broker_url,
+        Zeroizing::new(token.trim().to_string()),
+        "recover-fingerprints".into(),
+    )?;
+    let done = rotate::recover_all(&client, &load_opening_key()?, &fingerprints)
+        .await
+        .map_err(|e| anyhow::anyhow!(e))?;
+    println!(
+        "{} fingerprints made again with key {} (key {} was lost); {} numbers sealed again.\n\
+         Now remove FINGERPRINT_KEY_LOST from the Broker's settings (and FINGERPRINT_KEY from \
+         this app's, if it isn't rotating) and restart it.",
+        done.fingerprinted, done.key, done.lost, done.resealed
+    );
+    Ok(())
 }
 
 /// `SEAL_PRIVATE_KEY`, also holding the retired keys in `SEAL_PRIVATE_KEY_OLD` (one, or

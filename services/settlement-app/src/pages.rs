@@ -318,6 +318,14 @@ async fn rotation_notice(s: &Settlement, broker_seal_key: &str) -> Option<String
         Ok(list) => list,
         Err(e) => return retired.then(|| format!("Key rotation: can't ask the Broker ({e}).")),
     };
+    if list.recover {
+        return Some(format!(
+            "Fingerprint key {} is lost: no account can be added until an admin runs \
+             `settlement-app recover-fingerprints` with the Broker's FINGERPRINT_KEY \
+             (README: Recovering a lost fingerprint key).",
+            list.fingerprint_active
+        ));
+    }
     let moving = list.fingerprints_move();
     if list.items.is_empty() && !moving {
         return retired.then(|| {

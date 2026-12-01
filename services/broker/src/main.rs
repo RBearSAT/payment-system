@@ -53,6 +53,9 @@ use zeroize::Zeroizing;
 pub struct Keys {
     pub sealing: SealingKey,
     pub fingerprints: Fingerprinter,
+    /// `FINGERPRINT_KEY_LOST`: the id of a fingerprint key lost for good, which the stored
+    /// fingerprints use until they're recovered (see fingerprint_key.rs).
+    pub fingerprint_lost: Option<String>,
     /// Binds what files are made from (see bindings.rs), with `BINDING_KEY_OLD` during a
     /// change of key.
     pub binder: sealing::Binder,
@@ -93,6 +96,10 @@ impl Keys {
             sealing: SealingKey::from_base64(&var("SEAL_PUBLIC_KEY")?)?,
             fingerprints: Fingerprinter::from_base64(&var("FINGERPRINT_KEY")?)?
                 .with_retired(retired_fingerprint_keys()?),
+            fingerprint_lost: env::var("FINGERPRINT_KEY_LOST")
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty()),
             binder: sealing::Binder::from_env().map_err(|e| anyhow::anyhow!(e))?,
             settlement_token,
             app_token,
@@ -206,7 +213,8 @@ async fn main() -> anyhow::Result<()> {
     // exits; Kubernetes restarts it.
     database::check_runtime(&db).await?;
     // The key the stored fingerprints use: without it, don't start.
-    let active = fingerprint_key::settle(&db, &keys.fingerprints).await?;
+    let active =
+        fingerprint_key::settle(&db, &keys.fingerprints, keys.fingerprint_lost.as_deref()).await?;
     tracing::info!(
         fingerprint_key = %active,
         seal_key = %keys.sealing.key_id_hex(),

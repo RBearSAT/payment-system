@@ -815,6 +815,48 @@ prints new keys for each service, with the current ones carried as `*_OLD`:
 The Broker won't start with a `FINGERPRINT_KEY` that isn't the active one unless it also
 has the active one as `FINGERPRINT_KEY_OLD`.
 
+### When the Broker won't start over its fingerprint key
+
+Its log says which key the stored fingerprints use and which it was given:
+
+```
+the stored fingerprints were made with fingerprint key X, but FINGERPRINT_KEY is Y and FINGERPRINT_KEY_OLD holds [...]
+```
+
+- **A rotation went wrong** (the new keys went in without `*_OLD`, or `*_OLD` was
+  removed before the Settlement page said the rotation was finished): put key X back as
+  `FINGERPRINT_KEY_OLD`, for the Broker and the Settlement app, and restart the Broker.
+  The rotation finishes; then remove `*_OLD` as usual.
+- **The wrong key was pasted in:** put key X back as `FINGERPRINT_KEY` and restart.
+- **Key X is lost for good:** recover, below.
+
+### Recovering a lost fingerprint key
+
+Every fingerprint can be made again from the sealed numbers, which the Settlement app
+can open, without the lost key. Nothing checks the new fingerprints against the old, so
+it's an admin's decision, never automatic:
+
+1. Give the Broker a new `FINGERPRINT_KEY` (`settlement-app keygen` prints one) and
+   `FINGERPRINT_KEY_LOST=X`, the lost key's id from the error, in
+   `k8s/broker-keys.env` (Compose: `.env`). Apply and restart it. It starts, but refuses
+   to add accounts or billers (503) until step 2: it can't check them for duplicates. A
+   `FINGERPRINT_KEY_LOST` naming any other key is refused.
+2. Where the Settlement app runs, with the Broker's new key:
+
+   ```bash
+   rdctl shell kubectl -n payment-system exec deploy/settlement-app -- \
+     env FINGERPRINT_KEY=<the Broker's new key> settlement-app recover-fingerprints
+   ```
+
+   It opens each number and fingerprints the identity the Broker would take of that
+   account today; the Broker swaps them all in one transaction, records the new key as
+   active and writes one audit row (`keys.recover`). It refuses if the Broker's key isn't
+   lost, or if it's given any key but the Broker's.
+3. Remove `FINGERPRINT_KEY_LOST` and restart the Broker.
+
+A bill moved by a biller merge, or a card turned into a bill, gets the fingerprint a new
+bill would have, so duplicates are found as they would be today.
+
 ### Rotating tokens
 
 A shared token can be changed without refusing anyone meanwhile. The service that checks

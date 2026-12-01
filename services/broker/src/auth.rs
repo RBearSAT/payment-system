@@ -263,6 +263,7 @@ mod tests {
         Keys {
             sealing: sealing::SealingKey::from_base64(&g.seal_public_key).unwrap(),
             fingerprints: sealing::Fingerprinter::from_base64(&g.fingerprint_key).unwrap(),
+            fingerprint_lost: None,
             binder: sealing::Binder::from_base64(&g.binding_key).unwrap(),
             settlement_token: SharedToken::new("SETTLEMENT_TOKEN", &"s".repeat(40), None).unwrap(),
             app_token: SharedToken::new("APP_TOKEN", &"a".repeat(40), Some(&"o".repeat(40)))
