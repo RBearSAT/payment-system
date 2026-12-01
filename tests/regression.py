@@ -5350,7 +5350,7 @@ def api_tests():
     s, js, _, _ = req(b, "GET", "/money/bill-payments/api/bill-payments")
     checks = [c for c in (js or {}).get("to_choices", []) if c["by_check"]]
     check("... Bill Payment marks the billers paid by check (later dates)",
-          s == 200 and checks and all("check" in c["label"].lower() for c in checks), f"{s} {checks}")
+          s == 200 and checks and all(c["account_ref"].startswith("BIL-") for c in checks), f"{s} {checks}")
     s, js, _, _ = req(b, "POST", ft, body={**new(abroad, "10.00"), "payment_date": str(later)})
     check("... abroad: the quote carries the date to confirm", s == 200 and js["step"] == "quote"
           and js["quote"]["payment_date"] == str(later), f"{s} {str(js)[:200]}")

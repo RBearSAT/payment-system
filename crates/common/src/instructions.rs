@@ -296,6 +296,14 @@ pub struct Instruction {
     pub updated_at: DateTime<Utc>,
 }
 
+impl Instruction {
+    /// Whether it can still be cancelled or changed on `today`: pending, and its window
+    /// (`sends_on`) not open yet. From then on it's being sent (see `dates`).
+    pub fn changeable(&self, today: NaiveDate) -> bool {
+        self.status == InstructionStatus::Pending && self.sends_on > today
+    }
+}
+
 /// Where instructions of some kinds are created, listed and cancelled: one kind's own
 /// collection (`/v1/payments`), or `/v1/instructions`, payments and transfers together,
 /// where the Broker works out which one a new instruction is (a transfer between two
@@ -503,6 +511,18 @@ pub(crate) fn check_currency(currency: &str) -> Result<(), String> {
         return Err("currency must be a 3-letter ISO 4217 code, e.g. USD".into());
     }
     Ok(())
+}
+
+/// `POST /v1/{type}/{id}/change`: a new amount, a new payment date, or both, for a
+/// pending instruction whose window hasn't opened (see [`Instruction::changeable`]).
+/// Nothing else about it can change: its accounts, currency and reference stay.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InstructionChange {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub amount_minor: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payment_date: Option<NaiveDate>,
 }
 
 /// Body of `POST /v1/transactions/{id}/result`: the bank's answer, `completed` or
