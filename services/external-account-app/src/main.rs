@@ -1,4 +1,4 @@
-//! External accounts, under Money: the EXT- funding accounts (other US banks, foreign
+//! External accounts, under Account Management: the EXT- funding accounts (other US banks, foreign
 //! banks) that the Bank's own accounts pay and are paid by in Funds Transfer. Bills and
 //! billers are in Bill Payment. It talks only to the Payment Broker, never to the
 //! database. Its pages
@@ -13,7 +13,7 @@ use common::webapp::{self, AppInfo, NavLink};
 static APP: AppInfo = AppInfo {
     name: "External accounts",
     slug: "external-accounts",
-    base: "/money/accounts",
+    base: "/accounts/external",
     description: "Accounts at other banks, in the US and abroad, that money moves to and from in Funds Transfer.",
     nav: &[NavLink {
         label: "External accounts",

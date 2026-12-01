@@ -46,7 +46,7 @@ const list: Instructions = {
   from_label: "From",
   to_label: "To",
   reference_placeholder: "e.g. rent",
-  add_account: { label: "add one", href: "/money/accounts" },
+  add_account: { label: "add one", href: "/accounts/external" },
   form_note: "Bills are paid in [Bill Payment](/money/bill-payments/bills).",
   filter: null,
   rows: [row],

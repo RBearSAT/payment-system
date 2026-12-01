@@ -515,7 +515,7 @@ old_prefixes = ["/money/payments"]
             assert!(!f.drawn_by_web("/identity/users/3"));
             assert!(!f.drawn_by_web("/identity/sign-in"));
             assert!(!f.drawn_by_web("/money/transfers/transfers"));
-            assert!(f.drawn_by_web("/money/accounts"));
+            assert!(f.drawn_by_web("/accounts/external"));
             assert!(f.drawn_by_web("/money/bill-payments/bills"));
             assert!(f.drawn_by_web("/money/bill-payments/billers"));
             let cards: Vec<_> = f

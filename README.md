@@ -14,7 +14,7 @@ and a mock **correspondent bank** pays everything abroad.
              │         │  /money              → Money (the overview)     │
              │         │  /money/transfers, /money/bill-payments,        │
              │         │  /money/disbursements → instruction-app         │
-             │         │  /money/accounts     → External accounts        │
+             │         │  /accounts/external  → External accounts        │
              │         │  /money/settlement   → Settlement               │
              │         │  a page              → the frontend's shell     │
              │         └──────┬────────────────────────┬─────────────────┘
@@ -34,8 +34,8 @@ and a mock **correspondent bank** pays everything abroad.
 | `identity` | `services/identity/` | Sign-in, sessions and users, in its own database. |
 | `broker` | `services/broker/` | JSON API, and the only service that talks to the payments database: payment instructions, the three account families, the ledger, quotes, settlement batches. |
 | `instruction-app` | `services/instruction-app/` | Everything that makes payment instructions, as three apps in one service, each with its own page and home-page card: **Funds Transfer** (`/money/transfers`), **Disbursements** (`/money/disbursements`) and **Bill Payment** (`/money/bill-payments`, with My bills and the biller directory). |
-| `account-app` | `services/account-app/` | **Account Management**: the Bank's own accounts (ACC-): opens deposits, issues credit cards, freezes and closes them. |
-| `external-account-app` | `services/external-account-app/` | **External accounts** (`/money/accounts`): accounts at other banks (EXT-), in the US and abroad. |
+| `account-app` | `services/account-app/` | **Account Management**: the Bank's own accounts (ACC-): admins open deposits, issue credit cards, freeze and close them; users see theirs. |
+| `external-account-app` | `services/external-account-app/` | **External accounts** (`/accounts/external`, under Account Management): accounts at other banks (EXT-), in the US and abroad. |
 | `money-app` | `services/money-app/` | **Money**: the overview of its components, with live status and headline numbers, and the Activity page. |
 | `settlement-app` | `services/settlement-app/` | Writes the transaction files sent to the banks. The only holder of the private key. |
 | `correspondent-mock` | `services/correspondent-mock/` | A stand-in correspondent bank, labelled MOCK: rates, files abroad, results, nostro balances. |
@@ -56,21 +56,22 @@ All of it is Rust (axum, sqlx) in one Cargo workspace, except the React frontend
 **Start at the Bank** (https://bank.localhost) and **sign in** once, at Identity, with
 your own name and password: every component then knows who you are. The home page has a
 card for each function you may use (Identity, Account Management, Funds Transfer, Bill
-Payment, Money), each with an up/down indicator and some with headline numbers. If the
+Payment, and Money for admins), each with an up/down indicator and some with headline numbers. If the
 Broker is down the pages still load, just without numbers.
 
-- **Account Management** (`/accounts`) opens the Bank's own accounts: deposits, and the
-  credit cards it issues.
-- **External accounts** (`/money/accounts`) adds accounts at other banks, in the US and
-  abroad.
+- **Account Management** (`/accounts`) lists the Bank's own accounts: deposits, and the
+  credit cards it issues. Only admins open them; a user sees their own.
+- **External accounts** (`/accounts/external`, under Account Management) adds accounts at
+  other banks, in the US and abroad: the only accounts a user adds. They're for moving
+  money in and out in Funds Transfer, never for paying bills.
 - **Funds Transfer** (`/money/transfers`) moves money between deposit accounts. You don't
   say which kind: between two of your own accounts it's a transfer, to anyone else a
   payment.
-- **Disbursements** (`/money/disbursements`) pays money out: refunds, payroll, loan
-  payouts.
+- **Disbursements** (`/money/disbursements`, admins) pays money out: refunds, payroll,
+  loan payouts.
 - **Bill Payment** (`/money/bill-payments`) pays bills and the Bank's own credit cards
   from a deposit, with **My bills** and the **biller directory**.
-- **Money** (`/money`) is the overview: a card for each of its components with
+- **Money** (`/money`, admins) is the overview: a card for each of its components with
   instruction counts, completed volume per currency, account counts by status and files
   written, plus the Broker and database status. Its **Activity** page lists every change
   and who made it.
@@ -134,8 +135,8 @@ browser ──▶ Traefik ──┬─ /assets/…  ─────────�
 | Function | Pages |
 |---|---|
 | Bank | the home page (`/`), `/web-check` (shows it's wired up) |
-| Account Management | the accounts list (`/accounts`), statements (`/accounts/accounts/{id}`) |
-| Money | the overview (`/money`), Activity (`/money/activity`), External accounts (`/money/accounts`) |
+| Account Management | the accounts list (`/accounts`), statements (`/accounts/accounts/{id}`), External accounts (`/accounts/external`) |
+| Money (admins) | the overview (`/money`), Activity (`/money/activity`) |
 | Funds Transfer, Disbursements, Bill Payment | the instructions page (`/money/transfers`, `/money/disbursements`, `/money/bill-payments`), with the quote for a payee abroad |
 | Bill Payment | My bills (`/money/bill-payments/bills`), the biller directory (`/money/bill-payments/billers`) |
 | Settlement (admins) | the overview (`/money/settlement`), a batch (`/money/settlement/batches/{id}`) |
@@ -342,7 +343,7 @@ number is never used twice (`ACC-00001001`, then `EXT-00001002`). References can
 | Family | Prefix | What | Opened in |
 |---|---|---|---|
 | Bank | `ACC-` | This Bank's own accounts: deposits, and the credit cards it issues. Always USD | Account Management (`/accounts`) |
-| External | `EXT-` | Accounts at other banks | External accounts (`/money/accounts`) |
+| External | `EXT-` | Accounts at other banks | External accounts (`/accounts/external`) |
 | Billing | `BIL-` | Bills: one person's account with a biller from the directory, paid by ACH or check as the biller is | Bill Payment → My bills |
 
 | Kind | Family | Sealed, shown masked | Plain, shown in full | Checks | Currency |
@@ -633,8 +634,9 @@ origin), `ACH_ODFI_NAME` and `ACH_COMPANY_ID`; at the correspondent, from
   on its own (recovery, the poller). ACH and check results need a named admin; results
   abroad come only from the app's poller. It can't open accounts or make instructions.
 - **Admins** manage users at Identity. The role in the identity token decides the rest:
-  only an admin freezes, closes or reassigns accounts, opens one for someone else, sees
-  other people's accounts, instructions and audit entries, or uses Settlement.
+  only an admin opens the Bank's own accounts, freezes, closes or reassigns accounts, adds
+  an external account for someone else, sees other people's accounts, instructions and
+  audit entries, makes disbursements, or uses Money and Settlement.
 - Anything else that can reach the Broker gets 401; only `/health` and `/health/db`
   answer without a token. Rules: `services/broker/src/auth.rs`.
 
@@ -1330,7 +1332,7 @@ Kubernetes.
 | POST | `/api/accounts/{id}/deposit`, `/charge` | `{amount, text}`: a cash deposit or a card charge (admins) |
 | GET | `/summary.json` | The Bank's home-page numbers |
 
-**External accounts** (`/money/accounts`)
+**External accounts** (`/accounts/external`)
 
 | Method | Path | What |
 |---|---|---|

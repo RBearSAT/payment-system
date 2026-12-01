@@ -1,5 +1,5 @@
-// External accounts (/money/accounts): the funding accounts at other banks, the status
-// tabs, the add-account form and an admin's actions, from /money/accounts/api/accounts.
+// External accounts (/accounts/external): the funding accounts at other banks, the status
+// tabs, the add-account form and an admin's actions, from /accounts/external/api/accounts.
 // The same page as services/external-account-app/templates/funding.html.
 //
 // The account number or IBAN is sent once and never shown again: after a refused add
@@ -13,7 +13,7 @@ import type { Funding as Data } from "../api/generated/Funding";
 import type { FundingRow } from "../api/generated/FundingRow";
 import { ErrorCard, Layout } from "../Layout";
 
-const BASE = "/money/accounts";
+const BASE = "/accounts/external";
 const API = `${BASE}/api/accounts`;
 const BILL_PAYMENT = "/money/bill-payments";
 
@@ -58,8 +58,9 @@ export function Funding() {
       <p className="muted">
         {data?.admin ? "Everyone's accounts" : "Your accounts"} at other banks that the Bank's own accounts pay and
         are paid by, in <a href="/money/transfers">Funds Transfer</a>. The Bank's own accounts are in{" "}
-        <a href="/accounts">Account Management</a>. Bills, and cards issued elsewhere, are added in{" "}
-        <a href={`${BILL_PAYMENT}/bills`}>Bill Payment</a>.
+        <a href="/accounts">Account Management</a>. They're only for moving money in and out: bills, and cards
+        issued elsewhere, are added in <a href={`${BILL_PAYMENT}/bills`}>Bill Payment</a> and paid from your accounts
+        at this Bank.
       </p>
       {notice && (
         <p className={`notice${notice.isError ? " error" : ""}`} role="status">
@@ -67,7 +68,7 @@ export function Funding() {
         </p>
       )}
       {error ? (
-        <ErrorCard error={error} back={{ href: "/money", label: "Money" }} />
+        <ErrorCard error={error} back={{ href: "/accounts", label: "Account Management" }} />
       ) : !data ? (
         <p className="muted">Loading…</p>
       ) : (

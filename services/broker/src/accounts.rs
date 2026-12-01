@@ -290,6 +290,8 @@ async fn create_bank(
         payload,
         r#"{"name", "details": {"kind": "deposit" | "credit_card", …}}"#,
     )?;
+    // The Bank opens its own accounts; users add only accounts at other banks.
+    actor.require_admin("open an account at this Bank")?;
     let owner = new_owner(&actor, new.owner.as_deref())?;
     let new = new.validate().map_err(AppError::BadRequest)?;
     let bank: &BankIdentity = &s.bank;

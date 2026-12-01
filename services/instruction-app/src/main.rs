@@ -47,7 +47,7 @@ static TRANSFER_PAGES: InstructionPages = InstructionPages {
     to: instruction_pages::deposit_accounts,
     add_account: Some(NavLink {
         label: "Add an account at another bank",
-        href: "/money/accounts",
+        href: "/accounts/external",
     }),
     form_note: "Between two of your own accounts it's a transfer; to anyone else it's a payment. \
         Only deposit accounts move money here: your accounts at this Bank (ACC-) and accounts at \
@@ -71,7 +71,7 @@ static DISBURSEMENTS: AppInfo = AppInfo {
         href: "",
     }],
     broker_token: "APP_TOKEN",
-    admins_only: false,
+    admins_only: true,
 };
 
 static DISBURSEMENT_PAGES: InstructionPages = InstructionPages {
