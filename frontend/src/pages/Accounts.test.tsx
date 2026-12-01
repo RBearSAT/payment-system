@@ -132,3 +132,12 @@ test("a cash deposit: what's posted, and a refusal says why", async () => {
   fireEvent.click(within(deposit).getByRole("button", { name: "Deposit" }));
   expect((await screen.findByText("Amount: not a number.")).className).toBe("notice error");
 });
+
+test("a user sees their accounts but can't open one, and is pointed to External accounts", async () => {
+  show("/accounts", (c) =>
+    c.path.startsWith("/accounts/api/accounts") ? Response.json({ ...accounts, admin: false }) : undefined,
+  );
+  expect(await screen.findByText("ACC-00000012", { selector: "a code" })).toBeTruthy();
+  expect(screen.queryByText("+ Open account")).toBeNull();
+  expect(screen.getByRole("link", { name: "External accounts" }).getAttribute("href")).toBe("/accounts/external");
+});

@@ -2,7 +2,7 @@
 import type { FundingRow } from "./FundingRow";
 
 /**
- * `GET /money/accounts/api/accounts`: the funding accounts the person may see.
+ * `GET /accounts/external/api/accounts`: the funding accounts the person may see.
  */
 export type Funding = { 
 /**

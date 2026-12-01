@@ -1,5 +1,5 @@
 //! External accounts: the rules behind its API ([`crate::api`]; the React frontend draws
-//! the page at `/money/accounts`), and the old paths that moved:
+//! the page at `/accounts/external`), and the old paths that moved:
 //!
 //! | Method | Path                     | What                                                |
 //! |--------|--------------------------|-----------------------------------------------------|

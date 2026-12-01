@@ -6,13 +6,12 @@
 //! Each account shows its balance from the Broker's ledger: a deposit what's in it (and
 //! what it may spend, less payments out still on their way), a card what's owed on it.
 //!
-//! Everyone sees only their own accounts and opens them for themselves; an admin sees
-//! them all, with their owners, and may open one for someone else, freeze, close or give
-//! one away. The Broker enforces all of that; the API only offers what's allowed.
+//! Everyone sees only their own accounts; only an admin opens them (for whoever they
+//! name), sees them all with their owners, and may freeze, close or give one away. The Broker enforces all of that; the API only offers what's allowed.
 //!
 //! The Bank issues each account's number (and a credit card's card number and expiry)
 //! itself, so opening one only asks for the holder and the kind. Accounts at other banks
-//! and billers are under Money, at `/money/accounts`. Numbers are only ever shown
+//! are under External accounts, at `/accounts/external`; bills in Bill Payment. Numbers are only ever shown
 //! masked: this app never sees a full one.
 
 use axum::{

@@ -1,4 +1,4 @@
-//! The External accounts JSON API, for the React frontend (under `/money/accounts/api`):
+//! The External accounts JSON API, for the React frontend (under `/accounts/external/api`):
 //!
 //! | Method | Path                     | What                                               |
 //! |--------|--------------------------|----------------------------------------------------|
@@ -34,7 +34,7 @@ pub fn routes() -> Router<AppContext> {
         .route("/accounts/{id}/owner", post(change_owner))
 }
 
-/// `GET /money/accounts/api/accounts`: the funding accounts the person may see.
+/// `GET /accounts/external/api/accounts`: the funding accounts the person may see.
 #[derive(Debug, Serialize, TS)]
 #[ts(export)]
 pub struct Funding {

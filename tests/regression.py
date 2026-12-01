@@ -75,7 +75,7 @@ P = dict(broker=18181, money=13100, instructions=13101, accounts=13103,
 # and req() puts them under it ("/money/transfers/transfers").
 BASES = dict(money="/money", instructions="/money/transfers", accounts="/accounts",
              settlement="/money/settlement", wrongkey="/money/settlement", othercak="/money/transfers",
-             tlsapp="/money/transfers", tlshub="/money", noident="/money/transfers", external="/money/accounts",
+             tlsapp="/money/transfers", tlshub="/money", noident="/money/transfers", external="/accounts/external",
              disbursements="/money/disbursements", billpay="/money/bill-payments",
              settlement2="/money/settlement", wrongbic="/money/settlement")
 BASE_OF = {P[k]: v for k, v in BASES.items()}
@@ -309,8 +309,10 @@ def open_ext(name, details, currency=None):
 
 
 def open_bank(name, details, port=None):
-    """Open one of the Bank's own (ACC-) accounts: a deposit or a credit card."""
-    return broker("POST", "/v1/bank-accounts", {"name": name, "details": details}, port=port)
+    """Open one of the Bank's own (ACC-) accounts: a deposit or a credit card, for
+    regress-bot (only admins open them: alice does)."""
+    return broker("POST", "/v1/bank-accounts", {"name": name, "details": details, "owner": "regress-bot"},
+                  port=port, user="alice")
 
 
 def addr(line1, city="Springfield", state="IL", postal_code="62701"):
@@ -349,6 +351,8 @@ def instr(kind, amount, cur, d, c, ref="regression", port=None, quote=None, user
             "reference": ref}
     if quote:
         body["fx_quote_id"] = quote
+    if kind == "disbursement" and user == "regress-bot":
+        user = "alice"  # only admins make disbursements
     return broker("POST", kind_path(kind), body, port=port, user=user)
 
 
@@ -364,10 +368,11 @@ def quote(d, c, send=None, receive=None, user="regress-bot"):
 
 def fx_instr(kind, amount, cur, d, c, ref="regression"):
     """A payment abroad: quote it for `amount` received, then make it with that quote."""
-    s, q, text, h = quote(d, c, receive=amount)
+    user = "alice" if kind == "disbursement" else "regress-bot"  # only admins make disbursements
+    s, q, text, h = quote(d, c, receive=amount, user=user)
     if s != 201:
         return s, q, text, h
-    return instr(kind, amount, cur, d, c, ref, quote=q["id"])
+    return instr(kind, amount, cur, d, c, ref, quote=q["id"], user=user)
 
 
 def set_status(iid, status):
@@ -546,12 +551,15 @@ def bank_functions():
             ("Bill Payment", "/money/bill-payments", "billpay", True, None, None),
             ("Money", "/money", "money", True, "/money/summary.json", ["money.localhost"]),
             ("Disbursements", "/money/disbursements", "disbursements", False, None, None),
-            ("External accounts", "/money/accounts", "external", False, None, None),
+            ("External accounts", "/accounts/external", "external", False, None, None),
             ("Settlement", "/money/settlement", "settlement", False, None, ["settlement.localhost"])):
         out.append(f'[[function]]\nname = "{name}"\nprefix = "{prefix}"\nurl = "http://127.0.0.1:{P[app]}"\n'
                    f'card = {"true" if card else "false"}\n'
                    + (f'old_hosts = {json.dumps(old)}\n' if old else "")
                    + ('old_prefixes = ["/money/payments", "/money/instructions"]\n' if app == "instructions" else "")
+                   + ('old_prefixes = ["/money/accounts"]\n' if app == "external" else "")
+                   # Money is admins' only.
+                   + ('role = "admin"\n' if app == "money" else "")
                    + (f'summary = "{summary}"\n' if summary else "")
                    # Only Identity's answers may set cookies (the session).
                    + ("sets_cookies = true\n" if app == "identity" else "")
@@ -1383,14 +1391,18 @@ def owner_tests():
     s, mine, text, _ = open_bank("Owner Olive", dep)
     check("an account is opened for whoever is signed in (regress-bot)",
           s == 201 and mine["owner"] == "regress-bot", f"{s} {text[:160]}")
-    s, bobs, text, _ = broker("POST", "/v1/bank-accounts", {"name": "Bob Builder", "details": dep}, user="bob")
+    s, bobs, text, _ = broker("POST", "/v1/bank-accounts", {"name": "Bob Builder", "details": dep, "owner": "bob"},
+                              user="alice")
     check("... and bob's for bob", s == 201 and bobs["owner"] == "bob", f"{s} {text[:160]}")
-    s, bobs2, _, _ = broker("POST", "/v1/bank-accounts", {"name": "Bob Savings", "details": dep}, user="bob")
+    s, bobs2, _, _ = broker("POST", "/v1/bank-accounts", {"name": "Bob Savings", "details": dep, "owner": "bob"},
+                            user="alice")
     s, js, text, _ = broker("POST", "/v1/bank-accounts", {"name": "X", "details": dep, "owner": "regress-bot"},
                             user="bob")
-    check("a user can't open an account for someone else (403)", s == 403 and "admin" in text, f"{s} {text[:160]}")
+    check("a user can't open an account at the Bank for someone else (403)", s == 403 and "admin" in text,
+          f"{s} {text[:160]}")
     s, js, text, _ = broker("POST", "/v1/bank-accounts", {"name": "X", "details": dep, "owner": "bob"}, user="bob")
-    check("... but may name themselves", s == 201 and js["owner"] == "bob", f"{s} {text[:160]}")
+    check("... nor for themselves: the Bank opens them (403)", s == 403 and "open an account at this Bank" in text,
+          f"{s} {text[:160]}")
     s, for_bob, text, _ = broker("POST", "/v1/bank-accounts", {"name": "Bob Gift", "details": dep, "owner": "bob"},
                                  user="alice")
     check("an admin opens one for someone else", s == 201 and for_bob["owner"] == "bob", f"{s} {text[:160]}")
@@ -1640,8 +1652,8 @@ def book_payee_tests(R):
     s, t, text, _ = broker("POST", "/v1/instructions", body(R["Jane Doe"], R["Acme Supplies"]))
     check("between two of one person's accounts it's a transfer", s == 201 and t["kind"] == "transfer",
           f"{s} {text[:160]}")
-    _, bob_dep, _, _ = broker("POST", "/v1/bank-accounts", {"name": "Bob Book", "details": {
-        "kind": "deposit", "account_type": "checking"}}, user="bob")
+    _, bob_dep, _, _ = broker("POST", "/v1/bank-accounts", {"name": "Bob Book", "owner": "bob", "details": {
+        "kind": "deposit", "account_type": "checking"}}, user="alice")
     _, bob_ext, _, _ = broker("POST", "/v1/external-accounts", {"name": "Bob Elsewhere 2", "details": {
         "kind": "us_bank", "routing_number": "021000021", "account_number": "7100710071",
         "account_type": "checking"}}, user="bob")
@@ -3707,8 +3719,8 @@ def audit_tests(R):
                    body={"amount": "2.50", "currency": "USD", "debtor_account": d,
                          "creditor_account": c, "reference": ref})[0]
     # bob pays only between his own accounts.
-    _, bob_acc, _, _ = broker("POST", "/v1/bank-accounts", {"name": "Bob Audit",
-                              "details": {"kind": "deposit", "account_type": "checking"}}, user="bob")
+    _, bob_acc, _, _ = broker("POST", "/v1/bank-accounts", {"name": "Bob Audit", "owner": "bob",
+                              "details": {"kind": "deposit", "account_type": "checking"}}, user="alice")
     _, bob_ext, _, _ = broker("POST", "/v1/external-accounts", {"name": "Bob Elsewhere", "details": {
         "kind": "us_bank", "routing_number": "021000021", "account_number": "5500550055",
         "account_type": "checking"}}, user="bob")
@@ -4406,7 +4418,7 @@ def users_tests():
     bank = lambda method, path, who, **kw: req(P["bank"], method, path, headers={"cookie": f"__Host-session={who}"}, **kw)
     codes = {path: bank("GET", path, carol)[0] for path in
              ("/", "/money", "/money/transfers", "/money/disbursements", "/money/bill-payments",
-              "/money/accounts", "/accounts", "/identity/account")}
+              "/accounts/external", "/accounts", "/identity/account")}
     check("carol signs in once and opens every function's page through the Bank", set(codes.values()) == {200},
           str(codes))
     moved = {path: bank("GET", path, carol)[:4:3] for path in
@@ -4811,7 +4823,7 @@ def web_tests(R):
           R["Carla Card"] not in to + frm, f"{frm} {to}")
     check("... no full numbers", no_plain(text))
     check("... it points to adding an outside account, and sends bills to Bill Payment",
-          (js["add_account"] or {}).get("href") == "/money/accounts" and "Bill Payment" in js["form_note"],
+          (js["add_account"] or {}).get("href") == "/accounts/external" and "Bill Payment" in js["form_note"],
           f"{js['add_account']} {js['form_note']}")
     check("... and its rows say which kind each one is", js["mixed"] and all(r["kind"] for r in js["rows"]))
     pay = {"amount": "12.34", "currency": "USD", "debtor_account": R["Jane Doe"],
@@ -4928,7 +4940,7 @@ def bank_tests():
     s, _, page, _ = req(b, "GET", "/")
     check("signed in: the frontend's page shell (its cards come from /api/home)", s == 200 and is_shell(page), str(s))
     for path in ("/money", "/money/transfers", "/money/disbursements", "/money/bill-payments",
-                 "/money/bill-payments/bills", "/money/bill-payments/billers", "/money/accounts",
+                 "/money/bill-payments/bills", "/money/bill-payments/billers", "/accounts/external",
                  "/money/settlement", "/money/settlement/batches/7", "/accounts", "/accounts/accounts/3",
                  "/identity/account", "/identity/users", "/money/activity", "/money/transfers/connectivity"):
         s, _, page, _ = req(b, "GET", path)
@@ -4936,7 +4948,7 @@ def bank_tests():
     for path, owner in (("/money/api/app", "Money"), ("/money/transfers/api/app", "Funds Transfer"),
                         ("/money/disbursements/api/app", "Disbursements"),
                         ("/money/bill-payments/api/app", "Bill Payment"),
-                        ("/money/accounts/api/app", "External accounts"),
+                        ("/accounts/external/api/app", "External accounts"),
                         ("/money/settlement/api/app", "Settlement"), ("/accounts/api/app", "Account Management"),
                         ("/identity/api/app", "Identity")):
         s, js, _, _ = req(b, "GET", path)
@@ -5059,9 +5071,8 @@ def api_tests():
     check("... ?actor=bob: only bob's", s == 200 and js["actor"] == "bob" and js["rows"]
           and all(r["actor"] == "bob" for r in js["rows"]), f"{s} {js and js.get('actor')}")
     s, js, _, _ = req(b, "GET", "/money/api/activity?actor=alice", headers={"cookie": f"__Host-session={bob}"})
-    check("as bob (a user): only his own, whoever he asks for",
-          s == 200 and js["admin"] is False and js["actor"] is None and js["rows"]
-          and all(r["actor"] == "bob" for r in js["rows"]), f"{s} {js and js.get('actor')}")
+    check("as bob (a user): none of it (Money is admins')", s == 403 and js["error"] == "admins_only",
+          f"{s} {js}")
     # Money's overview, as the frontend reads it.
     s, js, _, _ = req(b, "GET", "/money/api/overview")
     cards = (js or {}).get("cards", [])
@@ -5075,8 +5086,7 @@ def api_tests():
     check("... and the Broker and its database", js["broker"] and js["broker"]["database_connected"] is True
           and js["broker_error"] is None, str(js.get("broker")))
     s, js, _, _ = req(b, "GET", "/money/api/overview", headers={"cookie": f"__Host-session={bob}"})
-    check("as bob (a user): no Settlement card", s == 200 and "Settlement" not in [c["name"] for c in js["cards"]]
-          and len(js["cards"]) == 5, f"{s} {[c['name'] for c in js['cards']]}")
+    check("as bob (a user): no overview (403)", s == 403 and js["error"] == "admins_only", f"{s} {js}")
     s, js, _, _ = req(b, "GET", "/money/api/app")
     check("/money/api/app has Money's description", js["description"] == "Every part of moving money in one place.",
           str(js.get("description")))
@@ -5084,7 +5094,7 @@ def api_tests():
     # Every component's connectivity check, as the frontend reads it.
     for base, name in (("/accounts", "Account Management"), ("/money", "Money"),
                        ("/money/transfers", "Funds Transfer"), ("/money/disbursements", "Disbursements"),
-                       ("/money/bill-payments", "Bill Payment"), ("/money/accounts", "External accounts"),
+                       ("/money/bill-payments", "Bill Payment"), ("/accounts/external", "External accounts"),
                        ("/money/settlement", "Settlement")):
         s, js, _, _ = req(b, "GET", f"{base}/api/connectivity")
         check(f"{base}/api/connectivity: {name} → Broker → database, every hop up",
@@ -5112,9 +5122,25 @@ def api_tests():
           LAST_HEADERS.get("cache-control"))
     s, js, _, _ = req(b, "GET", "/api/home", headers={"cookie": f"__Host-session={bob}"})
     check("... bob (a user): not an admin", s == 200 and js["user"] == "bob" and js["is_admin"] is False, f"{s} {js}")
+    check("... and no Money card for him (it's admins')",
+          [c["href"] for c in js["cards"]] == ["/identity", "/accounts", "/money/transfers", "/money/bill-payments"],
+          str([c["href"] for c in js.get("cards", [])]))
+    for path in ("/money/api/app", "/money/api/activity", "/money/disbursements/api/disbursements"):
+        s, js, _, _ = req(b, "GET", path, headers={"cookie": f"__Host-session={bob}"})
+        check(f"... {path} is admins' only (403 for bob)", s == 403 and (js or {}).get("error") == "admins_only",
+              f"{s} {str(js)[:160]}")
+    s, js, text, _ = broker("POST", "/v1/disbursements", {"amount_minor": 100, "currency": "USD",
+                            "debtor_account": "ACC-00000001", "creditor_account": "ACC-00000002",
+                            "reference": "x"}, user="bob")
+    check("... and the Broker refuses a disbursement from a user (403)", s == 403 and "disbursements" in text,
+          f"{s} {text[:160]}")
+    for old in ("/money/accounts", "/money/accounts/connectivity"):
+        s, _, _, loc = req(b, "GET", old, anon=True)
+        check(f"{old}, where External accounts were: to Account Management's (308)",
+              s == 308 and loc == "/accounts/external", f"{s} {loc}")
 
     # External accounts, as the frontend reads and writes them.
-    ext = "/money/accounts/api/accounts"
+    ext = "/accounts/external/api/accounts"
     bob_h = {"cookie": f"__Host-session={bob}"}
     s, js, _, _ = req(b, "POST", ext, body={"kind": "us_bank", "name": "API Check", "routing_number": "021000021",
                                             "account_number": "987654321", "account_type": "savings",
@@ -5225,11 +5251,15 @@ def api_tests():
     am = "/accounts/api/accounts"
     s, js, _, _ = req(b, "POST", am, body={"kind": "deposit", "name": "API Deposit", "account_type": "savings",
                                            "credit_limit": "", "owner": ""}, headers=bob_h)
+    check(f"POST {am} as bob: refused, the Bank opens them (400 that says so)",
+          s == 400 and "only admins may open an account" in js["message"].lower(), f"{s} {js}")
+    s, js, _, _ = req(b, "POST", am, body={"kind": "deposit", "name": "API Deposit", "account_type": "savings",
+                                           "credit_limit": "", "owner": "bob"})
     dep = (js or {}).get("id")
-    check(f"POST {am} as bob: a deposit opened, and it says so",
+    check(f"POST {am} as alice, for bob: a deposit opened, and it says so",
           s == 200 and dep and re.fullmatch(r"Account ACC-\d+ opened\.", js["message"]), f"{s} {js}")
     s, js, _, _ = req(b, "POST", am, body={"kind": "credit_card", "name": "API Card", "credit_limit": "lots",
-                                           "owner": ""}, headers=bob_h)
+                                           "owner": "bob"})
     check("... a card with a limit that isn't a number: a 400 that says why",
           s == 400 and "credit limit" in js["message"].lower(), f"{s} {js}")
     s, js, _, _ = req(b, "GET", am, headers=bob_h)

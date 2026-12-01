@@ -1,5 +1,5 @@
 // Account Management (/accounts): the Bank's own accounts (deposits and the credit cards
-// it issues), the status tabs, the open-account form and an admin's actions (freeze,
+// it issues), the status tabs, an admin's open-account form and actions (freeze,
 // close, cash deposit, card charge, give away), from /accounts/api/accounts. The same
 // page as services/account-app/templates/accounts.html.
 import { useState, type FormEvent } from "react";
@@ -46,7 +46,9 @@ export function Accounts() {
       <h1>Accounts</h1>
       <p className="muted">
         {data?.admin ? "Everyone's" : "Your"} accounts with the Bank: deposit accounts and credit cards it issues.
-        Accounts at other banks, and billers, are under <a href="/money/accounts">Money</a>.
+        {data && !data.admin && " The Bank opens them for you."} Accounts at other banks, which you move money to
+        and from, are under <a href="/accounts/external">External accounts</a>; bills are in{" "}
+        <a href="/money/bill-payments/bills">Bill Payment</a>.
       </p>
       {notice && (
         <p className={`notice${notice.isError ? " error" : ""}`} role="status">
@@ -59,11 +61,13 @@ export function Accounts() {
         <p className="muted">Loading…</p>
       ) : (
         <>
-          <OpenForm
-            data={data}
-            initial={KINDS.some((k) => k.kind === asked) ? (asked as Kind) : null}
-            say={setNotice}
-          />
+          {data.admin && (
+            <OpenForm
+              data={data}
+              initial={KINDS.some((k) => k.kind === asked) ? (asked as Kind) : null}
+              say={setNotice}
+            />
+          )}
           <nav className="tabs" aria-label="Filter by status">
             {STATUSES.map((t) => (
               <Link
@@ -193,7 +197,11 @@ function Rows({ data, say }: { data: Data; say: Say }) {
     return (
       <section className="card flush">
         <p className="empty muted">
-          {data.filter ? `No ${data.filter} accounts.` : 'No accounts yet. Use "+ Open account" above to open one.'}
+          {data.filter
+            ? `No ${data.filter} accounts.`
+            : data.admin
+              ? 'No accounts yet. Use "+ Open account" above to open one.'
+              : "No accounts yet: the Bank opens them for you."}
         </p>
       </section>
     );

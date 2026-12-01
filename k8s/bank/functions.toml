@@ -19,7 +19,11 @@ prefix = "/accounts"
 url = "https://account-app:3000"
 slug = "accounts"
 summary = "/accounts/summary.json"
-description = "Open and manage accounts."
+description = "Your accounts at this Bank, and the accounts at other banks you move money to and from."
+links = [
+  { label = "Your accounts", href = "/accounts" },
+  { label = "External accounts", href = "/accounts/external" },
+]
 old_hosts = ["accounts.localhost"]
 
 [[function]]
@@ -51,9 +55,10 @@ prefix = "/money"
 url = "https://money-app:3000"
 slug = "money"
 summary = "/money/summary.json"
-description = "External accounts, disbursements and settlement with the banks."
+# Admins only: users reach what's theirs from Account Management and Funds Transfer.
+role = "admin"
+description = "Disbursements, settlement with the banks, and the Bank's activity."
 links = [
-  { label = "External accounts", href = "/money/accounts" },
   { label = "Disbursements", href = "/money/disbursements" },
   { label = "Settlement", href = "/money/settlement" },
   { label = "Activity", href = "/money/activity" },
@@ -70,7 +75,9 @@ card = false
 
 [[function]]
 name = "External accounts"
-prefix = "/money/accounts"
+prefix = "/accounts/external"
+# Under Money until change request 2: users don't see Money.
+old_prefixes = ["/money/accounts"]
 url = "https://external-account-app:3000"
 card = false
 
@@ -94,7 +101,7 @@ pages = [
   "/money/activity",
   "/accounts",
   "/accounts/accounts/:id",
-  "/money/accounts",
+  "/accounts/external",
   "/money/transfers",
   "/money/disbursements",
   "/money/bill-payments",
@@ -109,6 +116,6 @@ pages = [
   "/money/transfers/connectivity",
   "/money/disbursements/connectivity",
   "/money/bill-payments/connectivity",
-  "/money/accounts/connectivity",
+  "/accounts/external/connectivity",
   "/money/settlement/connectivity",
 ]

@@ -106,7 +106,7 @@ export function Instructions() {
   return (
     <Layout base={base} title={title || "…"}>
       {error ? (
-        <ErrorCard error={error} back={{ href: "/money", label: "Money" }} />
+        <ErrorCard error={error} back={{ href: "/", label: "the Bank" }} />
       ) : !data ? (
         <p className="muted">Loading…</p>
       ) : quote ? (
