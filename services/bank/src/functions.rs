@@ -530,8 +530,8 @@ old_prefixes = ["/money/payments"]
                     "Account Management",
                     "Funds Transfer",
                     "Bill Payment",
-                    "Money"
-                ]
+                ],
+                "Money is for admins only"
             );
         }
     }
