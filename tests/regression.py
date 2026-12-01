@@ -4831,7 +4831,7 @@ def web_tests(R):
     s, js, _, _ = req(P["instructions"], "POST", "/api/transfers", body=pay)
     pid = int(js["id"]) if s == 200 and js.get("step") == "created" else 0
     check("one form: between two accounts of one person (regress-bot's) it's a transfer, and it says so",
-          pid and js["message"].startswith(f"Transfer #{pid} created"), f"{s} {js}")
+          pid and js["message"].startswith(f"Transfer #{pid} scheduled for"), f"{s} {js}")
     b = broker("GET", f"/v1/transactions/{pid}")[1]
     check("12.34 stored as 1234 minor units, as a transfer",
           b["amount_minor"] == 1234 and b["kind"] == "transfer", str(b)[:160])
@@ -4864,9 +4864,11 @@ def web_tests(R):
     s, js, _, _ = req(P["instructions"], "POST", "/api/transfers",
                       body=dict(pay, amount="5.00", creditor_account=R["Sam Saver"], reference="web book"))
     tid = int(js["id"]) if s == 200 else 0
-    check("a transfer between two Bank accounts is done at once, and says so",
-          tid and "booked at once" in js["message"]
-          and broker("GET", f"/v1/transactions/{tid}")[1]["status"] == "completed", f"{s} {js}")
+    check("a transfer between two Bank accounts is booked on its date, and says so",
+          tid and "booked that day" in js["message"], f"{s} {js}")
+    if tid:
+        books_due(tid)
+    check("... and is, that day", broker("GET", f"/v1/transactions/{tid}")[1]["status"] == "completed")
     s, js, _, _ = req(P["disbursements"], "POST", "/api/disbursements",
                       body={"amount": "75.00", "currency": "USD", "debtor_account": R["Jane Doe"],
                             "creditor_account": R["Sid Savings"], "reference": "web refund"})
@@ -5310,7 +5312,7 @@ def api_tests():
     s, js, _, _ = req(b, "POST", ft, body=new(home, "1.00", k))
     made = (js or {}).get("id")
     check("... 1.00 to a US bank: created, going by the next file",
-          s == 200 and js["step"] == "created" and re.fullmatch(r"(Payment|Transfer) #\d+ created\. It's sent to the bank in "
+          s == 200 and js["step"] == "created" and re.fullmatch(r"(Payment|Transfer) #\d+ scheduled for .+\. It's sent to the bank in "
                                                                  r"the next transaction file\.", js["message"]),
           f"{s} {js}")
     s, js, _, _ = req(b, "POST", ft, body=new(home, "1.00", k))
@@ -5334,7 +5336,7 @@ def api_tests():
     confirm = {f: q.get(f, "") for f in ("quote_id", "amount_minor", "currency", "debtor_account",
                                          "creditor_account", "reference", "idempotency_key")}
     s, js, _, _ = req(b, "POST", f"{ft}/confirm", body=confirm)
-    check("... confirmed: created", s == 200 and js["step"] == "created" and re.match(r"(Payment|Transfer) #\d+ created", js["message"]),
+    check("... confirmed: created", s == 200 and js["step"] == "created" and re.match(r"(Payment|Transfer) #\d+ scheduled for", js["message"]),
           f"{s} {js}")
     s, js, _, _ = req(b, "POST", f"{ft}/confirm", body={**confirm, "idempotency_key": key()})
     check("... that quote again, as a new payment: used, so a fresh quote that says why",

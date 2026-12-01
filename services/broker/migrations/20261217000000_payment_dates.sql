@@ -45,3 +45,15 @@ CREATE TRIGGER payment_instructions_protected AFTER UPDATE ON payment_instructio
 ALTER TABLE payment_instructions
     DROP CONSTRAINT book_is_completed,
     ADD CONSTRAINT book_is_never_submitted CHECK (rail <> 'book' OR status <> 'submitted');
+
+-- A payment that fails as it's sent (not enough money) is never in a file: failed, no
+-- batch. One that's pending or cancelled is never in one either, nor a book transfer;
+-- one submitted or completed on a filed rail always is.
+ALTER TABLE payment_instructions
+    DROP CONSTRAINT batch_matches_status,
+    ADD CONSTRAINT batch_matches_status CHECK (
+        CASE
+            WHEN rail = 'book' OR status IN ('pending', 'cancelled') THEN batch_id IS NULL
+            WHEN status = 'failed' THEN true
+            ELSE batch_id IS NOT NULL
+        END);
