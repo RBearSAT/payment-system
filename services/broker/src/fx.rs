@@ -115,7 +115,7 @@ impl FxSettings {
         })
     }
 
-    fn check_wire_limit(&self, rail: Rail, source_minor: i64) -> Result<(), AppError> {
+    pub(crate) fn check_wire_limit(&self, rail: Rail, source_minor: i64) -> Result<(), AppError> {
         if rail == Rail::Wire && source_minor > self.wire_limit_usd_minor {
             return Err(AppError::BadRequest(format!(
                 "a wire can cost at most {} USD",

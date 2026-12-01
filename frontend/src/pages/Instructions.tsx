@@ -1,7 +1,7 @@
 // The instructions page of Funds Transfer (/money/transfers), Disbursements
 // (/money/disbursements) and Bill Payment (/money/bill-payments): the list with status
-// tabs, the new-instruction form, Cancel for a pending one, and a payee abroad's quote
-// to confirm. From {base}/api/{slug}; the same pages as
+// tabs, the new-instruction form, Change and Cancel for a pending one not yet being sent,
+// and a payee abroad's quote to confirm. From {base}/api/{slug}; the same pages as
 // crates/common/templates/instructions.html and quote.html.
 import { useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -345,7 +345,7 @@ function Rows({
           </thead>
           <tbody>
             {data.rows.map((p) => (
-              <Row key={p.id} p={p} mixed={data.mixed} apiPath={apiPath} base={base} say={say} />
+              <Row key={p.id} p={p} data={data} apiPath={apiPath} base={base} say={say} />
             ))}
           </tbody>
         </table>
@@ -357,18 +357,20 @@ function Rows({
 
 function Row({
   p,
-  mixed,
+  data,
   apiPath,
   base,
   say,
 }: {
   p: InstructionRow;
-  mixed: boolean;
+  data: Data;
   apiPath: string;
   base: string;
   say: (n: Notice | null) => void;
 }) {
+  const mixed = data.mixed;
   const queries = useQueryClient();
+  const [editing, setEditing] = useState(false);
   const cancel = useMutation({
     mutationFn: () => api.post<Done>(`${apiPath}/${p.id}/cancel`, {}),
     onSuccess: (done) => say({ text: done.message, isError: false }),
@@ -376,50 +378,126 @@ function Row({
     onSettled: () => void queries.invalidateQueries({ queryKey: ["instructions", base] }),
   });
   return (
-    <tr>
-      <td className="muted">{p.id}</td>
-      {mixed && <td>{p.kind}</td>}
-      <td className="nowrap">
-        {p.created}
-        <div className="muted">by {p.submitted_by}</div>
-      </td>
-      <td>
-        <div>
-          <code>{p.from.account_ref}</code> {p.from.detail && <span className="muted">{p.from.detail}</span>}
-        </div>
-        <div>
-          → <code>{p.to.account_ref}</code> {p.to.detail && <span className="muted">{p.to.detail}</span>}
-        </div>
-      </td>
-      <td>{p.reference}</td>
-      <td className="nowrap">{p.payment_date}</td>
-      <td className="nowrap">
-        {p.rail}
-        {p.batch && (
-          <div className="muted">
-            <a href={`/money/settlement/batches/${p.batch}`}>batch #{p.batch}</a>
+    <>
+      <tr>
+        <td className="muted">{p.id}</td>
+        {mixed && <td>{p.kind}</td>}
+        <td className="nowrap">
+          {p.created}
+          <div className="muted">by {p.submitted_by}</div>
+        </td>
+        <td>
+          <div>
+            <code>{p.from.account_ref}</code> {p.from.detail && <span className="muted">{p.from.detail}</span>}
           </div>
-        )}
-      </td>
-      <td className="num nowrap">
-        <strong>{p.amount}</strong> {p.currency}
-        {p.fx_note && <div className="muted fx-note">{p.fx_note}</div>}
-      </td>
-      <td>
-        <span className={`status status-${p.status}`}>{p.status}</span>
-        {p.failure_reason && <div className="muted failure-reason">{p.failure_reason}</div>}
-      </td>
-      <td className="row-actions">
-        {p.can_cancel ? (
-          <button className="small secondary" disabled={cancel.isPending} onClick={() => cancel.mutate()}>
-            Cancel
-          </button>
-        ) : (
-          // Its file has gone to the bank; the answer is recorded in the Settlement app.
-          p.awaiting_bank && <span className="muted">Awaiting the bank</span>
-        )}
-      </td>
-    </tr>
+          <div>
+            → <code>{p.to.account_ref}</code> {p.to.detail && <span className="muted">{p.to.detail}</span>}
+          </div>
+        </td>
+        <td>{p.reference}</td>
+        <td className="nowrap">{p.payment_date}</td>
+        <td className="nowrap">
+          {p.rail}
+          {p.batch && (
+            <div className="muted">
+              <a href={`/money/settlement/batches/${p.batch}`}>batch #{p.batch}</a>
+            </div>
+          )}
+        </td>
+        <td className="num nowrap">
+          <strong>{p.amount}</strong> {p.currency}
+          {p.fx_note && <div className="muted fx-note">{p.fx_note}</div>}
+        </td>
+        <td>
+          <span className={`status status-${p.status}`}>{p.status}</span>
+          {p.failure_reason && <div className="muted failure-reason">{p.failure_reason}</div>}
+        </td>
+        <td className="row-actions">
+          {p.can_change && (
+            <button className="small secondary" aria-expanded={editing} onClick={() => setEditing((e) => !e)}>
+              Change
+            </button>
+          )}{" "}
+          {p.can_cancel ? (
+            <button className="small secondary" disabled={cancel.isPending} onClick={() => cancel.mutate()}>
+              Cancel
+            </button>
+          ) : (
+            // Its file has gone to the bank; the answer is recorded in the Settlement app.
+            p.awaiting_bank && <span className="muted">Awaiting the bank</span>
+          )}
+        </td>
+      </tr>
+      {editing && (
+        <tr className="change-row">
+          <td colSpan={mixed ? 10 : 9}>
+            <ChangeForm p={p} data={data} apiPath={apiPath} base={base} say={say} done={() => setEditing(false)} />
+          </td>
+        </tr>
+      )}
+    </>
+  );
+}
+
+/** A pending one's new amount or date (nothing else can change), kept under its number. */
+function ChangeForm({
+  p,
+  data,
+  apiPath,
+  base,
+  say,
+  done,
+}: {
+  p: InstructionRow;
+  data: Data;
+  apiPath: string;
+  base: string;
+  say: (n: Notice | null) => void;
+  done: () => void;
+}) {
+  const queries = useQueryClient();
+  const [amount, setAmount] = useState(p.amount_plain);
+  const [date, setDate] = useState(p.payment_date_iso);
+  const [problem, setProblem] = useState<string | null>(null);
+  const min = p.by_check ? data.earliest_check : data.earliest;
+  const save = useMutation({
+    mutationFn: () => api.post<Done>(`${apiPath}/${p.id}/change`, { amount, payment_date: date }),
+    onSuccess: (d) => {
+      say({ text: d.message, isError: false });
+      done();
+      void queries.invalidateQueries({ queryKey: ["instructions", base] });
+    },
+    onError: (e) => setProblem(said(e)),
+  });
+  return (
+    <form
+      className="change-form"
+      aria-label={`Change #${p.id}`}
+      onSubmit={(e) => {
+        e.preventDefault();
+        setProblem(null);
+        save.mutate();
+      }}
+    >
+      {problem && <p className="form-error">{problem}</p>}
+      <label>
+        New amount <span className="hint">{p.currency}</span>
+        <input value={amount} onChange={(e) => setAmount(e.target.value)} inputMode="decimal" required />
+      </label>
+      <DateField label="New payment date" value={date} min={min} max={data.latest} onChange={setDate} />
+      <div className="inline-form">
+        <button type="submit" disabled={save.isPending}>
+          {save.isPending ? "Saving…" : "Save change"}
+        </button>
+        <button type="button" className="secondary" onClick={done}>
+          Close
+        </button>
+      </div>
+      <p className="muted">
+        Only the amount and the date can change, until the weekday before it's sent. To pay someone else, cancel it
+        and make a new one.
+      </p>
+    </form>
   );
 }
 

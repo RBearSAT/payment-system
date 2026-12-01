@@ -319,6 +319,21 @@ impl BrokerClient {
         .await
     }
 
+    /// Change a pending instruction's amount or payment date, before its window opens.
+    pub async fn change_instruction(
+        &self,
+        collection: Collection,
+        id: i64,
+        change: &crate::instructions::InstructionChange,
+    ) -> Result<Instruction, BrokerError> {
+        self.send(
+            self.http
+                .post(self.url(&format!("/v1/{}/{id}/change", collection.path())))
+                .json(change),
+        )
+        .await
+    }
+
     /// Accounts of every family the `families` list names (all, if it's empty), newest
     /// first. `None` means any status.
     pub async fn list_accounts(

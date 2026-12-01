@@ -375,13 +375,26 @@ def fx_instr(kind, amount, cur, d, c, ref="regression"):
     return instr(kind, amount, cur, d, c, ref, quote=q["id"], user=user)
 
 
-def set_status(iid, status):
+def not_sent_yet(iid):
+    """Pending instruction `iid`, made for the earliest date (its window opens at once, so
+    it's due in the next file), as if dated a day later: it can still be cancelled or
+    changed (cancel_change_tests checks the real rule)."""
+    psql("UPDATE payment_instructions SET payment_date = payment_date + 1, sends_on = "
+         "GREATEST(sends_on, (now() AT TIME ZONE 'America/New_York')::date + 1) "
+         f"WHERE id = {int(iid)} AND status = 'pending'")
+
+
+def set_status(iid, status, keep_window=False):
     """Cancel at the instruction's own path as a web app; anything else goes to the bank-result
     endpoint as the Settlement app (only completed / failed are accepted there)."""
     if status == "cancelled":
         s, js, text, loc = broker("GET", f"/v1/transactions/{iid}")
         if s != 200:
             return s, js, text, loc
+        # Most tests make payments for the earliest date: one they tidy away is cancelled
+        # as if it had been dated a day later.
+        if js["status"] == "pending" and not keep_window:
+            not_sent_yet(iid)
         return broker("POST", f"{kind_path(js['kind'])}/{iid}/cancel")
     return broker("POST", f"/v1/transactions/{iid}/result", {"status": status}, auth=True, user="alice")
 
@@ -1375,6 +1388,7 @@ def instruction_tests(A):
     s, _, _, _ = broker("POST", f"/v1/transfers/{pid}/cancel")
     check("and can't be cancelled there (404)", s == 404, str(s))
     check("... so it's still pending", broker("GET", f"/v1/transactions/{pid}")[1]["status"] == "pending")
+    not_sent_yet(pid)
     s, js, _, _ = broker("POST", f"/v1/payments/{pid}/cancel")
     check("cancelled at its own path", s == 200 and js["status"] == "cancelled", str(s))
     s, _, _, _ = broker("POST", f"/v1/transactions/{pid}/result", {"status": "cancelled"}, auth=True, user="alice")
@@ -1485,6 +1499,7 @@ def owner_tests():
     check("an admin pays between anyone's accounts", s == 201 and a["submitted_by"] == "alice", f"{s} {text[:160]}")
     s, _, _, _ = broker("GET", f"/v1/transactions/{a['id']}")
     check("regress-bot sees it: it touches their account", s == 200, str(s))
+    not_sent_yet(a["id"])
     s, _, text, _ = broker("POST", f"/v1/payments/{a['id']}/cancel")
     check("... but only whoever submitted it, or an admin, may cancel it (403)", s == 403, f"{s} {text[:120]}")
     s, _, _, _ = broker("POST", f"/v1/payments/{a['id']}/cancel", user="bob")
@@ -1666,6 +1681,7 @@ def book_payee_tests(R):
     bill = next((i for i in broker("GET", "/v1/bill-payments?limit=1")[1]), None)
     s, _, _, _ = broker("GET", f"/v1/instructions/{bill['id']}") if bill else (404, 0, 0, 0)
     check("... and a bill payment isn't in it (404)", s == 404, str(s))
+    not_sent_yet(t["id"])
     s, js, _, _ = broker("POST", f"/v1/instructions/{t['id']}/cancel")
     check("cancel one there", s == 200 and js["status"] == "cancelled", str(s))
     s, _, text, _ = broker("POST", "/v1/instructions", dict(body(R["Jane Doe"], R["Acme Supplies"]), kind="payment"))
@@ -2654,6 +2670,113 @@ def payment_date_tests(R):
     set_status(future["id"], "cancelled")
 
 
+def cancel_change_tests(R):
+    """Cancel or change (amount, date) a pending one until its window opens; it keeps its
+    number, and the old and new values are logged."""
+    start("Cancel and change, before it's sent")
+    today = eastern_today()
+    later = add_weekdays(today, 6)
+    body = {"amount_minor": 1_000, "currency": "USD", "debtor_account": R["Jane Doe"],
+            "creditor_account": R["Acme Supplies"], "reference": "to change", "payment_date": str(later)}
+    s, p, text, _ = broker("POST", "/v1/payments", body)
+    check("(a payment dated a week on)", s == 201, f"{s} {text[:160]}")
+    if s != 201:
+        return
+    pid = p["id"]
+    path = f"/v1/payments/{pid}/change"
+    s, js, text, _ = broker("POST", path, {"amount_minor": 1_250})
+    check("a new amount: changed in place, same number", s == 200 and js["id"] == pid
+          and js["amount_minor"] == 1_250 and js["payment_date"] == str(later), f"{s} {text[:200]}")
+    newer = add_weekdays(later, 2)
+    s, js, text, _ = broker("POST", path, {"payment_date": str(newer)})
+    check("a new date: and its window moves with it", s == 200 and js["payment_date"] == str(newer)
+          and js["sends_on"] == str(add_weekdays(newer, -1)), f"{s} {text[:200]}")
+    n = psql(f"SELECT string_agg(actor || '|' || detail, ' / ' ORDER BY id) FROM audit_log "
+             f"WHERE target = 'instruction {pid}' AND action = 'instruction.change'")
+    check("... each logged, old and new", n == f"regress-bot|amount 10.00 → 12.50 USD / "
+          f"regress-bot|payment date {later} → {newer}", n)
+    n = psql(f"SELECT string_agg(detail, ' / ' ORDER BY id) FROM audit_log "
+             f"WHERE target = 'payment_instructions {pid}' AND action = 'database.change'")
+    check("... and by the database itself, with the values", "amount_minor 1000 → 1250" in n
+          and f"payment_date {later} → {newer}" in n, n)
+    saturday = today + datetime.timedelta(days=(5 - today.weekday()) % 7 or 7)
+    for what, change, word in (("nothing", {}, "amount_minor"),
+                               ("the same again", {"amount_minor": 1_250}, "already"),
+                               ("a Saturday", {"payment_date": str(saturday)}, "weekday"),
+                               ("today", {"payment_date": str(today)}, "earliest"),
+                               ("zero", {"amount_minor": 0}, "more than zero"),
+                               ("over the ACH limit", {"amount_minor": 10_000_000_000}, "at most")):
+        s, _, text, _ = broker("POST", path, change)
+        check(f"... {what}: refused (400)", s == 400 and word in text, f"{s} {text[:160]}")
+    s, _, text, _ = broker("POST", path, {"amount_minor": 1_300, "creditor_account": R["Sam Saver"]})
+    check("... anything else (its payee): refused (400)", s == 400, f"{s} {text[:160]}")
+    s, _, _, _ = broker("POST", path, {"amount_minor": 1_300}, user="bob")
+    check("... someone else's: 404", s == 404)
+    s, _, _, _ = broker("POST", f"/v1/transfers/{pid}/change", {"amount_minor": 1_300})
+    check("... at another type's path: 404", s == 404)
+
+    # Through the Funds Transfer page's API (alice, an admin, may change anyone's).
+    s, js, _, _ = req(P["instructions"], "GET", "/api/transfers?status=pending")
+    row = next((r for r in (js or {}).get("rows", []) if r["id"] == str(pid)), None)
+    check("the page: Change and Cancel offered, with the amount and date to start from",
+          row and row["can_change"] and row["can_cancel"] and row["amount_plain"] == "12.50"
+          and row["payment_date_iso"] == str(newer), str(row)[:300])
+    s, js, _, _ = req(P["instructions"], "POST", f"/api/transfers/{pid}/change",
+                      body={"amount": "13.00", "payment_date": str(newer)})
+    check("... changed there", s == 200 and "changed: 13.00 USD" in js["message"], f"{s} {js}")
+    s, js, _, _ = req(P["instructions"], "POST", f"/api/transfers/{pid}/change",
+                      body={"amount": "13.00", "payment_date": str(newer)})
+    check("... nothing different: a 400 that says so", s == 400 and "Nothing to change" in js["message"],
+          f"{s} {js}")
+
+    # Its window opens: it's being sent.
+    psql("UPDATE payment_instructions SET sends_on = (now() AT TIME ZONE 'America/New_York')::date "
+         f"WHERE id = {pid}")
+    s, _, text, _ = broker("POST", path, {"amount_minor": 1_400})
+    check("once its window opens: no change (409, being sent)", s == 409 and "being sent" in text,
+          f"{s} {text[:160]}")
+    s, _, text, _ = set_status(pid, "cancelled", keep_window=True)
+    check("... nor cancel (409)", s == 409 and "being sent" in text, f"{s} {text[:160]}")
+    s, js, _, _ = req(P["instructions"], "GET", "/api/transfers?status=pending")
+    row = next((r for r in (js or {}).get("rows", []) if r["id"] == str(pid)), None)
+    check("... the page offers neither", row and not row["can_change"] and not row["can_cancel"], str(row)[:200])
+    write_file("ach")
+    got = broker("GET", f"/v1/transactions/{pid}")[1]
+    check("... and it goes in the file as changed (its binding made again)",
+          got["status"] == "submitted" and got["amount_minor"] == 1_300, str(got)[:200])
+
+    # A book transfer, cancelled before its date; a check, changed only to a date it can make.
+    s, bk, text, _ = broker("POST", "/v1/transfers", {
+        "amount_minor": 500, "currency": "USD", "debtor_account": R["Jane Doe"],
+        "creditor_account": R["Sam Saver"], "reference": "book to cancel", "payment_date": str(later)})
+    s, js, text, _ = set_status(bk["id"], "cancelled")
+    check("a book transfer before its date: cancelled", s == 200 and js["status"] == "cancelled",
+          f"{s} {text[:160]}")
+    s, chk, text, _ = broker("POST", "/v1/bill-payments", {
+        "amount_minor": 700, "currency": "USD", "debtor_account": R["Jane Doe"],
+        "creditor_account": R["Water Co"], "reference": "check to change",
+        "payment_date": str(add_weekdays(today, 10))})
+    check("(a check, dated 10 weekdays on)", s == 201 and chk["rail"] == "check", f"{s} {text[:160]}")
+    if s == 201:
+        s, _, text, _ = broker("POST", f"/v1/bill-payments/{chk['id']}/change",
+                               {"payment_date": str(add_weekdays(today, 3))})
+        check("... moved to 3 weekdays on: refused, a check needs 5 (400)", s == 400 and "5 weekdays" in text,
+              f"{s} {text[:160]}")
+        set_status(chk["id"], "cancelled")
+
+    # Abroad: the amount is what arrives; its dollar estimate moves with it.
+    s, eur, text, _ = fx_instr("payment", 10_000, "EUR", R["Jane Doe"], R["Belgique SA"], "abroad to change")
+    if s == 201:
+        psql(f"UPDATE payment_instructions SET payment_date = '{later}', sends_on = '{add_weekdays(later, -1)}' "
+             f"WHERE id = {eur['id']}")
+        s, js, text, _ = broker("POST", f"/v1/payments/{eur['id']}/change", {"amount_minor": 20_000})
+        before, after = eur["fx"]["source_amount_minor"], ((js or {}).get("fx") or {}).get("source_amount_minor", 0)
+        check("abroad: twice the euros, about twice the dollar estimate, the same fee and rate",
+              s == 200 and abs(after - 2 * before) <= 1 and js["fx"]["fee_minor"] == eur["fx"]["fee_minor"]
+              and js["fx"]["rate"] == eur["fx"]["rate"], f"{s} {before} -> {after} {text[:160]}")
+        set_status(eur["id"], "cancelled")
+
+
 def settlement_api_tests(R):
     start("Settlement API: authentication")
     s, _, _, _ = broker("GET", "/settlement", anon=True)
@@ -2802,9 +2925,11 @@ def settlement_api_tests(R):
     check("each one left out is in the audit log",
           psql(f"SELECT count(*) FROM audit_log WHERE action = 'settlement.binding_failed' "
                f"AND target = 'instruction {tid}'") == "5")
-    check("the database logs a change to who pays whom, whoever makes it (its columns, never values)",
-          psql(f"SELECT detail FROM audit_log WHERE action = 'database.change' AND target = 'payment_instructions {tid}' "
-               f"AND actor = 'payments' ORDER BY id LIMIT 1") == "changed amount_minor")
+    first = psql(f"SELECT detail FROM audit_log WHERE action = 'database.change' AND target = "
+                 f"'payment_instructions {tid}' AND actor = 'payments' ORDER BY id LIMIT 1")
+    check("the database logs a change to who pays whom, whoever makes it (its columns; the amount "
+          "and date with their values)", re.fullmatch(r"changed amount_minor \(amount_minor \d+ → \d+\)", first),
+          first)
     # A change the Broker makes itself is bound again: the biller's new address.
     s, _, text, _ = broker("PATCH", f"/v1/billers/{sb['id']}", {"address": addr("2 Api Way", "Boise", "ID", "83702")},
                            user="alice")
@@ -3379,8 +3504,9 @@ def migration_tests(keys, R):
               str([(e[1], e[3]) for e in lou_entry]))
     s, js, _, _ = broker("GET", "/v1/transactions?status=pending", port=P["broker2"])
     left = [i for i in js if i["reference"] == "legacy pending"] if s == 200 else []
-    check("the old instruction is still pending, and can be cancelled",
-          len(left) == 1 and broker("POST", f"/v1/payments/{left[0]['id']}/cancel", port=P["broker2"])[0] == 200,
+    check("the old instruction is still pending: dated the day it was made, so it's being sent "
+          "(no cancel, 409)",
+          len(left) == 1 and broker("POST", f"/v1/payments/{left[0]['id']}/cancel", port=P["broker2"])[0] == 409,
           str(left))
 
 
@@ -4588,7 +4714,7 @@ def database_tests(keys):
             ("rewrite a ledger entry", "UPDATE ledger_entries SET actor = 'mallory' WHERE false"),
             ("delete from the ledger", "DELETE FROM ledger_lines WHERE false"),
             ("change who an instruction pays", "UPDATE payment_instructions SET creditor_account = 'x' WHERE false"),
-            ("change an instruction's amount", "UPDATE payment_instructions SET amount_minor = 1 WHERE false"),
+            ("change an instruction's currency", "UPDATE payment_instructions SET currency = 'x' WHERE false"),
             ("change an account's routing number", "UPDATE external_accounts SET routing_number = 'x' WHERE false"),
             ("undo the bindings backfill", "UPDATE binding_backfills SET version = 0 WHERE false"),
             ("delete a binding", "DELETE FROM party_bindings WHERE false"),
@@ -4846,6 +4972,7 @@ def web_tests(R):
           and broker("GET", f"/v1/transactions/{oid}")[1]["kind"] == "payment", f"{s} {js}")
     if oid:
         set_status(oid, "cancelled")
+    not_sent_yet(pid)
     s, js, _, _ = req(P["instructions"], "GET", "/api/transfers?status=pending")
     row = next((r for r in js["rows"] if r["id"] == str(pid)), None)
     check("a pending one can be cancelled", row and row["can_cancel"] and not row["awaiting_bank"], str(row)[:200])
@@ -4903,6 +5030,7 @@ def web_tests(R):
     s, js, _, _ = req(P["instructions"], "GET", "/api/transfers")
     check("the bill payment doesn't show in Funds Transfer", not any(r["reference"] == "web bill" for r in js["rows"]))
     if bp:
+        not_sent_yet(bp)
         s, js, _, _ = req(P["billpay"], "POST", f"/api/bill-payments/{bp}/cancel", body={})
         check("cancel a bill payment", broker("GET", f"/v1/transactions/{bp}")[1]["status"] == "cancelled",
               f"{s} {js}")
@@ -5318,6 +5446,8 @@ def api_tests():
     s, js, _, _ = req(b, "POST", ft, body=new(home, "1.00", k))
     check("... the same form again (its key): the same one, not a second",
           s == 200 and js.get("id") == made, f"{s} {js} (first {made})")
+    if made:
+        not_sent_yet(made)
     s, js, _, _ = req(b, "GET", ft + "?status=pending")
     mine = [r for r in (js or {}).get("rows", []) if r["id"] == made]
     check("... it's pending, from the payer to the US bank, cancellable",
@@ -5890,6 +6020,7 @@ STEPS = [
     ("ledger", lambda c: ledger_tests(c["R"]), ("settlement",)),
     ("deposit-close", lambda c: deposit_close_tests(c["R"]), ()),
     ("payment-dates", lambda c: payment_date_tests(c["R"]), ("fx", "settlement", "billers")),
+    ("cancel-change", lambda c: cancel_change_tests(c["R"]), ("fx", "settlement", "billers")),
     ("access", lambda c: access_tests(c["R"]), ()),
     ("tls", lambda c: tls_tests(), ()),
     ("database", lambda c: database_tests(c["keys"]), ()),

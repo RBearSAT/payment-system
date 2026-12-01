@@ -79,7 +79,8 @@ pub async fn migrate(admin: &PgPool, password: &str) -> anyhow::Result<()> {
         (
             "GRANT UPDATE (status, failure_reason, settled_rate, settled_usd_minor, batch_id, \
              rail, binding, updated_at, source_amount_minor, fx_rate, fx_mid_rate, \
-             fx_margin_bps, fx_quote_id, fx_rate_source, fx_quoted_at, rate_fixed_at) \
+             fx_margin_bps, fx_quote_id, fx_rate_source, fx_quoted_at, rate_fixed_at, \
+             amount_minor, payment_date, sends_on) \
              ON payment_instructions TO %I",
             &[role],
         ),
