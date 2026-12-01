@@ -5,10 +5,11 @@
 //!
 //! | Method | Path                              | What                                          |
 //! |--------|-----------------------------------|-----------------------------------------------|
-//! | POST   | `/v1/{type}`                      | Create one (starts `pending`; a book transfer `completed`) |
+//! | POST   | `/v1/{type}`                      | Create one (starts `pending`, dated: see `common::dates`) |
 //! | GET    | `/v1/{type}`                      | List that type, newest first; `?status=&limit=` |
 //! | GET    | `/v1/{type}/{id}`                 | Fetch one (404 if it's another type)          |
-//! | POST   | `/v1/{type}/{id}/cancel`          | Cancel a pending one                          |
+//! | POST   | `/v1/{type}/{id}/cancel`          | Cancel a pending one, before its window opens |
+//! | POST   | `/v1/{type}/{id}/change`          | Change its amount or date, before its window opens |
 //! | GET    | `/v1/transactions`                | Every type, newest first; `?kind=&status=&limit=` |
 //! | GET    | `/v1/transactions/{id}`           | Fetch one, whatever its type                  |
 //! | POST   | `/v1/transactions/{id}/result`    | Record the bank's answer: completed / failed  |
@@ -19,8 +20,15 @@
 //!
 //! Every instruction records who submitted it (`submitted_by`, from their identity
 //! token). A user sees the ones they submitted and the ones that touch their own
-//! accounts (anyone else's is 404), uses only their own accounts, and cancels only what
-//! they submitted; an admin sees and cancels any. The Settlement app sees them all.
+//! accounts (anyone else's is 404), uses only their own accounts, and cancels or changes
+//! only what they submitted; an admin sees, cancels and changes any. The Settlement app
+//! sees them all.
+//!
+//! **Cancel and change** only until the instruction's window opens (`sends_on`, see
+//! `common::dates`): after that it's being sent (409). A change keeps its number: the
+//! amount, the payment date, or both, are updated in place, its binding made again, and
+//! the old and new values are in the audit log (`instruction.change`, and the
+//! database's own `database.change`). Nothing else about it can change.
 //!
 //! A payment to someone at this Bank (their EXT- payee entry, with this Bank's routing
 //! number) is booked on its date into their deposit account (see `account_checks.rs`). The
@@ -54,9 +62,9 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use common::instructions::{
-    Collection, IDEMPOTENCY_HEADER, Instruction, InstructionKind, InstructionStatus,
-    MAX_REASON_LEN, NewInstruction, NewTransaction, REPLAYED_HEADER, StatusChange,
-    valid_idempotency_key,
+    Collection, IDEMPOTENCY_HEADER, Instruction, InstructionChange, InstructionKind,
+    InstructionStatus, MAX_REASON_LEN, NewInstruction, NewTransaction, REPLAYED_HEADER,
+    StatusChange, valid_idempotency_key,
 };
 use serde::Deserialize;
 use sqlx::PgConnection;
@@ -91,6 +99,10 @@ pub fn routes(state: AppState) -> Router<AppState> {
             .route(
                 &format!("{base}/{{id}}/cancel"),
                 post(cancel).layer(Extension(collection)),
+            )
+            .route(
+                &format!("{base}/{{id}}/change"),
+                post(change).layer(Extension(collection)),
             );
     }
     router
@@ -776,13 +788,17 @@ async fn change_status(
     if collection.is_some_and(|c| !c.holds(current.kind)) {
         return Err(AppError::NotFound);
     }
-    if !current.rail.is_filed() {
+    // A book transfer never goes in a file: before its date it can only be cancelled.
+    if !current.rail.is_filed() && next != InstructionStatus::Cancelled {
         return Err(AppError::Conflict(format!(
-            "instruction {id} is a book transfer: it completed when it was made and can't be changed"
+            "instruction {id} is a book transfer: it's posted on its date, with no bank result"
         )));
     }
     if !current.status.can_become(next) {
         return Err(AppError::Conflict(refusal(id, current.status, next)));
+    }
+    if next == InstructionStatus::Cancelled && !current.changeable(common::dates::today()) {
+        return Err(AppError::Conflict(being_sent(&current)));
     }
     // A bank result only makes sense once the file has actually reached the outbox.
     if let Some(batch_id) = current.batch_id
@@ -835,6 +851,142 @@ async fn change_status(
     tx.commit().await?;
     tracing::info!(id, status = %next, "instruction status changed");
     Ok(Json(instruction))
+}
+
+/// Why `i`, pending but in its window, can no longer be cancelled or changed.
+fn being_sent(i: &Instruction) -> String {
+    format!(
+        "instruction {} is already being sent (from {}, for {}): it can't be cancelled or \
+         changed now",
+        i.id, i.sends_on, i.payment_date
+    )
+}
+
+/// `POST /v1/{type}/{id}/change`: a new amount or payment date (or both) for a pending
+/// instruction whose window hasn't opened, kept under its number. Whoever submitted it,
+/// or an admin.
+async fn change(
+    State(s): State<AppState>,
+    Extension(collection): Extension<Collection>,
+    Extension(caller): Extension<Caller>,
+    Extension(actor): Extension<Actor>,
+    Path(id): Path<i64>,
+    payload: Result<Json<InstructionChange>, JsonRejection>,
+) -> Result<Json<Instruction>, AppError> {
+    caller.require(Caller::App, "change instructions")?;
+    let wanted = body(payload)?;
+    if wanted.amount_minor.is_none() && wanted.payment_date.is_none() {
+        return Err(AppError::BadRequest(
+            "give a new amount_minor, a new payment_date, or both".into(),
+        ));
+    }
+    let scope = actor.scope()?;
+    let Json(seen) = fetch(&s, &scope, id, Some(collection.kinds())).await?;
+    if let Scope::Own(me) = &scope
+        && seen.submitted_by != **me
+    {
+        return Err(AppError::Forbidden(
+            "only whoever submitted an instruction, or an admin, may change it".into(),
+        ));
+    }
+    let mut tx = s.db.begin().await?;
+    let before = lock(&mut tx, id).await?;
+    let today = common::dates::today();
+    if before.status != InstructionStatus::Pending {
+        return Err(AppError::Conflict(format!(
+            "instruction {id} is {} and can't be changed",
+            before.status
+        )));
+    }
+    if !before.changeable(today) {
+        return Err(AppError::Conflict(being_sent(&before)));
+    }
+    let amount = wanted.amount_minor.unwrap_or(before.amount_minor);
+    if amount <= 0 {
+        return Err(AppError::BadRequest(
+            "the amount must be more than zero".into(),
+        ));
+    }
+    if amount > before.rail.max_amount_minor() {
+        return Err(AppError::BadRequest(format!(
+            "{} payments can be at most {} {}",
+            before.rail.label(),
+            common::money::format_amount(before.rail.max_amount_minor(), &before.currency),
+            before.currency
+        )));
+    }
+    let check = common::dates::by_check(before.rail);
+    let date = wanted.payment_date.unwrap_or(before.payment_date);
+    if wanted.payment_date.is_some()
+        && let Some(why) = common::dates::refuse(check, date, today)
+    {
+        return Err(AppError::BadRequest(why));
+    }
+    let sends_on = common::dates::window_opens(before.rail, date);
+    // Abroad, the amount is what arrives: its dollar estimate moves with it, at the rate
+    // it was made with (the rate itself is fixed when it's sent).
+    let source = match (&before.fx, amount != before.amount_minor) {
+        (Some(f), true) => {
+            let rate: rust_decimal::Decimal = f
+                .rate
+                .parse()
+                .map_err(|_| AppError::Internal(format!("instruction {id}: its rate")))?;
+            let usd = common::fx::source_for(amount, &f.source_currency, &before.currency, rate)
+                .map_err(AppError::BadRequest)?;
+            s.fx.check_wire_limit(before.rail, usd)?;
+            Some(usd)
+        }
+        (Some(f), false) => Some(f.source_amount_minor),
+        (None, _) => None,
+    };
+    if amount == before.amount_minor && date == before.payment_date {
+        return Err(AppError::BadRequest(
+            "that's what it already is: nothing to change".into(),
+        ));
+    }
+    sqlx::query(
+        "UPDATE payment_instructions
+         SET amount_minor = $2, source_amount_minor = $3, payment_date = $4, sends_on = $5,
+             updated_at = now()
+         WHERE id = $1",
+    )
+    .bind(id)
+    .bind(amount)
+    .bind(source)
+    .bind(date)
+    .bind(sends_on)
+    .execute(&mut *tx)
+    .await?;
+    if !crate::bindings::rebind_changed(&mut tx, &s.keys.binder, &before).await? {
+        return Err(AppError::Conflict(format!(
+            "instruction {id} isn't as the Broker wrote it (its binding doesn't check): an \
+             admin must look into it"
+        )));
+    }
+    let mut what = Vec::new();
+    if amount != before.amount_minor {
+        what.push(format!(
+            "amount {} → {} {}",
+            common::money::format_amount(before.amount_minor, &before.currency),
+            common::money::format_amount(amount, &before.currency),
+            before.currency
+        ));
+    }
+    if date != before.payment_date {
+        what.push(format!("payment date {} → {date}", before.payment_date));
+    }
+    audit::record(
+        &mut tx,
+        &actor,
+        "instruction.change",
+        &format!("instruction {id}"),
+        &what.join("; "),
+    )
+    .await?;
+    tx.commit().await?;
+    tracing::info!(id, "instruction changed: {}", what.join("; "));
+    // As the person sees it (`paid_into` only for whom it's theirs).
+    fetch(&s, &scope, id, Some(collection.kinds())).await
 }
 
 async fn lock(conn: &mut PgConnection, id: i64) -> Result<Instruction, AppError> {

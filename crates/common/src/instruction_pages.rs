@@ -193,7 +193,16 @@ pub(crate) struct Row {
     pub(crate) status: InstructionStatus,
     /// "Tue 1 Dec 2026".
     pub(crate) payment_date: String,
+    /// "2026-12-01", for the change form.
+    pub(crate) payment_date_iso: String,
+    /// Paid by check: a new date is 5 weekdays out at the earliest.
+    pub(crate) by_check: bool,
+    /// Can still be cancelled or changed: pending, its window not open yet, and the
+    /// viewer submitted it (or is an admin).
     pub(crate) can_cancel: bool,
+    pub(crate) can_change: bool,
+    /// The amount as typed back into the change form ("100.00" → "100.00").
+    pub(crate) amount_plain: String,
     /// Submitted: the bank's answer is recorded in the Settlement app.
     pub(crate) awaiting_bank: bool,
     /// Admins: the settlement batch it went in, for a link to its page.
@@ -206,6 +215,11 @@ pub(crate) struct Row {
 
 impl Row {
     fn new(i: Instruction, accounts: &HashMap<&str, &Account>) -> Self {
+        let today = crate::dates::today();
+        let mine = crate::users::acting_is_admin()
+            || crate::users::acting_user().is_some_and(|me| *me == *i.submitted_by);
+        let changeable = mine && i.changeable(today);
+        let amount_plain = money::format_amount(i.amount_minor, &i.currency).replace(',', "");
         let party = |account_ref: String| {
             let detail = accounts
                 .get(account_ref.as_str())
@@ -243,10 +257,13 @@ impl Row {
             reference: i.reference,
             rail: i.rail.label(),
             payment_date: i.payment_date.format("%a %-d %b %Y").to_string(),
-            // Whoever submitted it may cancel it, and an admin any (the Broker checks).
-            can_cancel: i.status.can_become(InstructionStatus::Cancelled)
-                && (crate::users::acting_is_admin()
-                    || crate::users::acting_user().is_some_and(|me| *me == *i.submitted_by)),
+            payment_date_iso: i.payment_date.to_string(),
+            by_check: crate::dates::by_check(i.rail),
+            // Whoever submitted it may cancel or change it, and an admin any, until it's
+            // being sent (the Broker checks).
+            can_cancel: changeable,
+            can_change: changeable,
+            amount_plain,
             submitted_by: i.submitted_by,
             awaiting_bank: i.status == InstructionStatus::Submitted,
             batch: i.batch_id.filter(|_| crate::users::acting_is_admin()),
@@ -672,6 +689,64 @@ pub(crate) fn created_message(made: &str, i: &Instruction) -> String {
 
 fn stale_quote(msg: &str) -> bool {
     msg.contains("quote") && (msg.contains("get a new one") || msg.contains("get your own"))
+}
+
+// ---- Change ----
+
+/// The change form: a new amount (as typed) and payment date ("2026-12-07").
+#[derive(Deserialize, Default)]
+pub(crate) struct ChangeForm {
+    #[serde(default)]
+    pub(crate) amount: String,
+    #[serde(default)]
+    pub(crate) payment_date: String,
+}
+
+/// Change instruction `id`: the message to show when it was, else why not (`Err` is for
+/// a failure to ask).
+pub(crate) async fn change_step(
+    pages: &'static InstructionPages,
+    ctx: &AppContext,
+    id: i64,
+    form: &ChangeForm,
+) -> Result<Result<String, String>, PageError> {
+    let current = ctx.broker.get_instruction(pages.collection, id).await?;
+    let amount = if form.amount.trim().is_empty() {
+        None
+    } else {
+        match money::parse_amount(&form.amount, &current.currency) {
+            Ok(a) if a != current.amount_minor => Some(a),
+            Ok(_) => None,
+            Err(e) => return Ok(Err(capitalize(&e))),
+        }
+    };
+    let date = match form_date(&form.payment_date) {
+        Ok(Some(d)) if d != current.payment_date => Some(d),
+        Ok(_) => None,
+        Err(e) => return Ok(Err(capitalize(&e))),
+    };
+    if amount.is_none() && date.is_none() {
+        return Ok(Err("Nothing to change: that's what it already is.".into()));
+    }
+    let change = crate::instructions::InstructionChange {
+        amount_minor: amount,
+        payment_date: date,
+    };
+    match ctx
+        .broker
+        .change_instruction(pages.collection, id, &change)
+        .await
+    {
+        Ok(i) => Ok(Ok(format!(
+            "{} #{id} changed: {} {} on {}.",
+            pages.kind_noun(i.kind),
+            money::format_amount(i.amount_minor, &i.currency),
+            i.currency,
+            i.payment_date.format("%a %-d %b %Y")
+        ))),
+        Err(BrokerError::Rejected(msg)) => Ok(Err(capitalize(&msg))),
+        Err(e) => Err(e.into()),
+    }
 }
 
 // ---- Cancel ----

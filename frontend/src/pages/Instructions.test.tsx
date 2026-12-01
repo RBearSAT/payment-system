@@ -32,7 +32,11 @@ const row: InstructionRow = {
   rail: "Book",
   status: "pending",
   payment_date: "Tue 1 Dec 2026",
+  payment_date_iso: "2026-12-01",
+  by_check: false,
   can_cancel: true,
+  can_change: true,
+  amount_plain: "100.00",
   awaiting_bank: false,
   batch: null,
   fx_note: null,
@@ -180,6 +184,38 @@ test("the payment date: the earliest by default, later by check, typed or picked
   fireEvent.click(screen.getByRole("button", { name: "Create transfer" }));
   expect(await screen.findByText("Payment #9 scheduled.")).toBeTruthy();
   expect(calls.find((c) => c.method === "POST")!.body).toMatchObject({ payment_date: "2026-12-10" });
+});
+
+test("Change: a new amount and date for a pending one, kept under its number", async () => {
+  const calls = show("/money/transfers", (c) =>
+    c.method === "POST"
+      ? Response.json({ message: "Transfer #7 changed: 120.00 USD on Thu 3 Dec 2026.", id: "7" })
+      : undefined,
+  );
+  await screen.findByText("Bob · Savings deposit XXXXXX0008");
+  fireEvent.click(screen.getByRole("button", { name: "Change" }));
+  const amount = screen.getByLabelText(/^New amount/) as HTMLInputElement;
+  expect(amount.value).toBe("100.00");
+  expect((screen.getByLabelText(/^New payment date/) as HTMLInputElement).value).toBe("2026-12-01");
+  fireEvent.change(amount, { target: { value: "120" } });
+  fireEvent.change(screen.getByLabelText(/^New payment date/), { target: { value: "2026-12-03" } });
+  fireEvent.click(screen.getByRole("button", { name: "Save change" }));
+  expect(await screen.findByText("Transfer #7 changed: 120.00 USD on Thu 3 Dec 2026.")).toBeTruthy();
+  const post = calls.find((c) => c.method === "POST")!;
+  expect(post.path).toBe("/money/transfers/api/transfers/7/change");
+  expect(post.body).toEqual({ amount: "120", payment_date: "2026-12-03" });
+  expect(screen.queryByLabelText(/^New amount/)).toBeNull();
+});
+
+test("being sent: no Change or Cancel", async () => {
+  show("/money/transfers", (c) =>
+    c.method === "GET" && c.path.endsWith("/api/transfers")
+      ? Response.json({ ...list, rows: [{ ...row, can_cancel: false, can_change: false }] })
+      : undefined,
+  );
+  await screen.findByText("Bob · Savings deposit XXXXXX0008");
+  expect(screen.queryByRole("button", { name: "Change" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Cancel" })).toBeNull();
 });
 
 test("a weekend typed in is flagged", async () => {

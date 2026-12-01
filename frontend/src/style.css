@@ -302,3 +302,9 @@ button:disabled { opacity: 0.45; cursor: not-allowed; filter: none; }
 .calendar td button:hover:not(:disabled) { border-color: var(--accent); }
 .calendar td button[aria-pressed="true"] { background: var(--accent); color: #fff; }
 .calendar td button:disabled { color: var(--unknown); opacity: 0.45; cursor: not-allowed; }
+
+/* Changing a pending payment: its row opens a small form below it. */
+.change-row td { background: var(--bg); }
+.change-form { display: grid; gap: 10px; max-width: 30rem; padding: 6px 0; }
+.change-form label { display: grid; gap: 4px; font-weight: 500; font-size: 0.9rem; }
+.change-form input { max-width: 12rem; }

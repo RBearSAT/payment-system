@@ -8,6 +8,7 @@
 //! | POST   | `/transfers`             | Create one (the form's fields) → [`InstructionStep`]  |
 //! | POST   | `/transfers/confirm`     | Pay abroad at a quote (its hidden fields) → [`InstructionStep`] |
 //! | POST   | `/transfers/{id}/cancel` | Cancel a pending one → `Done`                         |
+//! | POST   | `/transfers/{id}/change` | A new amount or date (`{amount, payment_date}`) → `Done` |
 //!
 //! The page makes each form's idempotency key (a UUID), and keeps it through a refusal
 //! or a quote, so the same form sent twice makes one instruction. A refusal is a 400
@@ -47,6 +48,10 @@ pub fn routes(pages: &'static InstructionPages) -> Router<AppContext> {
         .route(
             &format!("/{}/{{id}}/cancel", pages.slug),
             post(move |State(ctx), Path(id)| cancel(pages, ctx, id)),
+        )
+        .route(
+            &format!("/{}/{{id}}/change", pages.slug),
+            post(move |State(ctx), Path(id), Json(form)| change(pages, ctx, id, form)),
         )
 }
 
@@ -117,7 +122,15 @@ pub struct InstructionRow {
     pub status: String,
     /// "Tue 1 Dec 2026": the day it should arrive.
     pub payment_date: String,
+    /// "2026-12-01": the change form's date.
+    pub payment_date_iso: String,
+    /// Paid by check: a new date is `earliest_check` at the soonest.
+    pub by_check: bool,
+    /// Pending and not being sent yet, and the viewer's to change (or an admin).
     pub can_cancel: bool,
+    pub can_change: bool,
+    /// The amount, as the change form starts ("100.00", no thousands separators).
+    pub amount_plain: String,
     /// Its file has gone to the bank: the answer is recorded in the Settlement app.
     pub awaiting_bank: bool,
     /// The settlement batch it went in (admins only).
@@ -146,7 +159,11 @@ impl From<ip::Row> for InstructionRow {
             rail: r.rail.into(),
             status: r.status.to_string(),
             payment_date: r.payment_date,
+            payment_date_iso: r.payment_date_iso,
+            by_check: r.by_check,
             can_cancel: r.can_cancel,
+            can_change: r.can_change,
+            amount_plain: r.amount_plain,
             awaiting_bank: r.awaiting_bank,
             batch: r.batch.map(|b| b.to_string()),
             fx_note: r.fx_note,
@@ -351,6 +368,21 @@ async fn confirm(
             answer(pages, &ctx, step, &form.reference, &form.payment_date, &key).await
         }
         Confirmed::Refused(msg) => Err(refused(msg)),
+    }
+}
+
+async fn change(
+    pages: &'static InstructionPages,
+    ctx: AppContext,
+    id: i64,
+    form: ip::ChangeForm,
+) -> Result<Json<Done>, ApiError> {
+    match ip::change_step(pages, &ctx, id, &form).await? {
+        Ok(message) => Ok(Json(Done {
+            message,
+            id: id.to_string(),
+        })),
+        Err(why) => Err(refused(why)),
     }
 }
 

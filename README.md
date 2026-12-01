@@ -213,7 +213,9 @@ Every instruction moves money from a **debtor** account (money comes from) to a
   Book, ACH and checks are in USD. Each rail has a maximum amount (ACH $99,999,999.99,
   checks $999,999.99, Bacs £20m, SEPA €999,999,999.99, and a wire may cost at most
   `WIRE_LIMIT_USD`, $10m by default).
-- **No delete.** Financial records are cancelled, never removed.
+- **No delete.** Financial records are cancelled, never removed. Before it's sent, a
+  pending one's amount or date can change (see [Payment dates](#payment-dates)); nothing
+  else about it can.
 - **Never made twice.** Creating an instruction needs an `Idempotency-Key` header: a new
   random key (a UUID fits; 16-64 letters, digits, `-` or `_`) for each instruction you
   mean to make, and the same key again for a retry. The same key and request again
@@ -252,6 +254,9 @@ curl $CA -H "$APP" -H "$WHO" "$B/v1/payments?status=pending&limit=20"
 curl $CA -H "$APP" -H "$WHO" "$B/v1/transactions?kind=transfer"
 # Cancel a pending one at its own kind's path (a payment's ID under /v1/transfers is 404)
 curl $CA -X POST $B/v1/payments/1/cancel -H "$APP" -H "$WHO"
+# Change its amount or date, before its window opens
+curl $CA -X POST $B/v1/payments/1/change -H "$APP" -H "$WHO" -H 'content-type: application/json' \
+  -d '{"amount_minor": 1250, "payment_date": "2026-12-09"}'
 ```
 
 Errors are always JSON: `{"error": "..."}` with 400 (invalid input), 401 (no token, or an
@@ -274,8 +279,26 @@ earliest). **On the pages** the form has a **Payment date**: type it (2026-12-07
 12/07/2026) or pick it from a calendar that offers only the weekdays allowed
 (`frontend/src/DateField.tsx`). It starts at the earliest, and moves to 5 weekdays out
 when the payee is a biller paid by check. The lists show each one's pay date, and a
-quote abroad says it's an estimate (its rate is fixed when it's sent). Each instruction shows its `payment_date` and `sends_on` (when its window
-opens). Until then nothing is held and nothing is checked; from then on it's being sent:
+quote abroad says it's an estimate (its rate is fixed when it's sent).
+
+Each instruction shows its `payment_date` and `sends_on` (when its window opens). Until
+then nothing is held and nothing is checked, and it can still be **cancelled** or
+**changed**:
+
+- **Cancel** (`POST /v1/{type}/{id}/cancel`): marked cancelled, never deleted.
+- **Change** (`POST /v1/{type}/{id}/change`, `{"amount_minor"}`, `{"payment_date"}` or
+  both): only the amount and the date can change, in place, under the same number. A new
+  date follows the same rules as a new payment, and its window moves with it. Abroad the
+  amount is what arrives, so its dollar estimate moves too, at the rate it was made with.
+  The Broker makes its binding again, and the audit log has the old and new values: the
+  Broker's own `instruction.change` ("amount 10.00 → 12.50 USD"), and the database's
+  `database.change`, with the values for these two columns. To pay someone else, cancel
+  it and make a new one.
+- Either one is for whoever submitted it, or an admin. On the pages a pending one not
+  yet in its window has **Change** (a new amount, and a date from the same calendar) and
+  **Cancel**.
+
+Once its window opens both are refused (409: "already being sent"), and it's being sent:
 
 - **In a file:** the Settlement app's claim takes only instructions whose window has
   opened, fixes each payment abroad's rate (see below), then checks each one's money:
@@ -746,6 +769,7 @@ numbers. The Broker's role may add and read rows but never change or delete them
 | `account.open`, `account.status`, `account.owner` | an account is opened, frozen, unfrozen, closed or given to someone else |
 | `instruction.create`, `instruction.status` | an instruction is created, cancelled, completed or failed (the Broker's own, as it's sent, by `broker`) |
 | `instruction.rate` | a payment abroad's rate is fixed as it's sent (with the estimate it replaced) |
+| `instruction.change` | a pending one's amount or payment date is changed (old → new) |
 | `settlement.claim`, `settlement.written`, `settlement.release`, `settlement.finish_by_hand` | a batch is claimed, its file written, the claim given back, or an admin finishes it |
 | `settlement.binding_failed` | a claim left an instruction out because its bindings don't check |
 | `keys.rotate` | the numbers and fingerprints moved to new keys |
@@ -1189,7 +1213,7 @@ logs, only in the transaction files.
 
 **Running some areas.** `--only` takes area names (`owners`, `fx`, `settlement`, `book`,
 `billers`, `correspondent`, `recovery`, `stuck-batches`, `idempotency`, `migration`,
-`settlement-api`, `ledger`, `deposit-close`, `payment-dates`, `access`, `tls`, `database`,
+`settlement-api`, `ledger`, `deposit-close`, `payment-dates`, `cancel-change`, `access`, `tls`, `database`,
 `audit`, `request-ids`, `web`, `web-fx`, `bank`, `api`, `identity`, `leak`, `tokens`,
 `rotation`; `--help` lists them). Each area runs with the areas it needs first, and passes
 on its own. A PR runs everything. A new area goes in `STEPS`, naming what it needs.
@@ -1249,7 +1273,8 @@ instruction call also needs the person's identity token.
 | POST | `/v1/{type}` | app | Create one (`payments`, `transfers`, `disbursements` or `bill-payments`; no `kind` in the body; `fx_quote_id` abroad), or at `instructions` a payment or transfer, whichever it is; 201 (a book transfer comes back `completed`) |
 | GET | `/v1/{type}` | app, settlement | That type, newest first (`instructions`: payments and transfers). `?status=`, `?limit=` (1–200, default 50) |
 | GET | `/v1/{type}/{id}` | app, settlement | Fetch one; 404 if it's another type |
-| POST | `/v1/{type}/{id}/cancel` | app | Cancel a pending one; 403 for a user who didn't submit it |
+| POST | `/v1/{type}/{id}/cancel` | app | Cancel a pending one before its window opens (409 after); 403 for a user who didn't submit it |
+| POST | `/v1/{type}/{id}/change` | app | `{amount_minor?, payment_date?}`: change it in place before its window opens (409 after); 403 for a user who didn't submit it |
 | GET | `/v1/transactions`, `/v1/transactions/{id}` | app, settlement | Every type, newest first (`?kind=`, `?status=`, `?limit=`); one, whatever its type |
 | POST | `/v1/transactions/{id}/result` | settlement | `{"status": "completed" \| "failed"}` for a `submitted` one. ACH and check: a named admin; abroad: the app's poller only |
 | POST | `/v1/fx/quotes` | app | Quote a payment abroad; 201, 503 if the correspondent can't be reached |
@@ -1334,7 +1359,8 @@ Bank's own pages (403 otherwise); a refusal is a 400 whose `message` says why.
 | GET | `/api/{kind}?status=` | The list, the pickers and the page's words |
 | POST | `/api/{kind}` | Create one (`{amount, currency, debtor_account, creditor_account, reference, idempotency_key}`): created, or a quote to confirm for a payee abroad |
 | POST | `/api/{kind}/confirm` | Pay abroad at a quote |
-| POST | `/api/{kind}/{id}/cancel` | Cancel a pending one |
+| POST | `/api/{kind}/{id}/cancel` | Cancel a pending one, before it's sent |
+| POST | `/api/{kind}/{id}/change` | A new amount or date (`{amount, payment_date}`), before it's sent |
 
 **Bill Payment's My bills and Billers**
 

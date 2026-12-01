@@ -9,7 +9,23 @@ kind: string, created: string, submitted_by: string, from: InstructionParty, to:
 /**
  * "Tue 1 Dec 2026": the day it should arrive.
  */
-payment_date: string, can_cancel: boolean, 
+payment_date: string, 
+/**
+ * "2026-12-01": the change form's date.
+ */
+payment_date_iso: string, 
+/**
+ * Paid by check: a new date is `earliest_check` at the soonest.
+ */
+by_check: boolean, 
+/**
+ * Pending and not being sent yet, and the viewer's to change (or an admin).
+ */
+can_cancel: boolean, can_change: boolean, 
+/**
+ * The amount, as the change form starts ("100.00", no thousands separators).
+ */
+amount_plain: string, 
 /**
  * Its file has gone to the bank: the answer is recorded in the Settlement app.
  */
