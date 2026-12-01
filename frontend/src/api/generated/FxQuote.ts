@@ -7,7 +7,11 @@ export type FxQuote = { quote_id: string,
 /**
  * What arrives, in minor units (a string, like every number sent back).
  */
-amount_minor: string, currency: string, debtor_account: string, creditor_account: string, reference: string, idempotency_key: string, from: string, to: string, source_currency: string, target_currency: string, send: string, fee: string, total: string, receive: string, rate: string, mid_rate: string, 
+amount_minor: string, currency: string, debtor_account: string, creditor_account: string, reference: string, 
+/**
+ * "2026-12-07", or empty for the earliest.
+ */
+payment_date: string, idempotency_key: string, from: string, to: string, source_currency: string, target_currency: string, send: string, fee: string, total: string, receive: string, rate: string, mid_rate: string, 
 /**
  * The Bank's margin: "0.50%".
  */

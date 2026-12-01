@@ -165,6 +165,8 @@ fn choice_label(a: &Account) -> String {
 pub(crate) struct Choice {
     pub(crate) account_ref: String,
     pub(crate) label: String,
+    /// Paid by check (a biller with an address only): dated 5 weekdays out at the earliest.
+    pub(crate) by_check: bool,
 }
 
 /// One side of an instruction, as shown: the reference plus what it is.
@@ -189,6 +191,8 @@ pub(crate) struct Row {
     pub(crate) currency: String,
     pub(crate) rail: &'static str,
     pub(crate) status: InstructionStatus,
+    /// "Tue 1 Dec 2026".
+    pub(crate) payment_date: String,
     pub(crate) can_cancel: bool,
     /// Submitted: the bank's answer is recorded in the Settlement app.
     pub(crate) awaiting_bank: bool,
@@ -238,6 +242,7 @@ impl Row {
             to,
             reference: i.reference,
             rail: i.rail.label(),
+            payment_date: i.payment_date.format("%a %-d %b %Y").to_string(),
             // Whoever submitted it may cancel it, and an admin any (the Broker checks).
             can_cancel: i.status.can_become(InstructionStatus::Cancelled)
                 && (crate::users::acting_is_admin()
@@ -303,6 +308,8 @@ pub(crate) async fn load(
             .map(|a| Choice {
                 account_ref: a.account_ref.clone(),
                 label: choice_label(a),
+                by_check: a.kind == AccountKind::Biller
+                    && a.details.paid_by == Some(crate::billers::PaidBy::Check),
             })
             .collect()
     };
@@ -337,10 +344,24 @@ pub(crate) struct NewForm {
     pub(crate) creditor_account: String,
     #[serde(default)]
     pub(crate) reference: String,
+    /// "2026-12-07", or empty for the earliest (see `dates`).
+    #[serde(default)]
+    pub(crate) payment_date: String,
     /// One per form shown, kept through a refusal or a quote, so the same form sent
     /// twice makes one instruction (see `IDEMPOTENCY_HEADER`).
     #[serde(default)]
     pub(crate) idempotency_key: String,
+}
+
+/// A form's payment date: none (the earliest) when it's blank.
+pub(crate) fn form_date(raw: &str) -> Result<Option<chrono::NaiveDate>, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    chrono::NaiveDate::parse_from_str(raw, "%Y-%m-%d")
+        .map(Some)
+        .map_err(|_| format!("the payment date {raw:?} isn't a date like 2026-12-07"))
 }
 
 impl Default for NewForm {
@@ -351,6 +372,7 @@ impl Default for NewForm {
             debtor_account: String::new(),
             creditor_account: String::new(),
             reference: String::new(),
+            payment_date: String::new(),
             idempotency_key: new_idempotency_key(),
         }
     }
@@ -380,7 +402,7 @@ impl NewForm {
             creditor_account: self.creditor_account.clone(),
             reference: self.reference.clone(),
             fx_quote_id: None,
-            payment_date: None,
+            payment_date: form_date(&self.payment_date)?,
         }
         .normalized()
     }
@@ -555,6 +577,8 @@ pub(crate) struct ConfirmForm {
     #[serde(default)]
     pub(crate) reference: String,
     #[serde(default)]
+    pub(crate) payment_date: String,
+    #[serde(default)]
     pub(crate) idempotency_key: String,
 }
 
@@ -586,7 +610,8 @@ pub(crate) async fn confirm_step(
         creditor_account: form.creditor_account.clone(),
         reference: form.reference.clone(),
         fx_quote_id: Some(form.quote_id.clone()),
-        payment_date: None,
+        payment_date: form_date(&form.payment_date)
+            .map_err(|e| PageError::BadRequest(capitalize(&e)))?,
     }
     .normalized()
     .map_err(|e| PageError::BadRequest(capitalize(&e)))?;

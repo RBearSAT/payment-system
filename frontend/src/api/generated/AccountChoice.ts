@@ -4,4 +4,8 @@ export type AccountChoice = { account_ref: string,
 /**
  * Masked: "Bob checking · XXXXXX0007", and a fee for one abroad.
  */
-label: string, };
+label: string, 
+/**
+ * Paid by check: dated `earliest_check` at the earliest.
+ */
+by_check: boolean, };

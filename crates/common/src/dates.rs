@@ -73,6 +73,11 @@ pub fn earliest(check: bool, today: NaiveDate) -> NaiveDate {
     add_weekdays(today, if check { CHECK_LEAD_DAYS as i32 } else { 1 })
 }
 
+/// The latest payment date for one made `today`: a year on.
+pub fn latest(today: NaiveDate) -> NaiveDate {
+    today + Duration::days(366)
+}
+
 /// The day a payment dated `date` on `rail` enters its window: from then on it's being
 /// sent and can't change.
 pub fn window_opens(rail: Rail, date: NaiveDate) -> NaiveDate {
@@ -101,7 +106,7 @@ pub fn refuse(check: bool, date: NaiveDate, today: NaiveDate) -> Option<String> 
         } else {
             format!("the earliest payment date is {first}, the next weekday")
         })
-    } else if date > today + Duration::days(366) {
+    } else if date > latest(today) {
         Some("the payment date can be at most a year away".into())
     } else {
         None

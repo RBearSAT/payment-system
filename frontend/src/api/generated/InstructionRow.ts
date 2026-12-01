@@ -5,7 +5,11 @@ export type InstructionRow = { id: string,
 /**
  * "Payment" or "Transfer" (shown when `mixed`).
  */
-kind: string, created: string, submitted_by: string, from: InstructionParty, to: InstructionParty, reference: string, amount: string, currency: string, rail: string, status: string, can_cancel: boolean, 
+kind: string, created: string, submitted_by: string, from: InstructionParty, to: InstructionParty, reference: string, amount: string, currency: string, rail: string, status: string, 
+/**
+ * "Tue 1 Dec 2026": the day it should arrive.
+ */
+payment_date: string, can_cancel: boolean, 
 /**
  * Its file has gone to the bank: the answer is recorded in the Settlement app.
  */

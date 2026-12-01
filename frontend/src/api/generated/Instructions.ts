@@ -27,4 +27,10 @@ add_account: HeaderLink | null,
  * Fixed text from the app's code, never user input. Plain text, not HTML: a link is
  * written `[label](/path)` (see `instruction_pages::note_is_plain`).
  */
-form_note: string, filter: string | null, rows: Array<InstructionRow>, limit: number, from_choices: Array<AccountChoice>, to_choices: Array<AccountChoice>, };
+form_note: string, filter: string | null, rows: Array<InstructionRow>, limit: number, from_choices: Array<AccountChoice>, to_choices: Array<AccountChoice>, 
+/**
+ * The payment date picker's bounds ("2026-12-01"): the earliest for a payment made
+ * now (the next weekday), the earliest by check (5 weekdays), and the latest (a
+ * year). Weekdays only (see `dates`).
+ */
+earliest: string, earliest_check: string, latest: string, };
