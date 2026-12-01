@@ -6,10 +6,10 @@
 //!
 //! | Debtor → Creditor          | Rail | |
 //! |----------------------------|------|-|
-//! | ACC → ACC                  | Book | completed at once, in the transaction that creates it |
+//! | ACC → ACC                  | Book | posted on its payment date (`sending.rs`) |
 //! | ACC → EXT at this Bank     | Book | into the deposit account with the payee's number (below) |
 //! | ACC ↔ EXT US bank          | ACH  | pending, then a NACHA file |
-//! | ACC → ACC credit card      | Book | completed at once; bill payments only (EXT → it is refused) |
+//! | ACC → ACC credit card      | Book | posted on its date; bill payments only (EXT → it is refused) |
 //! | ACC → BIL, biller with bank details | ACH | to the biller's bank account; bill payments only |
 //! | ACC → BIL, biller with an address only | Check | a check mailed to it; bill payments only |
 //! | ACC → EXT foreign, UK      | Bacs | through the correspondent, in GBP, at a quoted rate |

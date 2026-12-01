@@ -5,6 +5,7 @@
 //! - [`account_rules`]: checks for routing numbers, sort codes, IBANs, BICs and cards.
 //! - [`billers`]: the biller directory, and how each biller is paid (check or ACH).
 //! - [`broker`]: the types the Broker returns and a typed client the web apps use to call it.
+//! - [`dates`]: payment dates, weekdays, and when a payment can no longer change.
 //! - [`instructions`]: payment instructions (payments, transfers, disbursements) and their rules.
 //! - [`instruction_pages`] and [`instruction_api`]: the list / create / cancel API for one
 //!   collection of instructions.
@@ -52,6 +53,7 @@ pub mod bank_identity;
 pub mod billers;
 pub mod broker;
 pub mod correspondent;
+pub mod dates;
 pub mod fx;
 pub mod html;
 pub mod identity_token;

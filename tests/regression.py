@@ -221,6 +221,17 @@ def identity_token(name):
 INSTRUCTION_CREATE = re.compile(r"/v1/(payments|transfers|disbursements|bill-payments|instructions)")
 
 
+def books_due(iid):
+    """Book transfer `iid` is posted on its date: make that today, and wait for the Broker
+    (BOOK_POST_SECONDS=1) to post it."""
+    psql("UPDATE payment_instructions SET payment_date = (now() AT TIME ZONE 'America/New_York')::date, "
+         f"sends_on = (now() AT TIME ZONE 'America/New_York')::date WHERE id = {int(iid)} AND status = 'pending'")
+    for _ in range(80):
+        if psql(f"SELECT status FROM payment_instructions WHERE id = {int(iid)}") != "pending":
+            return
+        time.sleep(0.1)
+
+
 def broker(method, path, body=None, raw=None, auth=False, token=None, anon=False, user=...,
            headers=None, port=None):
     """A Broker call with the web apps' token; `auth` = the Settlement token instead,
@@ -245,6 +256,15 @@ def broker(method, path, body=None, raw=None, auth=False, token=None, anon=False
         if t:
             h["x-identity-token"] = t
     out = req(port or P["broker"], method, path, body=body, raw=raw, headers=h)
+    # A book transfer is posted on its date; one made without a date, the earliest (the
+    # next weekday), is posted at once here, as most tests expect of money that stays at
+    # the Bank (payment_date_tests checks the waiting).
+    if (method == "POST" and INSTRUCTION_CREATE.fullmatch(path.split("?")[0]) and out[0] == 201
+            and isinstance(out[1], dict) and out[1].get("rail") == "book" and out[1].get("status") == "pending"
+            and not (isinstance(body, dict) and body.get("payment_date")) and not port):
+        books_due(out[1]["id"])
+        again = req(P["broker"], "GET", f"/v1/transactions/{out[1]['id']}", headers=h)
+        out = (out[0], again[1], out[2], out[3])
     # A new deposit starts at $0 in the ledger, and a new card owes nothing: the tests fund
     # each deposit they open (an admin's cash deposit) and charge each card up to its limit,
     # so payments from the one and to the other aren't refused, unless told not to.
@@ -679,7 +699,7 @@ def boot():
                                     APP_TOKEN=APP_TOKEN,
                                     IDENTITY_PUBLIC_KEY=IKEYS["IDENTITY_PUBLIC_KEY"],
                                     CORRESPONDENT_URL=f"https://127.0.0.1:{P['correspondent']}",
-                                    CORRESPONDENT_TOKEN=CORRESPONDENT_TOKEN, FX_EXPIRY_SECONDS="1", **ca))
+                                    CORRESPONDENT_TOKEN=CORRESPONDENT_TOKEN, BOOK_POST_SECONDS="1", **ca))
     check("Broker starts as the broker role", wait_up(P["broker"]))
     # Identity: its own database (an older Broker's users copied in). Everyone signs in there.
     identity_setup(alice_pw)
@@ -1702,8 +1722,10 @@ def book_payee_tests(R):
     s, js, _, _ = req(P["instructions"], "POST", "/api/transfers", headers={"authorization": BOB_AUTH},
                       body={"amount": "4.00", "currency": "USD", "debtor_account": bob_dep["account_ref"],
                             "creditor_account": payee["account_ref"], "reference": "web lunch"})
-    check("bob pays Sam on the page: a payment, booked at once", s == 200 and js["message"].startswith("Payment #")
-          and "booked at once" in js["message"], f"{s} {js}")
+    check("bob pays Sam on the page: a payment, booked on its date", s == 200 and js["message"].startswith("Payment #")
+          and "booked that day" in js["message"], f"{s} {js}")
+    if s == 200:
+        books_due(js["id"])
 
 
 def fx_tests(R):
@@ -1776,7 +1798,7 @@ def fx_tests(R):
         used = psql(f"SELECT used_at IS NOT NULL FROM fx_quotes WHERE id = '{q['id']}'")
         check("... and the quote is used up", used == "t", used)
         n = psql(f"SELECT count(*) FROM audit_log WHERE target = 'instruction {w['id']}' "
-                 f"AND detail LIKE '%at 148.7475 plus a fee of 25.00 USD (quote {q['id']})%'")
+                 f"AND detail LIKE '%at 148.7475 plus a fee of 25.00 USD (quote {q['id']};%'")
         check("... and the log says at what rate, and the fee", n == "1", n)
         s2, _, text, _ = instr("payment", 15_000, "JPY", R["Jane Doe"], R["Tokyo Trading"], "again", quote=q["id"])
         check("a quote can't be used twice (409)", s2 == 409 and "used" in text, f"{s2} {text[:160]}")
@@ -1811,8 +1833,9 @@ def fx_tests(R):
     check("every wire has its quote", n == "0", n)
     try:
         psql("INSERT INTO payment_instructions (kind, amount_minor, currency, debtor_account, creditor_account, "
-             f"reference, rail, status, fx_rate, submitted_by) VALUES ('payment', 1, 'JPY', '{R['Jane Doe']}', "
-             f"'{R['Tokyo Trading']}', 'half', 'wire', 'pending', 1, 'regress-bot')")
+             f"reference, rail, status, fx_rate, submitted_by, payment_date, sends_on) VALUES ('payment', 1, 'JPY', "
+             f"'{R['Jane Doe']}', '{R['Tokyo Trading']}', 'half', 'wire', 'pending', 1, 'regress-bot', "
+             "current_date + 7, current_date)")
         check("the database refuses half the FX details", False, "inserted")
     except RuntimeError as e:
         check("the database refuses half the FX details", "fx_all_or_nothing" in str(e), str(e)[:200])
@@ -2358,13 +2381,17 @@ def ledger_tests(R):
                                                  "account_number": "55544433", "account_type": "checking"})
     PLAIN.add("55544433")
     e = ext["account_ref"]
-    s, _, text, _ = instr("payment", 1_000, "USD", d1["account_ref"], e, "ledger-short")
-    check("a payment from it is refused: insufficient funds (400), saying what's there",
-          s == 400 and "insufficient funds" in text and "0.00 USD available" in text, f"{s} {text[:200]}")
-    n = psql("SELECT count(*) FROM payment_instructions WHERE reference = 'ledger-short'")
-    check("... and nothing was made", n == "0", n)
-    s, _, text, _ = instr("transfer", 1_000, "USD", d1["account_ref"], d2["account_ref"], "ledger-short")
-    check("... nor a book transfer (400)", s == 400 and "insufficient funds" in text, f"{s} {text[:200]}")
+    # The money is checked as a payment is sent, not when it's made.
+    s, short, text, _ = instr("payment", 1_000, "USD", d1["account_ref"], e, "ledger-short")
+    check("a payment from it is made (201, pending): its money is checked when it's sent",
+          s == 201 and short["status"] == "pending", f"{s} {text[:200]}")
+    write_file("ach")
+    got = broker("GET", f"/v1/transactions/{short['id']}")[1]
+    check("... sent: failed, saying what was there", got["status"] == "failed"
+          and "0.00 USD available" in (got.get("failure_reason") or ""), str(got)[:300])
+    s, bk, text, _ = instr("transfer", 1_000, "USD", d1["account_ref"], d2["account_ref"], "ledger-short")
+    check("... and a book transfer, on its date", s == 201 and bk["status"] == "failed"
+          and "not enough money" in (bk.get("failure_reason") or ""), f"{s} {text[:200]}")
 
     s, _, text, _ = cash(d1, 10_000, user="regress-bot")
     check("only an admin records a cash deposit (403)", s == 403, f"{s} {text[:160]}")
@@ -2379,22 +2406,27 @@ def ledger_tests(R):
     audit = psql(f"SELECT detail FROM audit_log WHERE action = 'ledger.cash_deposit' AND target = 'account {d1['account_ref']}'")
     check("... in the audit log", audit == "100.00 USD paid in: till", audit)
 
-    # A payment out holds its amount until it's final.
+    # A payment out holds its amount once it's sent, until it's final.
     s, p1, text, _ = instr("payment", 6_000, "USD", d1["account_ref"], e, "ledger-hold-1")
-    check("a payment of 60.00 out of 100.00: made (201), pending", s == 201 and p1["status"] == "pending", text[:200])
+    check("a payment of 60.00 out of 100.00: made (201), pending, nothing held yet",
+          s == 201 and p1["status"] == "pending" and acct(d1)["held_minor"] == 0, text[:200])
+    write_file("ach")
     a = acct(d1)
-    check("... balance still 100.00, 60.00 held, 40.00 available",
+    check("... sent: balance still 100.00, 60.00 held, 40.00 available",
           a["balance_minor"] == 10_000 and a["held_minor"] == 6_000, json.dumps(a)[:300])
-    s, _, text, _ = instr("payment", 4_001, "USD", d1["account_ref"], e, "ledger-hold-2")
-    check("another of 40.01 is refused: only 40.00 available (400)",
-          s == 400 and "40.00 USD available" in text, f"{s} {text[:200]}")
+    s, p3, text, _ = instr("payment", 4_001, "USD", d1["account_ref"], e, "ledger-hold-2")
     s, p2, text, _ = instr("payment", 4_000, "USD", d1["account_ref"], e, "ledger-hold-2")
-    check("... 40.00 is fine (201): nothing left available", s == 201 and acct(d1)["held_minor"] == 10_000, text[:200])
-    s, _, _, _ = set_status(p2["id"], "cancelled")
+    write_file("ach")
+    got = broker("GET", f"/v1/transactions/{p3['id']}")[1]
+    check("another of 40.01 fails as it's sent: only 40.00 available",
+          got["status"] == "failed" and "40.00 USD available" in (got.get("failure_reason") or ""), str(got)[:300])
+    check("... 40.00 is fine: nothing left available", acct(d1)["held_minor"] == 10_000
+          and broker("GET", f"/v1/transactions/{p2['id']}")[1]["status"] == "submitted")
+    s, _, _, _ = set_status(p2["id"], "failed")
     a = acct(d1)
-    check("cancelling one lets go of its hold (40.00 available again)", s == 200 and a["held_minor"] == 6_000,
+    check("the bank failing one lets go of its hold (40.00 available again)", s == 200 and a["held_minor"] == 6_000,
           json.dumps(a)[:300])
-    s, _, _, _ = set_status(p1["id"], "cancelled")
+    s, _, _, _ = set_status(p1["id"], "failed")
 
     # A book transfer moves the money at once.
     s, t, text, _ = instr("transfer", 2_500, "USD", d1["account_ref"], d2["account_ref"], "ledger-book")
@@ -2458,9 +2490,10 @@ def ledger_tests(R):
     check("cash can't be deposited to a card (400)", s == 400, f"{s} {text[:160]}")
     s, _, text, _ = charge(d1, 1_000)
     check("... nor a deposit charged (400)", s == 400, f"{s} {text[:160]}")
-    s, _, text, _ = instr("bill_payment", 20_001, "USD", R["Jane Doe"], card["account_ref"], "ledger-overpay")
-    check("paying 200.01 on a card that owes 200.00 is refused (400)",
-          s == 400 and "more than is owed" in text, f"{s} {text[:200]}")
+    s, op, text, _ = instr("bill_payment", 20_001, "USD", R["Jane Doe"], card["account_ref"], "ledger-overpay")
+    check("paying 200.01 on a card that owes 200.00 fails on its date",
+          s == 201 and op["status"] == "failed" and "more than is owed" in (op.get("failure_reason") or ""),
+          f"{s} {text[:200]}")
     s, _, text, _ = instr("bill_payment", 15_000, "USD", R["Jane Doe"], card["account_ref"], "ledger-card")
     a = acct(card)
     check("paying 150.00: 50.00 owed", s == 201 and a["balance_minor"] == -5_000, f"{s} {text[:200]}")
@@ -2482,10 +2515,14 @@ def ledger_tests(R):
         th.start()
     for th in threads:
         th.join()
-    check("4 payments of 60% at once: exactly one gets in", sorted(results) == [201, 400, 400, 400], str(results))
-    for i in broker("GET", "/v1/transactions?status=pending&limit=200")[1]:
-        if i["reference"] == "ledger-race":
-            set_status(i["id"], "cancelled")
+    check("4 payments of 60% at once: all made", results == [201] * 4, str(results))
+    write_file("ach")
+    raced = [i for i in broker("GET", "/v1/transactions?limit=200", user="alice")[1] if i["reference"] == "ledger-race"]
+    check("... sent: exactly one goes, the rest fail for want of money",
+          sorted(i["status"] for i in raced) == ["failed", "failed", "failed", "submitted"], str(raced)[:300])
+    for i in raced:
+        if i["status"] == "submitted":
+            set_status(i["id"], "failed")
 
     start("Ledger: it always balances, and is only added to")
     out = psql("SELECT count(*) FROM (SELECT entry_id FROM ledger_lines GROUP BY entry_id, currency "
@@ -2502,37 +2539,107 @@ def ledger_tests(R):
     check("... and the balance is untouched", a["balance_minor"] == 6_000, json.dumps(a)[:200])
 
 
-def fx_expiry_tests(R):
-    start("Payments abroad: expire when left pending")
-    s, old, text, _ = fx_instr("payment", 3_100, "EUR", R["Jane Doe"], R["Belgique SA"], "expires")
-    s2, fresh, _, _ = fx_instr("payment", 3_200, "EUR", R["Jane Doe"], R["Belgique SA"], "does not expire")
-    check("(two SEPA payments, pending)", s == 201 and s2 == 201, f"{s} {text[:160]}")
-    if s != 201 or s2 != 201:
-        return
-    jane = next(a for a in broker("GET", "/v1/bank-accounts?limit=200", user="alice")[1]
-                if a["account_ref"] == R["Jane Doe"])
-    held = jane["held_minor"]
-    psql(f"UPDATE payment_instructions SET created_at = now() - interval '25 hours' WHERE id = {old['id']}")
-    got = None
-    for _ in range(30):
-        got = broker("GET", f"/v1/transactions/{old['id']}")[1]
-        if got["status"] != "pending":
-            break
-        time.sleep(0.5)
-    check("one pending over 24 hours is cancelled by the Broker, saying why",
-          got["status"] == "cancelled" and got.get("failure_reason", "").startswith(
-              "expired: still pending after 24 h, so its quoted rate is too old"), str(got)[:300])
-    jane = next(a for a in broker("GET", "/v1/bank-accounts?limit=200", user="alice")[1]
-                if a["account_ref"] == R["Jane Doe"])
-    check("... its hold is released, its fee too",
-          jane["held_minor"] == held - old["fx"]["source_amount_minor"] - old["fx"]["fee_minor"]
-          and old["fx"]["fee_minor"] == 500, f"{held} -> {jane['held_minor']}")
-    check("... one made just now is left pending",
-          broker("GET", f"/v1/transactions/{fresh['id']}")[1]["status"] == "pending")
-    n = psql(f"SELECT actor || '|' || via || '|' || detail FROM audit_log WHERE target = 'instruction {old['id']}' "
+def eastern_today():
+    """Today at the Bank (US Eastern), as the Broker sees it."""
+    return datetime.date.fromisoformat(psql("SELECT (now() AT TIME ZONE 'America/New_York')::date"))
+
+
+def add_weekdays(d, n):
+    step = 1 if n >= 0 else -1
+    while n:
+        d += datetime.timedelta(days=step)
+        if d.weekday() < 5:
+            n -= step
+    return d
+
+
+def payment_date_tests(R):
+    """Every payment has a date: the next weekday at the earliest (a check: 5 weekdays),
+    sent the weekday before (a check: 5 before; book: on the day). The money is checked,
+    and a payment abroad gets its rate, as it's sent."""
+    start("Payment dates: when a payment is sent")
+    today = eastern_today()
+    first = add_weekdays(today, 1)
+    s, js, text, _ = instr("payment", 1_001, "USD", R["Jane Doe"], R["Acme Supplies"], "no date")
+    check("no date given: the earliest, the next weekday, sent from the weekday before",
+          s == 201 and js["payment_date"] == str(first) and js["sends_on"] == str(add_weekdays(first, -1)),
+          f"{s} {text[:200]}")
+    later = add_weekdays(today, 8)
+    body = lambda d, amount=1_002, c="Acme Supplies": {
+        "amount_minor": amount, "currency": "USD", "debtor_account": R["Jane Doe"],
+        "creditor_account": R[c], "reference": "dated", "payment_date": str(d)}
+    s, future, text, _ = broker("POST", "/v1/payments", body(later))
+    check("a later weekday: kept, and sent the weekday before it",
+          s == 201 and future["payment_date"] == str(later) and future["sends_on"] == str(add_weekdays(later, -1))
+          and future["status"] == "pending", f"{s} {text[:200]}")
+    saturday = today + datetime.timedelta(days=(5 - today.weekday()) % 7 or 7)
+    s, _, text, _ = broker("POST", "/v1/payments", body(saturday))
+    check("a Saturday is refused (400: pick a weekday)", s == 400 and "pick a weekday" in text, f"{s} {text[:160]}")
+    s, _, text, _ = broker("POST", "/v1/payments", body(today))
+    check("today is refused (400: the earliest is the next weekday)",
+          s == 400 and str(first) in text, f"{s} {text[:160]}")
+    s, _, text, _ = broker("POST", "/v1/payments", body(today + datetime.timedelta(days=400)))
+    check("... and more than a year away", s == 400 and "a year" in text, f"{s} {text[:160]}")
+    s, _, text, _ = broker("POST", "/v1/bill-payments", body(first, c="Water Co"))
+    check("a check: 5 weekdays ahead at the earliest (400 before that)",
+          s == 400 and "5 weekdays" in text and str(add_weekdays(today, 5)) in text, f"{s} {text[:160]}")
+    s, chk, text, _ = broker("POST", "/v1/bill-payments", body(add_weekdays(today, 5), c="Water Co"))
+    check("... on that day: sent (mailed) at once",
+          s == 201 and chk["rail"] == "check" and chk["sends_on"] <= str(today), f"{s} {text[:160]}")
+
+    # Only what's due goes in a file.
+    s, q = write_file("ach")
+    ids = [int(i) for i in psql(f"SELECT coalesce(string_agg(id::text, ','), '') FROM payment_instructions "
+                                f"WHERE batch_id = {q.get('written') or 0}").split(",") if i]
+    check("the ACH file takes what's due, not the later one",
+          js["id"] in ids and future["id"] not in ids, f"{q} {ids}")
+    check("... which stays pending, not held",
+          broker("GET", f"/v1/transactions/{future['id']}")[1]["status"] == "pending")
+
+    # Book: on its date.
+    s, bk, text, _ = broker("POST", "/v1/transfers", {
+        "amount_minor": 1_003, "currency": "USD", "debtor_account": R["Jane Doe"],
+        "creditor_account": R["Sam Saver"], "reference": "book later", "payment_date": str(first)})
+    check("a book transfer waits for its date (pending)", s == 201 and bk["rail"] == "book"
+          and bk["status"] == "pending" and bk["sends_on"] == str(first), f"{s} {text[:160]}")
+    books_due(bk["id"])
+    got = broker("GET", f"/v1/transactions/{bk['id']}")[1]
+    check("... and is posted on it, by the Broker", got["status"] == "completed", str(got)[:200])
+    n = psql(f"SELECT actor || '|' || detail FROM audit_log WHERE target = 'instruction {bk['id']}' "
              "AND action = 'instruction.status'")
-    check("... logged as the Broker's own", n.startswith("broker|broker|pending → cancelled: expired"), n)
-    set_status(fresh["id"], "cancelled")
+    check("... logged as the Broker's own", n.startswith("broker|pending → completed: booked on its date"), n)
+
+    # The money is checked as it's sent.
+    s, big, text, _ = instr("payment", 50_000_000_00, "USD", R["Jane Doe"], R["Acme Supplies"], "too much")
+    check("a payment for more than the deposit has: made all the same (checked when it's sent)",
+          s == 201 and big["status"] == "pending", f"{s} {text[:160]}")
+    s, q = write_file("ach")
+    got = broker("GET", f"/v1/transactions/{big['id']}")[1]
+    check("... sent: failed, saying there wasn't the money",
+          got["status"] == "failed" and "not enough money when it was sent" in got.get("failure_reason", ""),
+          str(got)[:300])
+    s, bk2, _, _ = broker("POST", "/v1/transfers", {
+        "amount_minor": 50_000_000_00, "currency": "USD", "debtor_account": R["Jane Doe"],
+        "creditor_account": R["Sam Saver"], "reference": "book too much", "payment_date": str(first)})
+    books_due(bk2["id"])
+    got = broker("GET", f"/v1/transactions/{bk2['id']}")[1]
+    check("... a book transfer too, on its date", got["status"] == "failed"
+          and "not enough money" in got.get("failure_reason", ""), str(got)[:300])
+
+    # Abroad: the quote is an estimate, the rate fixed as it's sent.
+    s, eur, text, _ = fx_instr("payment", 3_100, "EUR", R["Jane Doe"], R["Belgique SA"], "rate when sent")
+    check("a payment abroad, made at its quote: the rate not fixed yet",
+          s == 201 and eur["rate_fixed"] is False and eur["fx"]["quote_id"], f"{s} {text[:160]}")
+    s, q = write_file("sepa")
+    got = broker("GET", f"/v1/transactions/{eur['id']}")[1]
+    check("... sent: its rate fixed then, from a quote of its own",
+          got["rate_fixed"] is True and got["fx"]["quote_id"] != eur["fx"]["quote_id"]
+          and got["status"] == "submitted" and got["fx"]["fee_minor"] == eur["fx"]["fee_minor"], str(got)[:300])
+    n = psql(f"SELECT actor || '|' || detail FROM audit_log WHERE target = 'instruction {eur['id']}' "
+             "AND action = 'instruction.rate'")
+    check("... logged, with the estimate it replaced", n.startswith("broker|rate fixed as it's sent")
+          and "estimated" in n, n)
+    set_status(future["id"], "cancelled")
 
 
 def settlement_api_tests(R):
@@ -5724,7 +5831,7 @@ STEPS = [
     ("settlement-api", lambda c: settlement_api_tests(c["R"]), ("settlement",)),
     ("ledger", lambda c: ledger_tests(c["R"]), ("settlement",)),
     ("deposit-close", lambda c: deposit_close_tests(c["R"]), ()),
-    ("fx-expiry", lambda c: fx_expiry_tests(c["R"]), ("fx",)),
+    ("payment-dates", lambda c: payment_date_tests(c["R"]), ("fx", "settlement", "billers")),
     ("access", lambda c: access_tests(c["R"]), ()),
     ("tls", lambda c: tls_tests(), ()),
     ("database", lambda c: database_tests(c["keys"]), ()),

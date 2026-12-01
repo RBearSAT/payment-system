@@ -20,12 +20,12 @@ mod billers;
 mod bindings;
 mod database;
 mod error;
-mod expiry;
 mod fingerprint_key;
 mod fx;
 mod instructions;
 mod ledger;
 mod rotation;
+mod sending;
 mod settlement;
 mod summary;
 
@@ -247,46 +247,21 @@ async fn main() -> anyhow::Result<()> {
             .map_err(|e| anyhow::anyhow!("seeding the billers failed: {e}"))?;
     }
 
-    // Payments abroad left pending too long are cancelled (see expiry.rs).
-    let pending_hours: u32 = match env::var("FX_PENDING_HOURS") {
-        Ok(v) if !v.trim().is_empty() => v
-            .trim()
-            .parse()
-            .ok()
-            .filter(|h| *h <= expiry::MAX_PENDING_HOURS)
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "FX_PENDING_HOURS must be a whole number of hours, 0-{} (0: never)",
-                    expiry::MAX_PENDING_HOURS
-                )
-            })?,
-        _ => expiry::DEFAULT_PENDING_HOURS,
-    };
-    let expiry_every: u64 = match env::var("FX_EXPIRY_SECONDS") {
+    // Book transfers are posted on their payment date (see sending.rs).
+    let book_every: u64 = match env::var("BOOK_POST_SECONDS") {
         Ok(v) if !v.trim().is_empty() => {
             v.trim()
                 .parse()
                 .ok()
                 .filter(|n| (1..=3600).contains(n))
-                .ok_or_else(|| anyhow::anyhow!("FX_EXPIRY_SECONDS must be 1-3600"))?
+                .ok_or_else(|| anyhow::anyhow!("BOOK_POST_SECONDS must be 1-3600"))?
         }
-        _ => expiry::DEFAULT_EVERY_SECONDS,
+        _ => sending::DEFAULT_BOOK_SECONDS,
     };
-    if pending_hours > 0 {
-        tracing::info!(
-            hours = pending_hours,
-            "payments abroad still pending after this are cancelled"
-        );
-        tokio::spawn(expiry::run(
-            state.db.clone(),
-            pending_hours,
-            Duration::from_secs(expiry_every),
-        ));
-    } else {
-        tracing::warn!(
-            "FX_PENDING_HOURS=0: payments abroad never expire, however far the rate moves"
-        );
-    }
+    tokio::spawn(sending::run_books(
+        state.clone(),
+        Duration::from_secs(book_every),
+    ));
 
     let router = Router::new()
         .route("/health", get(|| async { "ok" }))
