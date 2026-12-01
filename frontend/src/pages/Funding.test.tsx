@@ -9,7 +9,7 @@ import type { Funding } from "../api/generated/Funding";
 const header: AppHeader = {
   name: "External accounts",
   slug: "external-accounts",
-  base: "/money/accounts",
+  base: "/accounts/external",
   description: "",
   nav: [],
   user: "alice",
@@ -43,7 +43,7 @@ function show(path: string, answer: (c: Call) => Response | undefined = () => un
   const fetchMock = vi.fn(async (p: string, init?: RequestInit) => {
     const c = { path: p, method: init?.method ?? "GET", body: init?.body ? JSON.parse(String(init.body)) : undefined };
     calls.push(c);
-    if (p === "/money/accounts/api/app") return Response.json(header);
+    if (p === "/accounts/external/api/app") return Response.json(header);
     return answer(c) ?? Response.json(funding);
   });
   vi.stubGlobal("fetch", fetchMock);
@@ -66,7 +66,7 @@ afterEach(() => {
 });
 
 test("the list: an admin's, grouped by owner, masked, with the actions allowed", async () => {
-  show("/money/accounts");
+  show("/accounts/external");
   expect(await screen.findAllByText("EXT-00000012")).toBeTruthy();
   expect(screen.getByText("Everyone's accounts", { exact: false })).toBeTruthy();
   expect(document.querySelector("tr.owner-group")!.textContent).toBe("bob · 1 account");
@@ -78,13 +78,13 @@ test("the list: an admin's, grouped by owner, masked, with the actions allowed",
 });
 
 test("a status tab asks for that status", async () => {
-  const calls = show("/money/accounts?status=frozen", () => Response.json({ ...funding, filter: "frozen", rows: [] }));
+  const calls = show("/accounts/external?status=frozen", () => Response.json({ ...funding, filter: "frozen", rows: [] }));
   expect(await screen.findByText("No frozen accounts.")).toBeTruthy();
-  expect(lists(calls)[0].path).toBe("/money/accounts/api/accounts?status=frozen");
+  expect(lists(calls)[0].path).toBe("/accounts/external/api/accounts?status=frozen");
 });
 
 test("adding a UK account: its fields, its currency fixed, then the notice and the list again", async () => {
-  const calls = show("/money/accounts?new=uk_bank", (c) =>
+  const calls = show("/accounts/external?new=uk_bank", (c) =>
     c.method === "POST" ? Response.json({ message: "Account EXT-00000013 opened.", id: "13" }) : undefined,
   );
   await screen.findAllByText("EXT-00000012");
@@ -95,7 +95,7 @@ test("adding a UK account: its fields, its currency fixed, then the notice and t
   fireEvent.click(screen.getByRole("button", { name: "Add account" }));
   expect(await screen.findByText("Account EXT-00000013 opened.")).toBeTruthy();
   const post = calls.find((c) => c.method === "POST")!;
-  expect(post.path).toBe("/money/accounts/api/accounts");
+  expect(post.path).toBe("/accounts/external/api/accounts");
   expect(post.body).toMatchObject({
     kind: "uk_bank",
     name: "Jane Doe",
@@ -107,7 +107,7 @@ test("adding a UK account: its fields, its currency fixed, then the notice and t
 });
 
 test("a refused add: the reason, the rest kept, the number cleared", async () => {
-  show("/money/accounts?new=us_bank", (c) =>
+  show("/accounts/external?new=us_bank", (c) =>
     c.method === "POST"
       ? Response.json(
           { error: "bad_request", title: "Can't do that", message: "That routing number's check digit is wrong." },
@@ -129,7 +129,7 @@ test("a refused add: the reason, the rest kept, the number cleared", async () =>
 
 test("freezing: the account's status, then the notice; a refusal says why", async () => {
   let refuse = false;
-  const calls = show("/money/accounts", (c) => {
+  const calls = show("/accounts/external", (c) => {
     if (c.method !== "POST") return undefined;
     return refuse
       ? Response.json(
@@ -141,7 +141,7 @@ test("freezing: the account's status, then the notice; a refusal says why", asyn
   fireEvent.click(await screen.findByRole("button", { name: "Freeze" }));
   expect(await screen.findByText("Account EXT-00000012 is now frozen.")).toBeTruthy();
   expect(calls.find((c) => c.method === "POST")).toMatchObject({
-    path: "/money/accounts/api/accounts/12/status",
+    path: "/accounts/external/api/accounts/12/status",
     body: { status: "frozen" },
   });
   refuse = true;

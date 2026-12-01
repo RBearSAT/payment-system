@@ -12,7 +12,7 @@
 //! | Disbursements | `/money/disbursements` | `http://instruction-app:3000` |
 //! | Bill Payment | `/money/bill-payments` | `http://instruction-app:3000` |
 //! | Accounts  | `/accounts`         | `http://account-app:3000`       |
-//! | External accounts | `/money/accounts` | `http://external-account-app:3000` |
+//! | External accounts | `/accounts/external` | `http://external-account-app:3000` |
 //! | Settlement | `/money/settlement` | `http://settlement-app:3000`   |
 //!
 //! `GET /money/summary.json` gives the Bank's home page Money's headline numbers.
@@ -122,7 +122,7 @@ pub fn routes() -> anyhow::Result<(Router<AppContext>, Router<AppContext>)> {
             "external-accounts",
             "Accounts at other banks, in the US and abroad.",
             "EXTERNAL_ACCOUNTS",
-            "/money/accounts",
+            "/accounts/external",
             "http://external-account-app:3000",
             Shows::Accounts(&[AccountFamily::External]),
         ),

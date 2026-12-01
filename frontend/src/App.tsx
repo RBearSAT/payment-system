@@ -28,7 +28,7 @@ export const PAGES: Record<string, () => JSX.Element> = {
   "/money/activity": Activity,
   "/accounts": Accounts,
   "/accounts/accounts/:id": Statement,
-  "/money/accounts": Funding,
+  "/accounts/external": Funding,
   // One page for each app built on instruction_pages: it reads which from its path.
   "/money/transfers": Instructions,
   "/money/disbursements": Instructions,
@@ -45,7 +45,7 @@ export const PAGES: Record<string, () => JSX.Element> = {
   "/money/transfers/connectivity": Connectivity,
   "/money/disbursements/connectivity": Connectivity,
   "/money/bill-payments/connectivity": Connectivity,
-  "/money/accounts/connectivity": Connectivity,
+  "/accounts/external/connectivity": Connectivity,
   "/money/settlement/connectivity": Connectivity,
 };
 

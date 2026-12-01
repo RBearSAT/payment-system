@@ -23,7 +23,7 @@ static APP: AppInfo = AppInfo {
         },
     ],
     broker_token: "APP_TOKEN",
-    admins_only: false,
+    admins_only: true,
 };
 
 #[tokio::main]

@@ -248,6 +248,10 @@ async fn create(
     payload: Result<Json<NewTransaction>, JsonRejection>,
 ) -> Result<Response, AppError> {
     caller.require(Caller::App, "create instructions")?;
+    // Money the Bank pays out (refunds, payroll): admins only.
+    if collection.kinds() == [InstructionKind::Disbursement] {
+        actor.require_admin("make disbursements")?;
+    }
     let submitted_by = actor.user()?.to_string();
     let scope = actor.scope()?;
     let key = idempotency_key(&headers)?;
