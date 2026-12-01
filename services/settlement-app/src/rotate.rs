@@ -14,6 +14,12 @@
 //!
 //! Outbox files sealed with a retired key are sealed again when the outbox is tidied
 //! (`outbox.rs`). Once nothing is left, the `*_OLD` settings can go.
+//!
+//! **Recovery** ([`recover`], `settlement-app recover-fingerprints`): when the key the
+//! stored fingerprints use is lost for good, there's nothing to check them against. The
+//! Broker (started with `FINGERPRINT_KEY_LOST`) lists one identity prefix per account, and
+//! each fingerprint is made afresh from it and the opened number with `FINGERPRINT_KEY`.
+//! It's never done in the background: an admin runs it, once the key is known to be gone.
 
 use common::{
     sensitive::Sensitive,
@@ -57,13 +63,14 @@ fn work(
     key: &OpeningKey,
     fingerprints: Option<&Fingerprinter>,
 ) -> Result<RotationDone, String> {
-    let ours = key.sealing_key().key_id_hex();
-    if list.items.iter().any(|i| i.reseal) && ours != list.seal_key {
+    if list.recover {
         return Err(format!(
-            "the Broker seals with key {} but SEAL_PRIVATE_KEY is key {ours}: they must be a pair",
-            list.seal_key
+            "the stored fingerprints' key {} is lost: an admin makes them again with \
+             `settlement-app recover-fingerprints` (README: Recovering a lost fingerprint key)",
+            list.fingerprint_active
         ));
     }
+    check_seal_key(list, key)?;
     let fingerprints = if list.fingerprints_move() {
         let f = fingerprints.ok_or_else(|| {
             format!(
@@ -100,6 +107,102 @@ fn work(
         seal_key: list.seal_key.clone(),
         fingerprint_active: list.fingerprint_active.clone(),
         fingerprint_key: list.fingerprint_key.clone(),
+        recover: false,
+        items,
+    })
+}
+
+fn check_seal_key(list: &RotationList, key: &OpeningKey) -> Result<(), String> {
+    let ours = key.sealing_key().key_id_hex();
+    if list.items.iter().any(|i| i.reseal) && ours != list.seal_key {
+        return Err(format!(
+            "the Broker seals with key {} but SEAL_PRIVATE_KEY is key {ours}: they must be a pair",
+            list.seal_key
+        ));
+    }
+    Ok(())
+}
+
+/// What `recover-fingerprints` did.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Recovered {
+    pub lost: String,
+    pub key: String,
+    pub resealed: usize,
+    pub fingerprinted: usize,
+}
+
+/// `settlement-app recover-fingerprints`: every fingerprint made again with
+/// `fingerprints` (the Broker's `FINGERPRINT_KEY`), from the sealed numbers.
+pub async fn recover_all(
+    client: &SettlementClient,
+    key: &OpeningKey,
+    fingerprints: &Fingerprinter,
+) -> Result<Recovered, String> {
+    let list = client.rotation_list().await.map_err(|e| e.to_string())?;
+    let done = recover(&list, key, fingerprints)?;
+    let rotated = client.rotate(&done).await.map_err(|e| e.to_string())?;
+    Ok(Recovered {
+        lost: list.fingerprint_active,
+        key: list.fingerprint_key,
+        resealed: rotated.resealed,
+        fingerprinted: rotated.fingerprinted,
+    })
+}
+
+/// The list made good without the lost key: numbers opened (and sealed again where
+/// asked), each fingerprint taken of the one identity listed.
+fn recover(
+    list: &RotationList,
+    key: &OpeningKey,
+    f: &Fingerprinter,
+) -> Result<RotationDone, String> {
+    if !list.recover {
+        return Err(format!(
+            "nothing to recover: the Broker holds the fingerprint key its data uses ({}). \
+             Recovery is for a key lost for good, with the Broker started with \
+             FINGERPRINT_KEY_LOST naming it",
+            list.fingerprint_active
+        ));
+    }
+    if f.key_id() != list.fingerprint_key {
+        return Err(format!(
+            "the Broker's FINGERPRINT_KEY is key {} but this one is {}: give this command the \
+             Broker's",
+            list.fingerprint_key,
+            f.key_id()
+        ));
+    }
+    check_seal_key(list, key)?;
+    let items = list
+        .items
+        .iter()
+        .map(|item| {
+            let who = &item.key;
+            let [prefix] = item.prefixes.as_slice() else {
+                return Err(format!(
+                    "{who}: the Broker listed no single identity for it"
+                ));
+            };
+            let mut done = one(list, item, key, None)?;
+            let number = key
+                .open_base64(&item.sealed_for, &item.number_sealed)
+                .map_err(|e| format!("{who}: can't open its number: {e}"))?;
+            let make = |p: &str| {
+                sealing::to_base64(
+                    &f.fingerprint(&Sensitive::new(format!("{p}{}", number.expose()))),
+                )
+            };
+            done.fingerprint = item.fingerprint.as_ref().map(|_| make(prefix));
+            done.book_fingerprint = item.book_fingerprint.as_ref().map(|_| make("bank:"));
+            Ok(done)
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    Ok(RotationDone {
+        seal_key: list.seal_key.clone(),
+        fingerprint_active: list.fingerprint_active.clone(),
+        fingerprint_key: list.fingerprint_key.clone(),
+        recover: true,
         items,
     })
 }
@@ -255,8 +358,72 @@ mod tests {
             seal_key: opening(&k.new.0).sealing_key().key_id_hex(),
             fingerprint_active: fp(&k.old.1).key_id().into(),
             fingerprint_key: fp(&k.new.1).key_id().into(),
+            recover: false,
             items,
         }
+    }
+
+    /// The list a Broker whose fingerprint key is lost gives: one identity each.
+    fn lost(k: &Keys) -> RotationList {
+        let mut l = list(k, vec![payee(k)]);
+        l.recover = true;
+        l.items[0].reseal = false;
+        l.items[0].prefixes = vec!["us_bank:021000021:".into()];
+        l
+    }
+
+    #[test]
+    fn recovers_each_fingerprint_from_its_one_identity() {
+        let k = keys();
+        let key = opening(&k.old.0);
+        let mut l = lost(&k);
+        l.seal_key = key.sealing_key().key_id_hex();
+        let new = fp(&k.new.1);
+        let done = recover(&l, &key, &new).unwrap();
+        assert!(done.recover);
+        let item = &done.items[0];
+        assert!(item.number_sealed.is_none(), "its seal stays");
+        assert_eq!(
+            item.fingerprint.as_deref().unwrap(),
+            sealing::to_base64(&new.fingerprint(&Sensitive::new("us_bank:021000021:123456789")))
+        );
+        assert_eq!(
+            item.book_fingerprint.as_deref().unwrap(),
+            sealing::to_base64(&new.fingerprint(&Sensitive::new("bank:123456789")))
+        );
+    }
+
+    #[test]
+    fn recovery_is_only_by_hand_and_only_for_a_lost_key() {
+        let k = keys();
+        let key = opening(&k.old.0);
+        let mut l = lost(&k);
+        l.seal_key = key.sealing_key().key_id_hex();
+        let f = fp(&k.new.1).with_retired(vec![fp(&k.old.1)]);
+        assert!(
+            work(&l, &key, Some(&f))
+                .unwrap_err()
+                .contains("recover-fingerprints"),
+            "the background round leaves it to an admin"
+        );
+        assert!(
+            recover(&l, &key, &fp(&k.old.1))
+                .unwrap_err()
+                .contains("give this command the Broker's")
+        );
+        let mut one_too_many = l.clone();
+        one_too_many.items[0].prefixes.push("card:".into());
+        assert!(
+            recover(&one_too_many, &key, &fp(&k.new.1))
+                .unwrap_err()
+                .contains("no single identity")
+        );
+        l.recover = false;
+        assert!(
+            recover(&l, &key, &fp(&k.new.1))
+                .unwrap_err()
+                .contains("nothing to recover")
+        );
     }
 
     #[test]

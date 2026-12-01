@@ -121,6 +121,10 @@ spec:
             # fingerprints still use.
             - name: FINGERPRINT_KEY_OLD
               valueFrom: { secretKeyRef: { name: broker-keys, key: FINGERPRINT_KEY_OLD, optional: true } }
+            # Only if the key the stored fingerprints use is lost for good (README:
+            # Recovering a lost fingerprint key): its id.
+            - name: FINGERPRINT_KEY_LOST
+              valueFrom: { secretKeyRef: { name: broker-keys, key: FINGERPRINT_KEY_LOST, optional: true } }
             # Binds what files are made from (the Settlement app checks it): same in both.
             - name: BINDING_KEY
               valueFrom: { secretKeyRef: { name: broker-keys, key: BINDING_KEY } }

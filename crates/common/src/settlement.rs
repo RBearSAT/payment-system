@@ -374,6 +374,12 @@ pub struct RotationList {
     pub fingerprint_active: String,
     /// The id of the Broker's `FINGERPRINT_KEY`: where they're to move.
     pub fingerprint_key: String,
+    /// The key the stored fingerprints use is lost (the Broker was started with
+    /// `FINGERPRINT_KEY_LOST` naming it): they can't be checked, so each item lists one
+    /// prefix, the identity the Broker would take of that account today, and only an
+    /// admin's `settlement-app recover-fingerprints` makes them again.
+    #[serde(default)]
+    pub recover: bool,
     pub items: Vec<RotationItem>,
 }
 
@@ -414,6 +420,9 @@ pub struct RotationDone {
     pub seal_key: String,
     pub fingerprint_active: String,
     pub fingerprint_key: String,
+    /// Made by `recover-fingerprints` from a list with `recover` set.
+    #[serde(default)]
+    pub recover: bool,
     pub items: Vec<RotatedItem>,
 }
 
