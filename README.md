@@ -81,8 +81,9 @@ Broker is down the pages still load, just without numbers.
   **Users** (`/identity/users`, admins only).
 
 Every account belongs to a person, and you see only your own; admins see everyone's (see
-[Owners](#owners)). Between two of the Bank's own accounts money moves at once (a book
-transfer); everything else goes out in a file. Every component also has a
+[Owners](#owners)). Every payment has a **payment date** (see [Payment
+dates](#payment-dates)). Between two of the Bank's own accounts money moves on that day (a
+book transfer); everything else goes out in a file, sent just before it. Every component also has a
 **Connectivity** page: the full path (component → Broker → database), checked live, hop
 by hop, with pod names, versions and timings (as JSON at `/status`).
 
@@ -172,9 +173,10 @@ Every instruction moves money from a **debtor** account (money comes from) to a
 
   ```
   pending ──(Settlement writes its file)──▶ submitted ──(bank's answer)──▶ completed / failed
+     ├──▶ failed      (as it's sent: not enough money, or its accounts no longer usable)
      └──▶ cancelled   (only before its file is written)
 
-  book transfer (ACC- to ACC-): completed at once, in the request that creates it
+  book transfer (ACC- to ACC-): pending until its date, then completed (or failed)
   ```
 
   Only the Settlement app makes an instruction `submitted`, and only it may record the
@@ -185,10 +187,10 @@ Every instruction moves money from a **debtor** account (money comes from) to a
 
   | Debtor → creditor | Rail | |
   |---|---|---|
-  | ACC → ACC | **Book** | completed at once; no file |
-  | ACC → EXT at this Bank | **Book** | into the deposit with the payee's number, at once (see below) |
+  | ACC → ACC | **Book** | posted on its date; no file |
+  | ACC → EXT at this Bank | **Book** | into the deposit with the payee's number, on its date (see below) |
   | ACC ↔ EXT US bank | **ACH** | either way: a push to the outside account, or a pull from it |
-  | ACC → ACC credit card | **Book** | the Bank's own card, paid from a deposit at once; bill payments only |
+  | ACC → ACC credit card | **Book** | the Bank's own card, paid from a deposit on its date; bill payments only |
   | ACC → BIL, biller with bank details | **ACH** | into the biller's own US bank account, with the customer number; bill payments only |
   | ACC → BIL, biller with an address only | **Check** | a check mailed to the biller, the customer number as its memo; bill payments only |
   | ACC → EXT UK | **Bacs** | in GBP, at a quoted rate, through the correspondent bank |
@@ -256,6 +258,29 @@ Errors are always JSON: `{"error": "..."}` with 400 (invalid input), 401 (no tok
 unknown one), 403 (a known token whose holder may not do that), 404, 409 (not allowed in
 its current state) or 503 (database or correspondent bank unavailable).
 
+### Payment dates
+
+Every payment, transfer, disbursement and bill payment has a **payment date**: the day it
+should arrive (`payment_date`, a weekday). The Bank's days are US Eastern days, and only
+weekdays count: there's no holiday list (`common::dates`).
+
+| Paid by | Earliest date (and the default) | Sent (its window opens) |
+|---|---|---|
+| anything electronic: book, ACH, Bacs, SEPA, wire | the next weekday | the weekday before its date (book: on the date) |
+| check | 5 weekdays from today | 5 weekdays before its date (mailed) |
+
+A date on a weekend, too early, or more than a year away is refused (400, saying the
+earliest). Each instruction shows its `payment_date` and `sends_on` (when its window
+opens). Until then nothing is held and nothing is checked; from then on it's being sent:
+
+- **In a file:** the Settlement app's claim takes only instructions whose window has
+  opened, fixes each payment abroad's rate (see below), then checks each one's money:
+  one without enough fails, with why.
+- **Book transfers** are posted on their date by the Broker itself, every
+  `BOOK_POST_SECONDS` (60): their accounts checked again, the money (and a card owing at
+  least as much), then completed, or failed with why. Logged as the Broker's own
+  (`broker`).
+
 ### Payments abroad
 
 Bacs, SEPA and wires all go through the **correspondent bank**, which pays them from the
@@ -269,13 +294,20 @@ pays in US dollars; the payee gets their own currency.
    none). The quote holds for **two minutes**.
 2. **Pay** with its `fx_quote_id`, for exactly its target amount and currency, between
    the same accounts. It's refused if it has expired or been used (409), or was given to
-   someone else (403): get a new one. The instruction keeps both amounts, the rate, the
-   mid rate, the markup and the quote: the rate is never worked out again.
+   someone else (403): get a new one. The quote is an **estimate**: the instruction keeps
+   it until the payment is sent.
+3. **Sent**: when its window opens (see [Payment dates](#payment-dates)), the Settlement
+   app's claim first asks the correspondent for the rate then, less the margin, and keeps
+   it as a quote of its own (used at once): the dollar amount changes to match, the fee
+   doesn't. The instruction keeps both amounts, the rate, the mid rate, the markup and
+   that quote (`rate_fixed: true`), its binding is made again, and the audit log has the
+   new rate beside the estimate (`instruction.rate`). If the correspondent doesn't answer,
+   the payment waits for the next file.
 
 **The fee.** Each payment abroad also costs a **flat fee** in dollars, on top of what's
 sent: **wire $25.00, Bacs $5.00, SEPA $5.00** (`common::fx::abroad_fee_minor`). The quote
-fixes it (`fee_minor`) and the instruction keeps it (`fx.fee_minor`). The deposit must
-have what's sent plus the fee, and holds both while the payment is pending. When the
+fixes it (`fee_minor`) and the instruction keeps it (`fx.fee_minor`). When it's sent the
+deposit must have what's sent plus the fee, and holds both until the bank answers. When the
 payment completes the deposit pays both, and the fee goes to `GL:fee-income`. A cancelled
 or failed payment costs nothing.
 
@@ -290,11 +322,9 @@ failed.
 **What the currency cost.** The customer pays the quote, but the Bank buys the currency
 when the correspondent pays, at the rate it deals then. Each completed payment abroad
 comes back with that rate and its dollar cost (`settled`), and is booked at it (see
-[Balances](#balances-the-ledger)): the gap is the Bank's exchange gain or loss. **A payment
-abroad left pending** for `FX_PENDING_HOURS` (24; 0 = never) is cancelled by the Broker,
-its hold released, with the reason ("expired: … get a new quote") and an audit entry of
-its own (`broker`), so the rate never drifts far. The Broker checks every
-`FX_EXPIRY_SECONDS` (60).
+[Balances](#balances-the-ledger)): the gap is the Bank's exchange gain or loss. Since the
+rate is fixed only as a payment is sent, a payment dated weeks ahead never waits on an
+old rate.
 
 Rates are fixed-point (`NUMERIC(18,8)`, `rust_decimal`), never floats. Currencies: GBP
 (Bacs), EUR (SEPA), and CAD, MXN, CHF, JPY, AUD by wire (`FX_CURRENCIES`).
@@ -483,17 +513,20 @@ back with `balance_minor` and `held_minor`.
 
 | What | Posted |
 |---|---|
-| a book transfer or payment (ACC → ACC, or to someone at this Bank) | at once: one side down, the other up |
+| a book transfer or payment (ACC → ACC, or to someone at this Bank) | on its payment date: one side down, the other up |
 | a payment out (ACH, check, Bacs, SEPA, wire) | when it completes: the deposit down, the rail's clearing account up |
 | an ACH pull into a deposit | when it completes |
 | cancelled or failed | nothing |
 | an admin's cash deposit / card charge | at once |
 
 - **No overdrafts.** A deposit may spend what's *available*: its balance less its holds
-  (the payments out of it still pending or submitted; a payment abroad holds what it
-  costs in dollars, fee included). An instruction that needs more is refused (400
-  "insufficient funds"). The check and the instruction share a transaction, with the
-  account locked, so two at once can't both spend the same money.
+  (the payments out of it sent and not yet answered; a payment abroad holds what it costs
+  in dollars, fee included). The money is checked **when a payment is sent**, not when
+  it's made: a claim takes each one's cost from what's available, in order, and one that
+  needs more than is left is **failed** ("not enough money when it was sent: … had …
+  available"), never put in the file. A book transfer is checked on its date, the same
+  way. The check and the posting share a transaction, with the account locked, so two at
+  once can't both spend the same money.
 - **Cards.** A card's balance is negative while something is owed on it. An admin posts
   its purchases, up to its credit limit; a bill payment can't pay more than is owed.
 - **Opening balances are demo money.** Each deposit open when the ledger arrived was
@@ -707,7 +740,8 @@ numbers. The Broker's role may add and read rows but never change or delete them
 | Logged | When |
 |---|---|
 | `account.open`, `account.status`, `account.owner` | an account is opened, frozen, unfrozen, closed or given to someone else |
-| `instruction.create`, `instruction.status` | an instruction is created, cancelled, completed, failed or expired |
+| `instruction.create`, `instruction.status` | an instruction is created, cancelled, completed or failed (the Broker's own, as it's sent, by `broker`) |
+| `instruction.rate` | a payment abroad's rate is fixed as it's sent (with the estimate it replaced) |
 | `settlement.claim`, `settlement.written`, `settlement.release`, `settlement.finish_by_hand` | a batch is claimed, its file written, the claim given back, or an admin finishes it |
 | `settlement.binding_failed` | a claim left an instruction out because its bindings don't check |
 | `keys.rotate` | the numbers and fingerprints moved to new keys |
@@ -1151,7 +1185,7 @@ logs, only in the transaction files.
 
 **Running some areas.** `--only` takes area names (`owners`, `fx`, `settlement`, `book`,
 `billers`, `correspondent`, `recovery`, `stuck-batches`, `idempotency`, `migration`,
-`settlement-api`, `ledger`, `deposit-close`, `fx-expiry`, `access`, `tls`, `database`,
+`settlement-api`, `ledger`, `deposit-close`, `payment-dates`, `access`, `tls`, `database`,
 `audit`, `request-ids`, `web`, `web-fx`, `bank`, `api`, `identity`, `leak`, `tokens`,
 `rotation`; `--help` lists them). Each area runs with the areas it needs first, and passes
 on its own. A PR runs everything. A new area goes in `STEPS`, naming what it needs.

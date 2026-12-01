@@ -23,7 +23,7 @@
 //! they submitted; an admin sees and cancels any. The Settlement app sees them all.
 //!
 //! A payment to someone at this Bank (their EXT- payee entry, with this Bank's routing
-//! number) is booked at once into their deposit account (see `account_checks.rs`). The
+//! number) is booked on its date into their deposit account (see `account_checks.rs`). The
 //! payee stays the creditor; the deposit is kept in `book_account`, shown as `paid_into`
 //! only to its owner and admins, so the payer never learns its reference.
 //!
@@ -127,6 +127,9 @@ pub struct Row {
     settled_rate: Option<rust_decimal::Decimal>,
     settled_usd_minor: Option<i64>,
     submitted_by: String,
+    payment_date: chrono::NaiveDate,
+    sends_on: chrono::NaiveDate,
+    rate_fixed_at: Option<DateTime<Utc>>,
     /// The deposit a payment to someone at this Bank went into (never shown as is).
     #[allow(dead_code)]
     book_account: Option<String>,
@@ -211,7 +214,10 @@ impl Row {
             reference: self.reference,
             rail: self.rail.parse().map_err(AppError::Internal)?,
             batch_id: self.batch_id,
+            payment_date: self.payment_date,
+            sends_on: self.sends_on,
             fx,
+            rate_fixed: self.rate_fixed_at.is_some(),
             failure_reason: self.failure_reason,
             settled: match (self.settled_rate, self.settled_usd_minor) {
                 (Some(rate), Some(usd_minor)) => Some(common::correspondent::Conversion {
@@ -372,13 +378,22 @@ async fn insert(
         only_owner: scope.owner(),
     };
     let rail = account_checks::evaluate(&parties, &accounts).map_err(AppError::BadRequest)?;
+    // Its date: a weekday, no earlier than its rail allows (see common::dates).
+    let today = common::dates::today();
+    let check = common::dates::by_check(rail);
+    let payment_date = new
+        .payment_date
+        .unwrap_or_else(|| common::dates::earliest(check, today));
+    if let Some(why) = common::dates::refuse(check, payment_date, today) {
+        return Err(AppError::BadRequest(why));
+    }
+    let sends_on = common::dates::window_opens(rail, payment_date);
     // Someone at this Bank: the deposit it's booked into.
     let book_account = (rail == common::instructions::Rail::Book)
         .then(|| account_checks::book_account(&accounts, &new.creditor_account))
         .flatten();
-    // Between two of the Bank's own accounts there's no file to wait for: the transfer
-    // is booked now, in this transaction, and posted to the ledger with it.
-    // A payment abroad takes its quote, which fixes the rate; nothing else has one.
+    // A payment abroad takes its quote: the estimate it's made with (the rate is fixed
+    // when it's sent); nothing else has one.
     let fx = match (&new.fx_quote_id, crate::fx::is_foreign(rail)) {
         (Some(id), true) => {
             Some(crate::fx::take(&mut tx, &s.fx, id, actor.user()?, &new, rail).await?)
@@ -396,15 +411,15 @@ async fn insert(
         }
         (None, false) => None,
     };
-    // The ledger: lock the Bank's accounts this touches (in order), then check the money
-    // is there, so two at once can't both spend it. A deposit pays from what's available
-    // (a payment abroad, what it costs in dollars); a card can't be paid more than it owes.
+    // The money isn't checked now: it's checked when the payment is sent (claimed for a
+    // file, or a book transfer posted on its date). Lock the Bank's accounts this touches
+    // (in order) so a deposit being closed (see `accounts::require_empty_to_close`)
+    // can't miss it.
     let credited = book_account
         .clone()
         .unwrap_or_else(|| new.creditor_account.clone());
     crate::ledger::lock(&mut tx, &[&new.debtor_account, &credited]).await?;
-    // Looked at again under the lock: a deposit may have been closed since (see
-    // `accounts::require_empty_to_close`).
+    // Looked at again under the lock: a deposit may have been closed since.
     let closed: Option<String> = sqlx::query_scalar(
         "SELECT account_ref FROM bank_accounts
          WHERE account_ref = ANY($1) AND status = 'closed' LIMIT 1",
@@ -415,32 +430,15 @@ async fn insert(
     if let Some(r) = closed {
         return Err(AppError::Conflict(format!("{r} was just closed")));
     }
-    if new.debtor_account.starts_with("ACC-") {
-        // Abroad: what the currency costs and the Bank's fee.
-        let cost = fx
-            .as_ref()
-            .map_or(new.amount_minor, |f| f.source_amount_minor + f.fee_minor);
-        crate::ledger::require_funds(&mut tx, &new.debtor_account, cost).await?;
-    }
-    if accounts
-        .get(&new.creditor_account)
-        .is_some_and(|c| c.kind == common::accounts::AccountKind::CreditCard)
-    {
-        crate::ledger::require_owed(&mut tx, &new.creditor_account, new.amount_minor).await?;
-    }
-    let status = if rail.is_filed() {
-        InstructionStatus::Pending
-    } else {
-        InstructionStatus::Completed
-    };
+    let status = InstructionStatus::Pending;
     let row = sqlx::query_as::<_, Row>(
         "INSERT INTO payment_instructions
              (kind, amount_minor, currency, debtor_account, creditor_account, reference, rail,
               status, source_amount_minor, source_currency, fx_rate, fx_mid_rate,
               fx_margin_bps, fx_quote_id, fx_rate_source, fx_quoted_at, submitted_by,
-              book_account, idempotency_key, fx_fee_minor)
+              book_account, idempotency_key, fx_fee_minor, payment_date, sends_on)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::numeric, $12::numeric, $13, $14,
-                 $15, $16, $17, $18, $19, $20)
+                 $15, $16, $17, $18, $19, $20, $21, $22)
          RETURNING *",
     )
     .bind(new.kind.as_str())
@@ -463,28 +461,29 @@ async fn insert(
     .bind(&book_account)
     .bind(key)
     .bind(fx.as_ref().map(|f| f.fee_minor))
+    .bind(payment_date)
+    .bind(sends_on)
     .fetch_one(&mut *tx)
     .await?;
     let instruction = row.into_instruction()?;
     crate::bindings::bind_instructions(&mut tx, &s.keys.binder, &[instruction.id]).await?;
-    if !rail.is_filed() {
-        crate::ledger::post_book(&mut tx, &instruction, &credited, actor.user()?).await?;
-    }
     audit::record(
         &mut tx,
         actor,
         "instruction.create",
         &format!("instruction {}", instruction.id),
         &format!(
-            "{} of {} {} from {} to {}{}",
+            "{} of {} {} from {} to {}, on {}{}",
             instruction.kind,
             common::money::format_amount(instruction.amount_minor, &instruction.currency),
             instruction.currency,
             instruction.debtor_account,
             instruction.creditor_account,
+            instruction.payment_date,
             match (&instruction.fx, rail.is_filed()) {
                 (Some(f), _) => format!(
-                    ", for {} {} at {} plus a fee of {} {} (quote {})",
+                    ", for about {} {} at {} plus a fee of {} {} (quote {}; the rate is fixed \
+                     when it's sent)",
                     common::money::format_amount(f.source_amount_minor, &f.source_currency),
                     f.source_currency,
                     f.rate,
@@ -493,7 +492,7 @@ async fn insert(
                     f.quote_id
                 ),
                 (None, true) => String::new(),
-                (None, false) => ", booked at once".into(),
+                (None, false) => ", booked on that day".into(),
             }
         ),
     )

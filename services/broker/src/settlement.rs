@@ -259,7 +259,7 @@ async fn claim(
     if !Rail::FILED.contains(&req.rail) {
         return Err(AppError::BadRequest(match req.rail {
             Rail::Card => "cards are bills now: the card rail has no file to write".into(),
-            _ => "book transfers complete at once: there's no file to write".into(),
+            _ => "book transfers are posted on their date: there's no file to write".into(),
         }));
     }
     if req.outbox.as_deref().is_some_and(|o| !is_outbox_id(o)) {
@@ -274,17 +274,42 @@ async fn claim(
         )));
     }
 
+    // Only what's due: its window opened (see sending.rs). Payments abroad get their rate
+    // first; one that couldn't get it waits for the next file.
+    let today = common::dates::today();
+    crate::sending::fix_rates(&s, req.rail, today).await?;
     let mut tx = s.db.begin().await?;
+    let mut skipped = Vec::new();
+    let unrated: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM payment_instructions
+         WHERE status = 'pending' AND rail = $1 AND sends_on <= $2 AND rate_fixed_at IS NULL
+           AND rail IN ('bacs', 'sepa', 'wire')
+         ORDER BY id",
+    )
+    .bind(req.rail.as_str())
+    .bind(today)
+    .fetch_all(&mut *tx)
+    .await?;
+    skipped.extend(unrated.into_iter().map(|id| {
+        Skipped {
+            instruction_id: id,
+            reason: "its exchange rate couldn't be fixed yet (the correspondent didn't answer): \
+                 it goes in the next file"
+                .into(),
+        }
+    }));
     // SKIP LOCKED: two claims at once get different instructions instead of waiting.
     let pending: Vec<Instruction> = sqlx::query_as::<_, instructions::Row>(
         "SELECT * FROM payment_instructions
-         WHERE status = 'pending' AND rail = $1
+         WHERE status = 'pending' AND rail = $1 AND sends_on <= $3
+           AND (rate_fixed_at IS NOT NULL OR rail NOT IN ('bacs', 'sepa', 'wire'))
          ORDER BY id
          LIMIT $2
          FOR UPDATE SKIP LOCKED",
     )
     .bind(req.rail.as_str())
     .bind(limit)
+    .bind(today)
     .fetch_all(&mut *tx)
     .await?
     .into_iter()
@@ -300,7 +325,6 @@ async fn claim(
         .collect();
     let accounts = account_checks::load(&mut tx, &refs).await?;
     let mut ok = Vec::new();
-    let mut skipped = Vec::new();
     for i in pending {
         let parties = Parties {
             kind: i.kind,
@@ -375,13 +399,15 @@ async fn claim(
                 skipped.push(Skipped {
                     instruction_id: i.id,
                     reason: format!(
-                        "{what} isn't as the Broker wrote it (its binding doesn't check):                          an admin must look into it"
+                        "{what} isn't as the Broker wrote it (its binding doesn't check): \
+                         an admin must look into it"
                     ),
                 });
             }
         }
     }
-    let ok = checked;
+    // Its money, now it's sent: one without enough fails (see sending.rs).
+    let ok = crate::sending::check_funds(&mut tx, checked).await?;
 
     if ok.is_empty() {
         tx.commit().await?;

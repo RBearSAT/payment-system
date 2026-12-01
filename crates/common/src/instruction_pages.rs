@@ -380,6 +380,7 @@ impl NewForm {
             creditor_account: self.creditor_account.clone(),
             reference: self.reference.clone(),
             fx_quote_id: None,
+            payment_date: None,
         }
         .normalized()
     }
@@ -585,6 +586,7 @@ pub(crate) async fn confirm_step(
         creditor_account: form.creditor_account.clone(),
         reference: form.reference.clone(),
         fx_quote_id: Some(form.quote_id.clone()),
+        payment_date: None,
     }
     .normalized()
     .map_err(|e| PageError::BadRequest(capitalize(&e)))?;
@@ -620,11 +622,26 @@ pub(crate) async fn confirm_step(
 }
 
 /// What to say once `made` #`id` is created (the list after a redirect, and the API).
-pub(crate) fn created_message(made: &str, id: i64, booked: bool) -> String {
-    if booked {
-        format!("{made} #{id} completed: the money stays at this Bank, so it was booked at once.")
+pub(crate) fn created_message(made: &str, i: &Instruction) -> String {
+    let (id, date) = (i.id, i.payment_date.format("%a %-d %b %Y"));
+    let until = if i.sends_on > crate::dates::today() {
+        format!(
+            " It can be changed or cancelled until {}.",
+            i.sends_on.format("%a %-d %b")
+        )
     } else {
-        format!("{made} #{id} created. It's sent to the bank in the next transaction file.")
+        String::new()
+    };
+    if !i.rail.is_filed() {
+        format!(
+            "{made} #{id} scheduled for {date}: the money stays at this Bank, so it's booked that day.{until}"
+        )
+    } else if i.sends_on > crate::dates::today() {
+        format!("{made} #{id} scheduled for {date}.{until}")
+    } else {
+        format!(
+            "{made} #{id} scheduled for {date}. It's sent to the bank in the next transaction file."
+        )
     }
 }
 

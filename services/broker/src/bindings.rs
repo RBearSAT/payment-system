@@ -249,6 +249,29 @@ pub async fn rebind_rail_change(
     bind_instructions(conn, binder, &good).await
 }
 
+/// After a change the Broker makes to an instruction (its rate fixed as it's sent, its
+/// amount changed): bind it again as it now stands, if its binding checked as it was
+/// (`before`). False, and it's left as it is (it won't go in a file), if it didn't.
+pub async fn rebind_changed(
+    conn: &mut PgConnection,
+    binder: &Binder,
+    before: &common::instructions::Instruction,
+) -> Result<bool, AppError> {
+    let stored = instruction_bindings(conn, &[before.id]).await?;
+    let ok = stored.get(&before.id).is_some_and(|b| {
+        binder.check(INSTRUCTION_BINDING, &instruction_binding_input(before), b) != Bound::No
+    });
+    if ok {
+        bind_instructions(conn, binder, &[before.id]).await?;
+    } else {
+        tracing::error!(
+            instruction_id = before.id,
+            "its binding didn't check before it changed: left as it is, for an admin"
+        );
+    }
+    Ok(ok)
+}
+
 /// Bind these instructions as they now stand.
 pub async fn bind_instructions(
     conn: &mut PgConnection,

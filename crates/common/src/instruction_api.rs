@@ -243,7 +243,7 @@ fn created(pages: &InstructionPages, i: &Instruction) -> InstructionStep {
         pages.noun.to_string()
     };
     InstructionStep::Created {
-        message: ip::created_message(&made, i.id, !i.rail.is_filed()),
+        message: ip::created_message(&made, i),
         id: i.id.to_string(),
     }
 }

@@ -70,14 +70,17 @@ pub async fn migrate(admin: &PgPool, password: &str) -> anyhow::Result<()> {
         // ...and the record that everything from before bindings was bound: added once.
         ("REVOKE UPDATE ON binding_backfills FROM %I", &[role]),
         // ...and of what decides where money goes, only what the Broker itself changes:
-        // an instruction's progress (and its rail, when a biller gets bank details), an
-        // account's status, owner and seals (new keys). Who pays whom, how much, and an
-        // account's routing details are fixed once written. (Bindings catch any change
-        // anyway; this keeps the Broker's own login from making one.)
+        // an instruction's progress (and its rail, when a biller gets bank details; a
+        // payment abroad's exchange rate, fixed when it's sent), an account's status,
+        // owner and seals (new keys). Who pays whom, how much, and an account's routing
+        // details are fixed once written. (Bindings catch any change anyway; this keeps
+        // the Broker's own login from making one.)
         ("REVOKE UPDATE ON payment_instructions FROM %I", &[role]),
         (
             "GRANT UPDATE (status, failure_reason, settled_rate, settled_usd_minor, batch_id, \
-             rail, binding, updated_at) ON payment_instructions TO %I",
+             rail, binding, updated_at, source_amount_minor, fx_rate, fx_mid_rate, \
+             fx_margin_bps, fx_quote_id, fx_rate_source, fx_quoted_at, rate_fixed_at) \
+             ON payment_instructions TO %I",
             &[role],
         ),
         ("REVOKE UPDATE ON bank_accounts FROM %I", &[role]),

@@ -31,7 +31,7 @@ use common::{
     accounts::WIRE_CURRENCIES,
     correspondent::CorrespondentClient,
     fx::{self, FxDetails, NewQuote, Quote},
-    instructions::{InstructionKind, MAX_AMOUNT_MINOR, NewInstruction, Rail},
+    instructions::{Instruction, InstructionKind, MAX_AMOUNT_MINOR, NewInstruction, Rail},
     money,
 };
 use rust_decimal::Decimal;
@@ -395,5 +395,71 @@ pub async fn take(
         quote_id: id.to_string(),
         rate_source: q.rate_source,
         quoted_at: q.quoted_at,
+    })
+}
+
+/// The exchange rate for `i`, a payment abroad being sent: the correspondent's rate now,
+/// less the Bank's margin, for what the payee receives. Kept as a quote of its own (used
+/// at once, issued to whoever made the payment) so its id and source are on record. The
+/// fee stays what the payment was made with.
+pub async fn fix_rate(s: &AppState, i: &Instruction) -> Result<FxDetails, AppError> {
+    let client = s.fx.correspondent.as_ref().ok_or_else(|| {
+        AppError::Busy("payments abroad aren't available: there's no correspondent bank".into())
+    })?;
+    let estimate = i
+        .fx
+        .as_ref()
+        .ok_or_else(|| AppError::Internal(format!("instruction {}: abroad with no fx", i.id)))?;
+    let source_currency = estimate.source_currency.clone();
+    let sheet = client
+        .rates(&source_currency)
+        .await
+        .map_err(|e| AppError::Busy(e.to_string()))?;
+    let mid = sheet
+        .rates
+        .get(&i.currency)
+        .ok_or_else(|| AppError::Busy(format!("the correspondent has no {} rate", i.currency)))
+        .and_then(|r| {
+            fx::parse_rate(r).map_err(|e| AppError::Busy(format!("the correspondent's rate: {e}")))
+        })?;
+    let rate = fx::customer_rate(mid, s.fx.margin_bps).map_err(AppError::Internal)?;
+    let source_minor = fx::source_for(i.amount_minor, &source_currency, &i.currency, rate)
+        .map_err(AppError::BadRequest)?;
+    s.fx.check_wire_limit(i.rail, source_minor)?;
+    let id = fx::new_quote_id();
+    let quoted_at: DateTime<Utc> = sqlx::query_scalar(
+        "INSERT INTO fx_quotes
+             (id, issued_to, debtor_account, creditor_account, source_amount_minor,
+              source_currency, target_amount_minor, target_currency, rate, mid_rate,
+              margin_bps, rate_source, expires_at, fee_minor, used_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, now() + interval '1 second', $13,
+                 now())
+         RETURNING quoted_at",
+    )
+    .bind(&id)
+    .bind(&i.submitted_by)
+    .bind(&i.debtor_account)
+    .bind(&i.creditor_account)
+    .bind(source_minor)
+    .bind(&source_currency)
+    .bind(i.amount_minor)
+    .bind(&i.currency)
+    .bind(rate)
+    .bind(mid)
+    .bind(s.fx.margin_bps as i32)
+    .bind(&sheet.source)
+    .bind(estimate.fee_minor)
+    .fetch_one(&s.db)
+    .await?;
+    Ok(FxDetails {
+        source_amount_minor: source_minor,
+        source_currency,
+        fee_minor: estimate.fee_minor,
+        rate: rate.normalize().to_string(),
+        mid_rate: mid.normalize().to_string(),
+        margin_bps: s.fx.margin_bps,
+        quote_id: id,
+        rate_source: sheet.source,
+        quoted_at,
     })
 }

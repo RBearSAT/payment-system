@@ -11,17 +11,17 @@
 //!
 //! | What                                   | Posted                                          |
 //! |----------------------------------------|-------------------------------------------------|
-//! | a book payment (ACC → ACC, or someone at this Bank) | at once: the debtor down, the creditor (or the deposit paid into) up |
+//! | a book payment (ACC → ACC, or someone at this Bank) | on its payment date: the debtor down, the creditor (or the deposit paid into) up |
 //! | a payment out (ACH, checks, abroad)    | when it completes: the deposit down, the rail's clearing account up |
 //! | an ACH pull into a deposit             | when it completes: the deposit up, ACH clearing down |
 //! | cancelled or failed                    | nothing                                         |
 //!
 //! **Spending.** A deposit may spend what's *available*: its balance less its holds (the
-//! payments out of it still pending or submitted). A payment out that's more is refused
-//! (400). Holds can't outgrow the balance, since every debit is checked against what's
-//! available, so a file never needs the check again. A card owes while its balance is
-//! negative: a charge may take it to its credit limit, and a payment can't pay more than
-//! is owed.
+//! payments out of it being sent: submitted). The money is checked when a payment is
+//! sent, not when it's made (see `sending.rs`): one that's more than what's available
+//! then fails. Holds can't outgrow the balance, since every debit is checked against
+//! what's available. A card owes while its balance is negative: a charge may take it to
+//! its credit limit, and a payment can't pay more than is owed.
 //!
 //! Each check and its posting share a transaction, with the account locked (an advisory
 //! lock per account, taken in order), so two at once can't both spend the same money.
@@ -111,23 +111,6 @@ pub async fn posted(conn: &mut PgConnection, account: &str) -> Result<i64, AppEr
         .bind(account)
         .fetch_one(&mut *conn)
         .await?)
-}
-
-/// 400 unless deposit `account` has `needed` (USD cents) available.
-pub async fn require_funds(
-    conn: &mut PgConnection,
-    account: &str,
-    needed: i64,
-) -> Result<(), AppError> {
-    let have = available(conn, account).await?;
-    if have < needed {
-        return Err(AppError::BadRequest(format!(
-            "insufficient funds: {account} has {} USD available, and this needs {} USD",
-            format_amount(have, USD),
-            format_amount(needed, USD)
-        )));
-    }
-    Ok(())
 }
 
 /// 400 if paying `amount` to card `card` would pay more than is owed on it.

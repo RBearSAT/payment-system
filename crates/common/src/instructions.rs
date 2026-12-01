@@ -12,11 +12,12 @@
 //! floating point, so there's no rounding.
 //!
 //! Each instruction travels on one payment [`Rail`], decided by its two accounts (the
-//! rules: `services/broker/src/account_checks.rs`). A book transfer between two of the
-//! Bank's own accounts completes at once; every other rail is sent to the banks in its
-//! transaction file by the Settlement app.
+//! rules: `services/broker/src/account_checks.rs`). Each has a payment date (see
+//! [`crate::dates`]): a book transfer between two of the Bank's own accounts is posted on
+//! it; every other rail is sent to the banks in its transaction file by the Settlement
+//! app, once its window opens.
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 
 /// Largest accepted amount in minor units (just under 10 billion units of a
@@ -79,10 +80,14 @@ impl InstructionKind {
 ///
 /// ```text
 /// pending ──(file written by Settlement)──▶ submitted ──(bank result)──▶ completed / failed
-///    └──▶ cancelled   (only before a file is written)
+///    ├──▶ completed   (a book transfer, posted on its payment date)
+///    ├──▶ failed      (not enough money, or its accounts no longer usable, as it's sent)
+///    └──▶ cancelled   (only before its window opens: see `dates`)
 /// ```
 ///
-/// Completed, failed and cancelled are final: those instructions never change.
+/// Completed, failed and cancelled are final: those instructions never change. The
+/// Broker itself moves pending to completed or failed as payments are sent; through the
+/// API, pending only becomes cancelled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum InstructionStatus {
@@ -141,7 +146,7 @@ impl InstructionStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Rail {
-    /// Between two of the Bank's own accounts: booked at once, no file.
+    /// Between two of the Bank's own accounts: booked on its payment date, no file.
     Book,
     /// To or from a US bank account, or to a biller: a NACHA file.
     Ach,
@@ -201,7 +206,7 @@ impl Rail {
     /// The transaction file it's sent in.
     pub fn file_format(self) -> &'static str {
         match self {
-            Self::Book => "None (booked at once)",
+            Self::Book => "None (booked on its date)",
             Self::Ach => "NACHA",
             Self::Bacs => "Bacs Standard 18",
             Self::Sepa => "ISO 20022 pain.001",
@@ -261,12 +266,20 @@ pub struct Instruction {
     pub rail: Rail,
     /// The settlement batch (transaction file) it was sent in, once submitted.
     pub batch_id: Option<i64>,
+    /// The day it's to arrive: a weekday (see [`crate::dates`]).
+    pub payment_date: NaiveDate,
+    /// The day it enters its window: from then on it's being sent, and can't change.
+    pub sends_on: NaiveDate,
     /// Paid in another currency than the account it came from: what left that account,
-    /// and the quote that fixed the rate. `amount_minor` is what the payee receives.
+    /// and the quote behind the rate. `amount_minor` is what the payee receives. Until
+    /// the payment is sent (`rate_fixed`), it's the estimate it was made with.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fx: Option<crate::fx::FxDetails>,
-    /// Failed: why, when the bank said; cancelled by the Bank itself (a payment abroad
-    /// left pending too long): why.
+    /// A payment abroad whose rate was fixed when it was sent.
+    #[serde(default)]
+    pub rate_fixed: bool,
+    /// Failed: why, when the bank said, or there wasn't the money when it was sent;
+    /// cancelled by the Bank itself: why.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_reason: Option<String>,
     /// A payment abroad that completed: what its currency cost the Bank, at the
@@ -342,10 +355,15 @@ pub struct NewInstruction {
     pub creditor_account: String,
     #[serde(default)]
     pub reference: String,
-    /// A foreign payment's quote (`POST /v1/fx/quotes`): it fixes the rate, and the
-    /// amount and currency must be the quote's target.
+    /// A foreign payment's quote (`POST /v1/fx/quotes`): the estimate it's made with
+    /// (the rate is fixed when it's sent), and the amount and currency must be the
+    /// quote's target.
     #[serde(default)]
     pub fx_quote_id: Option<String>,
+    /// The day it's to arrive: a weekday, no earlier than [`crate::dates::earliest`].
+    /// None: the earliest.
+    #[serde(default)]
+    pub payment_date: Option<NaiveDate>,
 }
 
 impl NewInstruction {
@@ -432,6 +450,8 @@ pub struct NewTransaction {
     pub reference: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fx_quote_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payment_date: Option<NaiveDate>,
 }
 
 impl NewTransaction {
@@ -445,6 +465,7 @@ impl NewTransaction {
             creditor_account: self.creditor_account,
             reference: self.reference,
             fx_quote_id: self.fx_quote_id,
+            payment_date: self.payment_date,
         }
     }
 }
@@ -458,6 +479,7 @@ impl From<&NewInstruction> for NewTransaction {
             creditor_account: n.creditor_account.clone(),
             reference: n.reference.clone(),
             fx_quote_id: n.fx_quote_id.clone(),
+            payment_date: n.payment_date,
         }
     }
 }
@@ -513,6 +535,7 @@ mod tests {
             creditor_account: "ACC-2".into(),
             reference: " Invoice 42 ".into(),
             fx_quote_id: None,
+            payment_date: None,
         }
     }
 
