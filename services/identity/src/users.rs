@@ -14,6 +14,9 @@ use crate::{audit, passwords, sessions};
 pub enum Refused {
     Invalid(String),
     Conflict(String),
+    /// The current password given with a change isn't right (a guess, as far as the
+    /// sign-in throttle is concerned).
+    WrongPassword,
     NotAdmin,
     NotFound,
     Busy(passwords::Busy),
@@ -24,6 +27,7 @@ impl std::fmt::Display for Refused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Invalid(m) | Self::Conflict(m) => f.write_str(m),
+            Self::WrongPassword => f.write_str("the current password isn't right"),
             Self::NotAdmin => f.write_str("only admins may manage users"),
             Self::NotFound => f.write_str("no such user"),
             Self::Busy(passwords::Busy::TooMany) => f.write_str("too many password checks at once"),
@@ -265,7 +269,7 @@ pub async fn change_own_password(
             .fetch_optional(db)
             .await?;
     if !passwords::verify(hash_now, current).await? {
-        return Err(Refused::Invalid("the current password isn't right".into()));
+        return Err(Refused::WrongPassword);
     }
     let hash = passwords::hash(new).await?;
     let mut tx = db.begin().await?;
