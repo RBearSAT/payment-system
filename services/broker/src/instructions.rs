@@ -21,8 +21,10 @@
 //! Every instruction records who submitted it (`submitted_by`, from their identity
 //! token). A user sees the ones they submitted and the ones that touch their own
 //! accounts (anyone else's is 404), uses only their own accounts, and cancels or changes
-//! only what they submitted; an admin sees, cancels and changes any. The Settlement app
-//! sees them all.
+//! only what they submitted (and changes it only while both its accounts are still
+//! theirs); an admin sees, cancels and changes any. The Settlement app sees them all. An
+//! account isn't given to someone else while another person has a payment pending on it
+//! (`accounts::change_owner`).
 //!
 //! **Cancel and change** only until the instruction's window opens (`sends_on`, see
 //! `common::dates`): after that it's being sent (409). A change keeps its number: the
@@ -891,6 +893,30 @@ async fn change(
     }
     let mut tx = s.db.begin().await?;
     let before = lock(&mut tx, id).await?;
+    // A user made it with two accounts of their own, and changes it only while they still
+    // are: an account given to someone else since (an admin can't do that now, while it's
+    // pending; see `accounts::change_owner`) isn't theirs to pay more from.
+    if let Scope::Own(me) = &scope {
+        let theirs: i64 = sqlx::query_scalar(
+            "SELECT count(DISTINCT account_ref) FROM account_directory
+             WHERE account_ref IN ($1, $2) AND owner = $3",
+        )
+        .bind(&before.debtor_account)
+        .bind(&before.creditor_account)
+        .bind(&**me)
+        .fetch_one(&mut *tx)
+        .await?;
+        if theirs != 2 {
+            tracing::warn!(
+                id,
+                "refused: a change by someone no longer owning its accounts"
+            );
+            return Err(AppError::Forbidden(format!(
+                "instruction {id} uses an account that's no longer yours: it can be \
+                 cancelled, but not changed"
+            )));
+        }
+    }
     let today = common::dates::today();
     if before.status != InstructionStatus::Pending {
         return Err(AppError::Conflict(format!(

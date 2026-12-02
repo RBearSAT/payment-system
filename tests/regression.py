@@ -2776,6 +2776,32 @@ def cancel_change_tests(R):
               and js["fx"]["rate"] == eur["fx"]["rate"], f"{s} {before} -> {after} {text[:160]}")
         set_status(eur["id"], "cancelled")
 
+    # An account changes hands only once nobody else has a payment pending on it: its
+    # submitter could still change it, and on its date it would spend the new owner's money.
+    start("Cancel and change: an account given to someone else")
+    jane_id = psql(f"SELECT id FROM bank_accounts WHERE account_ref = '{R['Jane Doe']}'")
+    jane = {"account_ref": R["Jane Doe"], "id": jane_id}
+    s, held, text, _ = broker("POST", "/v1/payments", {**body, "reference": "pending on a hand-over"})
+    check("(regress-bot's payment from its deposit, a week on)", s == 201, f"{s} {text[:160]}")
+    s, _, text, _ = broker("PUT", acct_path(jane) + "/owner", {"owner": "bob"}, user="alice")
+    check("giving the deposit to bob meanwhile: refused (409), naming the payment",
+          s == 409 and f"#{held['id']}" in text and "made by someone else" in text, f"{s} {text[:200]}")
+    owner = psql(f"SELECT owner FROM bank_accounts WHERE id = {jane_id}")
+    check("... and it's still regress-bot's", owner == "regress-bot", owner)
+    # A row from before this rule: the account went to bob with the payment still pending.
+    psql(f"UPDATE bank_accounts SET owner = 'bob' WHERE id = {jane_id}")
+    s, _, text, _ = broker("POST", f"/v1/payments/{held['id']}/change", {"amount_minor": 9_000_000})
+    check("... had it gone anyway: regress-bot can't change it (403), the deposit isn't theirs",
+          s == 403 and "no longer yours" in text, f"{s} {text[:160]}")
+    got = broker("GET", f"/v1/transactions/{held['id']}", user="alice")[1]
+    check("... its amount untouched", got["amount_minor"] == body["amount_minor"], str(got)[:200])
+    s, js, text, _ = set_status(held["id"], "cancelled")
+    check("... but can still cancel it", s == 200 and js["status"] == "cancelled", f"{s} {text[:160]}")
+    psql(f"UPDATE bank_accounts SET owner = 'regress-bot' WHERE id = {jane_id}")
+    s, js, text, _ = broker("PUT", acct_path(jane) + "/owner", {"owner": "regress-bot"}, user="alice")
+    check("(giving it to whom it already belongs is still the 409 it was)",
+          s == 409 and "already belongs" in text, f"{s} {text[:160]}")
+
 
 def settlement_api_tests(R):
     start("Settlement API: authentication")

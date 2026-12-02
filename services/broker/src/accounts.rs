@@ -782,9 +782,60 @@ async fn require_empty_to_close(conn: &mut PgConnection, id: i64) -> Result<(), 
     Ok(())
 }
 
+/// An account changes hands only once nobody but its new owner has a payment pending from
+/// or into it: 409 otherwise, naming them. Its submitter could still change or cancel
+/// such a payment, and on its date it would move the new owner's money. Payments booked
+/// into it from someone else's payee (`book_account`) aren't counted: they're money
+/// arriving, whoever the account belongs to.
+///
+/// The caller holds the account `FOR UPDATE`. A new instruction takes it `FOR SHARE`
+/// (`account_checks::load`), so one being made now either commits first (and is counted
+/// here) or waits, then sees the new owner. One already pending is counted whatever is
+/// happening to it, so the instructions aren't locked (the book poster locks an
+/// instruction, then its accounts: the other order here could deadlock with it).
+async fn require_none_pending_for_others(
+    conn: &mut PgConnection,
+    account_ref: &str,
+    new_owner: &str,
+) -> Result<(), AppError> {
+    let pending: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM payment_instructions
+         WHERE (debtor_account = $1 OR creditor_account = $1)
+           AND status = 'pending' AND submitted_by <> $2
+         ORDER BY id DESC",
+    )
+    .bind(account_ref)
+    .bind(new_owner)
+    .fetch_all(&mut *conn)
+    .await?;
+    if pending.is_empty() {
+        return Ok(());
+    }
+    const SHOWN: usize = 10;
+    let mut ids: Vec<String> = pending
+        .iter()
+        .take(SHOWN)
+        .map(|i| format!("#{i}"))
+        .collect();
+    if pending.len() > SHOWN {
+        ids.push(format!("and {} more", pending.len() - SHOWN));
+    }
+    Err(AppError::Conflict(format!(
+        "{account_ref} can't go to {new_owner} while {} pending payment{} from or into it \
+         {} made by someone else ({}): cancel {} first",
+        pending.len(),
+        if pending.len() == 1 { "" } else { "s" },
+        if pending.len() == 1 { "was" } else { "were" },
+        ids.join(", "),
+        if pending.len() == 1 { "it" } else { "them" },
+    )))
+}
+
 /// `PUT /v1/{family}/{id}/owner`: an admin gives the account to someone else. It keeps
 /// its number, status and history; instructions already made keep who submitted them.
-/// 409 if the new owner already has the same outside account or bill open.
+/// 409 if the new owner already has the same outside account or bill open, or while
+/// someone else has a payment pending from or into it
+/// ([`require_none_pending_for_others`]).
 async fn change_owner(
     State(s): State<AppState>,
     Extension(family): Extension<AccountFamily>,
@@ -817,6 +868,7 @@ async fn change_owner(
             "account {account_ref} already belongs to {owner}"
         )));
     }
+    require_none_pending_for_others(&mut tx, &account_ref, owner).await?;
     let updated = sqlx::query(AssertSqlSafe(format!(
         "UPDATE {table} SET owner = $1, updated_at = now() WHERE id = $2"
     )))
