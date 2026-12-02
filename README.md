@@ -294,9 +294,14 @@ then nothing is held and nothing is checked, and it can still be **cancelled** o
   Broker's own `instruction.change` ("amount 10.00 → 12.50 USD"), and the database's
   `database.change`, with the values for these two columns. To pay someone else, cancel
   it and make a new one.
-- Either one is for whoever submitted it, or an admin. On the pages a pending one not
-  yet in its window has **Change** (a new amount, and a date from the same calendar) and
-  **Cancel**.
+- Either one is for whoever submitted it, or an admin. A user changes it only while both
+  its accounts are still theirs (403 otherwise; they can still cancel it). On the pages a
+  pending one not yet in its window has **Change** (a new amount, and a date from the
+  same calendar) and **Cancel**.
+- An admin can't give an account to someone else while anyone but the new owner has a
+  payment pending from or into it (409, naming them): cancel those first. Otherwise its
+  submitter could still raise the amount, and on its date it would spend the new
+  owner's money.
 
 Once its window opens both are refused (409: "already being sent"), and it's being sent:
 
@@ -739,6 +744,10 @@ quickly:
   someone guessing elsewhere can't lock a person out.
 - **30 attempts that aren't right a minute** from one address, whatever the names.
 - Either way the page shows **Too many sign-in attempts** (429) with how long to wait.
+- **Changing your own password** checks the current one under the same limits (same name,
+  same address), so a stolen session can't be used to guess it: wrong ones count towards
+  sign-in's pause too, and each is logged. A new password that breaks the rules is
+  refused first and costs no try.
 - At most two password checks run at once; one that can't start within 2 seconds gets 503.
 
 The address is the browser's as the Bank sees it (`BEHIND_PROXY=true`: the last
@@ -1274,14 +1283,14 @@ instruction call also needs the person's identity token.
 | GET | `/v1/{type}` | app, settlement | That type, newest first (`instructions`: payments and transfers). `?status=`, `?limit=` (1–200, default 50) |
 | GET | `/v1/{type}/{id}` | app, settlement | Fetch one; 404 if it's another type |
 | POST | `/v1/{type}/{id}/cancel` | app | Cancel a pending one before its window opens (409 after); 403 for a user who didn't submit it |
-| POST | `/v1/{type}/{id}/change` | app | `{amount_minor?, payment_date?}`: change it in place before its window opens (409 after); 403 for a user who didn't submit it |
+| POST | `/v1/{type}/{id}/change` | app | `{amount_minor?, payment_date?}`: change it in place before its window opens (409 after); 403 for a user who didn't submit it, or whose accounts it uses aren't all theirs now |
 | GET | `/v1/transactions`, `/v1/transactions/{id}` | app, settlement | Every type, newest first (`?kind=`, `?status=`, `?limit=`); one, whatever its type |
 | POST | `/v1/transactions/{id}/result` | settlement | `{"status": "completed" \| "failed"}` for a `submitted` one. ACH and check: a named admin; abroad: the app's poller only |
 | POST | `/v1/fx/quotes` | app | Quote a payment abroad; 201, 503 if the correspondent can't be reached |
 | POST | `/v1/{family}` | app | Open an account (`bank-accounts`, `external-accounts`, `billing-accounts`); 201, or 409 if it's already open |
 | GET | `/v1/{family}`, `/v1/{family}/{id}` | app | That family, newest first (`?status=`, `?limit=`); one (ids are per family) |
 | PATCH | `/v1/{family}/{id}` | app | `{"status": "active" \| "frozen" \| "closed"}`; admins only |
-| PUT | `/v1/{family}/{id}/owner` | app | `{"owner": "alice"}`; admins only; 409 if they already have it open |
+| PUT | `/v1/{family}/{id}/owner` | app | `{"owner": "alice"}`; admins only; 409 if they already have it open, or while someone else has a payment pending on it |
 | GET | `/v1/accounts` | app | Every family, newest first (`?family=bank,external`, `?status=`, `?limit=`) |
 | POST | `/v1/bank-accounts/{id}/deposits` | app | `{"amount_minor", "memo"}`: a cash deposit; admins only |
 | POST | `/v1/bank-accounts/{id}/charges` | app | `{"amount_minor", "merchant"}`: a card purchase, up to its limit; admins only |
