@@ -430,6 +430,12 @@ pub(crate) struct PasswordForm {
 
 /// Change `me`'s own password: every session ends, and this browser gets a fresh one
 /// (its token, for the cookie). `Ok(Err(why))` when it's refused.
+///
+/// The current password is a guess like any at sign-in, so it goes through the same
+/// [`THROTTLE`] (this name, from this address): a stolen session can't be used to try
+/// password after password, and wrong ones here count towards sign-in's pause too. The
+/// new password's rules are checked first, so a rule it breaks costs no try; only a
+/// change that goes through clears the strikes.
 pub(crate) async fn change_own(
     s: &AppState,
     me: &Session,
@@ -445,6 +451,20 @@ pub(crate) async fn change_own(
             "The new password and its confirmation don't match.".into()
         ));
     }
+    if let Err(why) = common::users::check_new_password(&me.user, &new) {
+        return Ok(Err(sentence(&why)));
+    }
+    let client = ip.map_or_else(|| "unknown".to_string(), |ip| ip.to_string());
+    let attempt = match THROTTLE.start(&me.user, &client, Instant::now()) {
+        Ok(attempt) => attempt,
+        Err(wait) => {
+            tracing::warn!(user = %me.user, client, "password change refused: too many attempts");
+            return Ok(Err(format!(
+                "Too many wrong passwords: try again in {} seconds.",
+                wait.as_secs().max(1)
+            )));
+        }
+    };
     match users::change_own_password(
         &s.db,
         me.user_id,
@@ -455,13 +475,24 @@ pub(crate) async fn change_own(
     .await
     {
         Ok(()) => {
+            THROTTLE.succeeded(attempt);
             let agent = headers.get(USER_AGENT).and_then(|v| v.to_str().ok());
-            let client = ip.map(|ip| ip.to_string());
-            let token =
-                sessions::start(&s.db, me.user_id, &me.user, client.as_deref(), agent).await?;
+            let token = sessions::start(
+                &s.db,
+                me.user_id,
+                &me.user,
+                ip.map(|ip| ip.to_string()).as_deref(),
+                agent,
+            )
+            .await?;
             Ok(Ok(token))
         }
-        Err(refused) => Ok(Err(refusal_notice(refused)?.text)),
+        Err(refused) => {
+            if matches!(refused, Refused::WrongPassword) {
+                tracing::warn!(user = %me.user, client, "password change refused: wrong current password");
+            }
+            Ok(Err(refusal_notice(refused)?.text))
+        }
     }
 }
 
@@ -486,6 +517,7 @@ pub(crate) async fn end_everywhere(s: &AppState, me: &Session) -> Result<(), Pag
 fn refusal_notice(refused: Refused) -> Result<Notice, PageError> {
     match refused {
         Refused::Invalid(msg) | Refused::Conflict(msg) => Ok(Notice::error(sentence(&msg))),
+        Refused::WrongPassword => Ok(Notice::error("The current password isn't right.")),
         Refused::NotFound => Ok(Notice::error("There's no such user.")),
         Refused::NotAdmin => Err(PageError::AdminsOnly),
         Refused::Busy(passwords::Busy::TooMany) => Ok(Notice::error(

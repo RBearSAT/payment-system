@@ -5974,6 +5974,30 @@ def identity_tests():
     s, _, _ = ident("POST", "/internal/sessions/validate", body={"session": live}, headers=auth, port=P["identity2"])
     check("either replica checks the same sessions", s == 200, str(s))
 
+    start("Identity: guessing the password with a session")
+    ida_pw, ida_new = "identity-admin-pass-0123", secrets.token_urlsafe(18)
+    for _ in range(6):
+        s, _, text = ident("POST", "/identity/api/account/password", cookie=live,
+                           body={"current_password": "nope-" + ida_pw, "new_password": "short",
+                                 "confirm_password": "short"})
+    check("a new password that breaks the rules costs no try: still the rule (400), six times over",
+          s == 400 and "Too many" not in text, f"{s} {text[:160]}")
+    for _ in range(5):
+        s, _, text = ident("POST", "/identity/api/account/password", cookie=live,
+                           body={"current_password": "nope-" + ida_pw, "new_password": ida_new,
+                                 "confirm_password": ida_new})
+    check("a wrong current password says so (400)", s == 400 and "isn't right" in text, f"{s} {text[:160]}")
+    s, _, text = ident("POST", "/identity/api/account/password", cookie=live,
+                       body={"current_password": ida_pw, "new_password": ida_new, "confirm_password": ida_new})
+    check("five wrong: the sixth waits, even with the right one (400, too many)",
+          s == 400 and "Too many wrong passwords" in text and good(live), f"{s} {text[:160]}")
+    check("... the password unchanged",
+          ipsql("SELECT count(*) FROM audit_log WHERE action = 'user.password' AND actor = 'ida'") == "0")
+    s, _, page = ident("POST", "/identity/sign-in", form={"name": "ida", "password": ida_pw})
+    check("... and the guesses count at sign-in too (429)", s == 429 and "Too many sign-in attempts" in page, str(s))
+    log = re.sub(r"\x1b\[[0-9;]*m", "", open(os.path.join(WORK, "identity.log"), encoding="utf-8", errors="replace").read())
+    check("... each wrong one logged", log.count("password change refused: wrong current password") >= 5, log[-300:])
+
     start("Identity: sign-in limits")
     for _ in range(5):
         ident("POST", "/identity/sign-in", form={"name": "ida", "password": "not-it-at-all-0123"})
