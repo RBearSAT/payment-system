@@ -65,6 +65,9 @@ PG_IMAGE = re.search(r"image:\s*(postgres:\S+@sha256:[0-9a-f]{64})",
 CERTS = ""   # certgen output, set in main()
 # Card expiry dates are relative to today (the Broker checks against the UTC date).
 TODAY = datetime.datetime.now(datetime.timezone.utc).date()
+# The Bank's today when --today fixes it (PAYSYS_TODAY, honoured by debug builds only):
+# payment dates and windows follow it; clocks (sessions, quotes, card expiry) don't.
+FIXED_TODAY = None
 FAR = TODAY.year + 4
 P = dict(broker=18181, money=13100, instructions=13101, accounts=13103,
          settlement=13104, wrongkey=13105, othercak=13106, tlsapp=13107, tlshub=13108, bank=13109,
@@ -224,8 +227,8 @@ INSTRUCTION_CREATE = re.compile(r"/v1/(payments|transfers|disbursements|bill-pay
 def books_due(iid):
     """Book transfer `iid` is posted on its date: make that today, and wait for the Broker
     (BOOK_POST_SECONDS=1) to post it."""
-    psql("UPDATE payment_instructions SET payment_date = (now() AT TIME ZONE 'America/New_York')::date, "
-         f"sends_on = (now() AT TIME ZONE 'America/New_York')::date WHERE id = {int(iid)} AND status = 'pending'")
+    psql(f"UPDATE payment_instructions SET payment_date = {bank_today_sql()}, "
+         f"sends_on = {bank_today_sql()} WHERE id = {int(iid)} AND status = 'pending'")
     for _ in range(80):
         if psql(f"SELECT status FROM payment_instructions WHERE id = {int(iid)}") != "pending":
             return
@@ -380,7 +383,7 @@ def not_sent_yet(iid):
     it's due in the next file), as if dated a day later: it can still be cancelled or
     changed (cancel_change_tests checks the real rule)."""
     psql("UPDATE payment_instructions SET payment_date = payment_date + 1, sends_on = "
-         "GREATEST(sends_on, (now() AT TIME ZONE 'America/New_York')::date + 1) "
+         f"GREATEST(sends_on, {bank_today_sql()} + 1) "
          f"WHERE id = {int(iid)} AND status = 'pending'")
 
 
@@ -2568,8 +2571,23 @@ def ledger_tests(R):
 
 
 def eastern_today():
-    """Today at the Bank (US Eastern), as the Broker sees it."""
-    return datetime.date.fromisoformat(psql("SELECT (now() AT TIME ZONE 'America/New_York')::date"))
+    """Today at the Bank (US Eastern), as the Broker sees it: --today when given."""
+    if FIXED_TODAY:
+        return FIXED_TODAY
+    return datetime.date.fromisoformat(psql(f"SELECT {bank_today_sql()}"))
+
+
+def bank_today_sql():
+    """Today at the Bank as an SQL expression: --today when given, else the US Eastern date."""
+    if FIXED_TODAY:
+        return f"DATE '{FIXED_TODAY.isoformat()}'"
+    return "(now() AT TIME ZONE 'America/New_York')::date"
+
+
+def last_weekday(d):
+    """`d` if it's a weekday, else the Friday before: a date too early to pay on, that's
+    refused for that and not for being a weekend."""
+    return d if d.weekday() < 5 else add_weekdays(d, -1)
 
 
 def add_weekdays(d, n):
@@ -2603,8 +2621,8 @@ def payment_date_tests(R):
     saturday = today + datetime.timedelta(days=(5 - today.weekday()) % 7 or 7)
     s, _, text, _ = broker("POST", "/v1/payments", body(saturday))
     check("a Saturday is refused (400: pick a weekday)", s == 400 and "pick a weekday" in text, f"{s} {text[:160]}")
-    s, _, text, _ = broker("POST", "/v1/payments", body(today))
-    check("today is refused (400: the earliest is the next weekday)",
+    s, _, text, _ = broker("POST", "/v1/payments", body(last_weekday(today)))
+    check("today (on a weekend, the Friday before) is refused (400: the earliest is the next weekday)",
           s == 400 and str(first) in text, f"{s} {text[:160]}")
     s, _, text, _ = broker("POST", "/v1/payments", body(add_weekdays(today + datetime.timedelta(days=399), 1)))
     check("... and more than a year away", s == 400 and "a year" in text, f"{s} {text[:160]}")
@@ -2703,7 +2721,7 @@ def cancel_change_tests(R):
     for what, change, word in (("nothing", {}, "amount_minor"),
                                ("the same again", {"amount_minor": 1_250}, "already"),
                                ("a Saturday", {"payment_date": str(saturday)}, "weekday"),
-                               ("today", {"payment_date": str(today)}, "earliest"),
+                               ("today", {"payment_date": str(last_weekday(today))}, "earliest"),
                                ("zero", {"amount_minor": 0}, "more than zero"),
                                ("over the ACH limit", {"amount_minor": 10_000_000_000}, "at most")):
         s, _, text, _ = broker("POST", path, change)
@@ -2730,7 +2748,7 @@ def cancel_change_tests(R):
           f"{s} {js}")
 
     # Its window opens: it's being sent.
-    psql("UPDATE payment_instructions SET sends_on = (now() AT TIME ZONE 'America/New_York')::date "
+    psql(f"UPDATE payment_instructions SET sends_on = {bank_today_sql()} "
          f"WHERE id = {pid}")
     s, _, text, _ = broker("POST", path, {"amount_minor": 1_400})
     check("once its window opens: no change (409, being sent)", s == 409 and "being sent" in text,
@@ -6091,7 +6109,7 @@ STEPS = [
 
 
 def main():
-    global WORK, CERTS, ADMIN_URL
+    global WORK, CERTS, ADMIN_URL, FIXED_TODAY
     ap = argparse.ArgumentParser(description="End-to-end regression test for the payment system.")
     ap.add_argument("--keep", action="store_true", help="keep logs, keys and outbox files")
     ap.add_argument("--no-build", action="store_true", help="don't run cargo build first")
@@ -6099,7 +6117,16 @@ def main():
                     help="comma-separated areas to run (with what they need), e.g. billers,web; "
                          f"one of: {', '.join(n for n, _, _ in STEPS)}. The full run is what counts: "
                          "a PR runs it all")
+    ap.add_argument("--today", metavar="YYYY-MM-DD", type=datetime.date.fromisoformat,
+                    help="run as if the Bank's today were this day (a weekend day too), to check "
+                         "the payment-date rules on a known day; needs debug builds")
     args = ap.parse_args()
+    if args.today:
+        FIXED_TODAY = args.today
+        os.environ["PAYSYS_TODAY"] = args.today.isoformat()
+        print(f"today is fixed at {args.today} ({args.today.strftime('%A')})", flush=True)
+    else:
+        os.environ.pop("PAYSYS_TODAY", None)
     only = None
     if args.only:
         only = {a.strip() for a in args.only.split(",") if a.strip()}
