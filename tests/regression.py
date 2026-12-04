@@ -2606,7 +2606,7 @@ def payment_date_tests(R):
     s, _, text, _ = broker("POST", "/v1/payments", body(today))
     check("today is refused (400: the earliest is the next weekday)",
           s == 400 and str(first) in text, f"{s} {text[:160]}")
-    s, _, text, _ = broker("POST", "/v1/payments", body(today + datetime.timedelta(days=400)))
+    s, _, text, _ = broker("POST", "/v1/payments", body(add_weekdays(today + datetime.timedelta(days=399), 1)))
     check("... and more than a year away", s == 400 and "a year" in text, f"{s} {text[:160]}")
     s, _, text, _ = broker("POST", "/v1/bill-payments", body(first, c="Water Co"))
     check("a check: 5 weekdays ahead at the earliest (400 before that)",
