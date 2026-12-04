@@ -22,8 +22,34 @@ use crate::instructions::Rail;
 pub const CHECK_LEAD_DAYS: u32 = 5;
 
 /// Today in US Eastern time.
+///
+/// In debug builds only, `PAYSYS_TODAY=YYYY-MM-DD` fixes it instead, so the regression
+/// test can check the date rules on a known weekday or weekend day. Release builds (the
+/// images) never look at it: nothing deployed can be told it's another day.
 pub fn today() -> NaiveDate {
+    #[cfg(debug_assertions)]
+    if let Some(day) = fixed_today() {
+        return day;
+    }
     eastern_date(Utc::now())
+}
+
+/// The environment variable that fixes [`today`] in debug builds.
+#[cfg(debug_assertions)]
+pub const FIXED_TODAY_VAR: &str = "PAYSYS_TODAY";
+
+/// `PAYSYS_TODAY`, read once. A value that isn't a date stops the process rather than
+/// quietly running on the real date.
+#[cfg(debug_assertions)]
+fn fixed_today() -> Option<NaiveDate> {
+    static FIXED: std::sync::OnceLock<Option<NaiveDate>> = std::sync::OnceLock::new();
+    *FIXED.get_or_init(|| {
+        let value = std::env::var(FIXED_TODAY_VAR).ok()?;
+        let day = NaiveDate::parse_from_str(value.trim(), "%Y-%m-%d")
+            .unwrap_or_else(|_| panic!("{FIXED_TODAY_VAR}={value:?} isn't a date (YYYY-MM-DD)"));
+        tracing::warn!("{FIXED_TODAY_VAR}: today is fixed at {day} (debug build)");
+        Some(day)
+    })
 }
 
 /// The US Eastern date at `at`: UTC−5, or UTC−4 from the second Sunday in March (2:00

@@ -118,6 +118,18 @@ jobs:
           mkdir -p "$TMPDIR"
           python3 tests/regression.py --no-build --keep
 
+      - name: Payment dates on a fixed Friday, Saturday and Sunday
+        # The run above uses whatever day CI runs on; these fix the Bank's today
+        # (--today, honoured by debug builds only) so the date rules are checked on the
+        # days around a weekend every time.
+        env:
+          TMPDIR: ${{ runner.temp }}/regression
+        run: |
+          for day in 2027-03-12 2027-03-13 2027-03-14; do
+            python3 tests/regression.py --no-build --keep --today "$day" \
+              --only payment-dates,cancel-change,book
+          done
+
       - name: Upload logs if it failed
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
