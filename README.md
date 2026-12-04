@@ -1201,6 +1201,7 @@ directory were closed (they had no address); both keep their history.
 cargo test --workspace         # unit tests (CI runs these, plus fmt and clippy)
 python tests/regression.py     # end-to-end: about 1,330 checks, a few minutes (CI runs it too)
 python tests/regression.py --only billers,web   # some areas, with what they need first
+python tests/regression.py --today 2027-03-13 --only payment-dates   # as if today were that day
 python tests/check_image_pins.py                # every third-party image pinned, the same everywhere
 cargo audit                    # known vulnerabilities in the crates (cargo install cargo-audit)
 ```
@@ -1208,7 +1209,10 @@ cargo audit                    # known vulnerabilities in the crates (cargo inst
 **CI** (`.github/workflows/ci.yml`) runs formatting, clippy, the build and unit tests,
 checks the generated TypeScript is current, runs the frontend's type check, tests, build
 and `npm audit`, `cargo audit`, and the full regression, on every change and every
-Monday. `images.yml` checks the image pins and runs the Trivy scan.
+Monday. After the full run it runs `payment-dates`, `cancel-change` and `book` again on a
+fixed Friday, Saturday and Sunday, so the date rules are checked around a weekend
+whatever day CI runs on. Release builds stop on integer overflow
+(`overflow-checks = true`) rather than wrap, so an overflowing amount fails its request. `images.yml` checks the image pins and runs the Trivy scan.
 
 The regression needs Docker, cargo and Python 3.9+ (no packages). It builds the
 workspace, then starts a **throwaway** stack: its own Postgres container, every service,
@@ -1228,7 +1232,10 @@ logs, only in the transaction files.
 on its own. A PR runs everything. A new area goes in `STEPS`, naming what it needs.
 
 It prints each check and exits non-zero if any fail. `--keep` keeps the logs, keys and
-outbox files; `--no-build` skips the build. Postgres uses port 55433
+outbox files; `--no-build` skips the build. `--today YYYY-MM-DD` runs as if the Bank's
+today were that day: it sets `PAYSYS_TODAY`, which `common::dates::today()` reads in
+**debug builds only** (release builds, which the images use, never look at it). Payment
+dates and windows follow it; session, quote and card-expiry clocks don't. Postgres uses port 55433
 (`REGRESSION_DB_PORT`), and the services use 18181–18182 and 13100–13118.
 
 ## Where things go
