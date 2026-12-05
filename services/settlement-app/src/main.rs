@@ -47,6 +47,7 @@ static APP: AppInfo = AppInfo {
     nav: &[NavLink {
         label: "Settlement",
         href: "",
+        admin_only: false,
     }],
     broker_token: "SETTLEMENT_TOKEN",
     // It sends files for the whole Bank and sees every instruction, so it's for admins.

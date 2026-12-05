@@ -70,6 +70,7 @@ function Body({
           )}
           {a.limit !== "" && <span className="muted"> · limit {a.limit}</span>}
         </p>
+        {a.interest !== "" && <p className="muted">Interest: {a.interest}.</p>}
       </section>
 
       <section className="card flush">

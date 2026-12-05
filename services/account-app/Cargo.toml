@@ -13,3 +13,4 @@ axum.workspace = true
 serde.workspace = true
 ts-rs.workspace = true
 chrono.workspace = true
+tracing.workspace = true

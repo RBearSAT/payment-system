@@ -485,6 +485,41 @@ impl BrokerClient {
         .await
     }
 
+    /// The closed days, newest first, at most `limit` (1-366; admins only).
+    pub async fn list_deposit_days(
+        &self,
+        limit: i64,
+    ) -> Result<Vec<crate::deposit_days::DepositDay>, BrokerError> {
+        self.send(
+            self.http
+                .get(self.url("/v1/deposit-days"))
+                .query(&[("limit", limit)]),
+        )
+        .await
+    }
+
+    /// Close every day that's over and not yet closed, now (admins only).
+    pub async fn close_deposit_days(&self) -> Result<crate::deposit_days::DaysClosed, BrokerError> {
+        self.send(
+            self.http
+                .post(self.url("/v1/deposit-days/close"))
+                .json(&serde_json::json!({})),
+        )
+        .await
+    }
+
+    /// Deposit `id`'s interest earned and not yet paid (its owner or an admin).
+    pub async fn accrued_interest(
+        &self,
+        id: i64,
+    ) -> Result<crate::deposit_days::AccruedInterest, BrokerError> {
+        self.send(
+            self.http
+                .get(self.url(&format!("/v1/bank-accounts/{id}/interest"))),
+        )
+        .await
+    }
+
     /// Cash paid into one of the Bank's deposits (admins only; the Broker checks).
     pub async fn cash_deposit(
         &self,

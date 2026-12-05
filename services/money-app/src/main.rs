@@ -16,10 +16,12 @@ static APP: AppInfo = AppInfo {
         NavLink {
             label: "Overview",
             href: "",
+            admin_only: false,
         },
         NavLink {
             label: "Activity",
             href: "/activity",
+            admin_only: false,
         },
     ],
     broker_token: "APP_TOKEN",

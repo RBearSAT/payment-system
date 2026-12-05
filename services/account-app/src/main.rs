@@ -3,6 +3,7 @@
 //! pages come from the shared shell in `common::webapp`.
 
 mod api;
+mod days;
 mod pages;
 mod products;
 
@@ -17,10 +18,17 @@ static APP: AppInfo = AppInfo {
         NavLink {
             label: "Accounts",
             href: "",
+            admin_only: false,
         },
         NavLink {
             label: "Products",
             href: "/products",
+            admin_only: false,
+        },
+        NavLink {
+            label: "Days",
+            href: "/days",
+            admin_only: true,
         },
     ],
     broker_token: "APP_TOKEN",
@@ -34,7 +42,8 @@ async fn main() -> anyhow::Result<()> {
         pages::routes(),
         pages::api_routes()
             .merge(api::routes())
-            .merge(products::routes()),
+            .merge(products::routes())
+            .merge(days::routes()),
     )
     .await
 }

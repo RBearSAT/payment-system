@@ -36,4 +36,8 @@ product: string,
 /**
  * That version's terms in one line; else "".
  */
-terms: string, };
+terms: string, 
+/**
+ * A deposit's interest earned and not yet paid, in words; else "".
+ */
+interest: string, };
