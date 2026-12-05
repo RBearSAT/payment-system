@@ -34,7 +34,7 @@ pub struct CardCharge {
 pub struct StatementLine {
     pub entry_id: i64,
     pub at: DateTime<Utc>,
-    /// `opening`, `cash_deposit`, `card_charge`, `book` or `settled`.
+    /// `opening`, `cash_deposit`, `card_charge`, `book`, `settled`, `interest` or `fee`.
     pub kind: String,
     /// The instruction that moved the money, for `book` and `settled`.
     pub instruction_id: Option<i64>,
@@ -55,6 +55,8 @@ impl StatementLine {
             ("cash_deposit", _) if self.memo.is_empty() => "Cash deposit".into(),
             ("cash_deposit", _) => format!("Cash deposit: {}", self.memo),
             ("card_charge", _) => format!("Purchase: {}", self.memo),
+            // The month's interest or fee: its memo says which month.
+            ("interest" | "fee", _) => self.memo.clone(),
             (_, Some(id)) => format!("Instruction #{id}"),
             (k, None) => k.to_string(),
         }
@@ -95,5 +97,13 @@ mod tests {
             "Purchase: Shop"
         );
         assert_eq!(line("settled", "", Some(7)).describe(), "Instruction #7");
+        assert_eq!(
+            line("interest", "Interest for November 2026", None).describe(),
+            "Interest for November 2026"
+        );
+        assert_eq!(
+            line("fee", "Monthly fee for November 2026", None).describe(),
+            "Monthly fee for November 2026"
+        );
     }
 }

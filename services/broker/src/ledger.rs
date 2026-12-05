@@ -23,6 +23,10 @@
 //! what's available. A card owes while its balance is negative: a charge may take it to
 //! its credit limit, and a payment can't pay more than is owed.
 //!
+//! **Interest and fees.** Each closed day's interest, and the monthly fee, are posted on
+//! the month's last day against `GL:interest-expense` and `GL:fee-income`
+//! (`deposit_days`).
+//!
 //! **Opening deposits.** Money posted to a deposit pending funding makes it active once
 //! its balance reaches its product's minimum (`products::activate_if_funded`).
 //!
@@ -35,6 +39,7 @@ use axum::{
     middleware,
     routing::{get, post},
 };
+use chrono::{DateTime, Utc};
 use common::{
     accounts::{Account, AccountFamily, AccountKind, AccountStatus},
     instructions::{Instruction, Rail},
@@ -59,6 +64,8 @@ pub const GL_FX_CONVERSION: &str = "GL:fx-conversion";
 pub const GL_FX_GAIN_LOSS: &str = "GL:fx-gain-loss";
 /// The Bank's fees (the flat fee on payments abroad), as they're earned.
 pub const GL_FEE_INCOME: &str = "GL:fee-income";
+/// The interest the Bank pays on deposits (`deposit_days`).
+pub const GL_INTEREST_EXPENSE: &str = "GL:interest-expense";
 
 /// Money on its way out or in through `rail`.
 pub fn clearing(rail: Rail) -> String {
@@ -160,6 +167,20 @@ pub async fn post_lines(
     memo: &str,
     lines: &[(&str, &str, i64)],
 ) -> Result<i64, AppError> {
+    post_lines_at(conn, None, kind, instruction_id, actor, memo, lines).await
+}
+
+/// [`post_lines`], dated `at` rather than now: a closed day's interest and fees are dated
+/// at the end of that day (`deposit_days`).
+pub async fn post_lines_at(
+    conn: &mut PgConnection,
+    at: Option<DateTime<Utc>>,
+    kind: &str,
+    instruction_id: Option<i64>,
+    actor: &str,
+    memo: &str,
+    lines: &[(&str, &str, i64)],
+) -> Result<i64, AppError> {
     let mut sums: std::collections::BTreeMap<&str, i64> = Default::default();
     for (_, currency, amount) in lines {
         *sums.entry(currency).or_default() += amount;
@@ -170,13 +191,14 @@ pub async fn post_lines(
         )));
     }
     let id: i64 = sqlx::query_scalar(
-        "INSERT INTO ledger_entries (kind, instruction_id, actor, memo)
-         VALUES ($1, $2, $3, $4) RETURNING id",
+        "INSERT INTO ledger_entries (kind, instruction_id, actor, memo, at)
+         VALUES ($1, $2, $3, $4, COALESCE($5, now())) RETURNING id",
     )
     .bind(kind)
     .bind(instruction_id)
     .bind(actor)
     .bind(memo)
+    .bind(at)
     .fetch_one(&mut *conn)
     .await?;
     for (account, currency, amount) in lines.iter().filter(|(_, _, a)| *a != 0) {
