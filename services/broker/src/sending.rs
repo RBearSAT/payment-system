@@ -184,15 +184,33 @@ pub async fn check_funds(
     for r in &debtors {
         left.insert(r.clone(), ledger::available(conn, r).await?);
     }
+    // Payments out of each deposit this batch sends, by month (for withdrawal limits).
+    let mut sending: HashMap<(String, NaiveDate), i64> = HashMap::new();
     let mut ok = Vec::with_capacity(due.len());
     for i in due {
         let Some(have) = left.get_mut(&i.debtor_account) else {
             ok.push(i); // an ACH pull: the money comes from the other bank
             continue;
         };
+        let month = (i.debtor_account.clone(), first_of_month(i.payment_date));
+        let before = sending.get(&month).copied().unwrap_or(0);
+        if let Some(why) = crate::products::over_withdrawal_limit(
+            conn,
+            &i.debtor_account,
+            i.payment_date,
+            Some(i.id),
+            crate::products::SENT,
+            before,
+        )
+        .await?
+        {
+            fail(conn, i.id, &format!("not sent: {why}")).await?;
+            continue;
+        }
         let cost = ledger::cost(&i);
         if *have >= cost {
             *have -= cost;
+            *sending.entry(month).or_default() += 1;
             ok.push(i);
         } else {
             let why = short(&i.debtor_account, *have, cost);
@@ -200,6 +218,12 @@ pub async fn check_funds(
         }
     }
     Ok(ok)
+}
+
+/// The first day of `d`'s month.
+fn first_of_month(d: NaiveDate) -> NaiveDate {
+    use chrono::Datelike;
+    d.with_day(1).unwrap_or(d)
 }
 
 /// Post every book transfer due by `today`. Returns how many were posted and failed.
@@ -288,6 +312,18 @@ async fn book(
     let have = ledger::available(conn, &i.debtor_account).await?;
     if have < i.amount_minor {
         return Ok(Err(short(&i.debtor_account, have, i.amount_minor)));
+    }
+    if let Some(why) = crate::products::over_withdrawal_limit(
+        conn,
+        &i.debtor_account,
+        i.payment_date,
+        Some(i.id),
+        crate::products::SENT,
+        0,
+    )
+    .await?
+    {
+        return Ok(Err(format!("not sent: {why}")));
     }
     if accounts
         .get(&i.creditor_account)

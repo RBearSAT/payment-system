@@ -104,36 +104,51 @@ string_enum!(AccountFamily, "account family");
 /// Lifecycle:
 ///
 /// ```text
-/// active ⇄ frozen
-///   └──────┴──→ closed   (final)
+/// pending_funding ──(its opening deposit arrives)──→ active ⇄ frozen
+///        └───────────────────────────────────────────┴──────┴──→ closed   (final)
 /// ```
 ///
-/// A frozen account is temporarily blocked; a closed one is permanently retired.
+/// A frozen account is temporarily blocked; a closed one is permanently retired. A new
+/// deposit whose product asks for an opening deposit is **pending funding** until it has
+/// it: it can receive money, but not pay any out. Nobody makes it active by hand: it
+/// becomes active when its balance reaches its product's minimum (see `products`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum AccountStatus {
+    PendingFunding,
     Active,
     Frozen,
     Closed,
 }
 
 impl AccountStatus {
-    pub const ALL: [Self; 3] = [Self::Active, Self::Frozen, Self::Closed];
+    pub const ALL: [Self; 4] = [
+        Self::PendingFunding,
+        Self::Active,
+        Self::Frozen,
+        Self::Closed,
+    ];
 
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::PendingFunding => "pending_funding",
             Self::Active => "active",
             Self::Frozen => "frozen",
             Self::Closed => "closed",
         }
     }
 
-    /// Whether an account in this state may move to `next`.
+    /// Whether someone may move an account in this state to `next`. (Pending funding
+    /// becomes active by itself, never by request.)
     pub fn can_become(self, next: Self) -> bool {
         use AccountStatus::*;
         matches!(
             (self, next),
-            (Active, Frozen) | (Frozen, Active) | (Active, Closed) | (Frozen, Closed)
+            (Active, Frozen)
+                | (Frozen, Active)
+                | (Active, Closed)
+                | (Frozen, Closed)
+                | (PendingFunding, Closed)
         )
     }
 
@@ -353,9 +368,13 @@ pub struct Account {
 }
 
 impl Account {
-    /// What a deposit may spend: its balance less its holds.
+    /// What a deposit may spend: its balance less its holds, plus its product's overdraft.
     pub fn available_minor(&self) -> Option<i64> {
-        Some(self.balance_minor? - self.held_minor.unwrap_or(0))
+        let overdraft = self
+            .product
+            .as_ref()
+            .map_or(0, |p| p.terms.overdraft_limit_minor);
+        Some(self.balance_minor? - self.held_minor.unwrap_or(0) + overdraft)
     }
 
     /// What's owed on one of the Bank's cards (never negative).
@@ -475,20 +494,63 @@ pub struct NewBankAccount {
     pub owner: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum NewBankAccountDetails {
     /// A deposit on a product (`products`): `product_id`, or the oldest active product of
-    /// `account_type` when only that is given. With both, they must agree.
+    /// `account_type` when only that is given. With both, they must agree. Its
+    /// `opening_deposit` is needed when the product has a minimum.
     Deposit {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         account_type: Option<UsAccountType>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         product_id: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        opening_deposit: Option<OpeningDeposit>,
     },
     CreditCard {
         credit_limit_minor: i64,
     },
+}
+
+/// What a new deposit is opened with: cash at the Bank, or money moved from one of the
+/// owner's own accounts, by book from an ACC- deposit or by ACH from an EXT- US bank
+/// account. Cash is posted as the deposit opens; a transfer is an instruction like any
+/// other, and the deposit is pending funding until it's posted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpeningDeposit {
+    /// `"cash"`, or the reference of the account the money comes from.
+    pub source: String,
+    pub amount_minor: i64,
+}
+
+impl OpeningDeposit {
+    pub const CASH: &str = "cash";
+
+    pub fn is_cash(&self) -> bool {
+        self.source == Self::CASH
+    }
+
+    /// What can be checked without the database: the amount (at most what one posting
+    /// may be) and the source's shape.
+    pub fn validate(&self) -> Result<(), String> {
+        if !(1..=crate::ledger::MAX_POSTING_MINOR).contains(&self.amount_minor) {
+            return Err("the opening deposit must be between 0.01 and 1,000,000.00 USD".into());
+        }
+        let s = self.source.as_str();
+        let is_ref = (s.starts_with("ACC-") || s.starts_with("EXT-"))
+            && s.len() > 4
+            && s[4..].bytes().all(|b| b.is_ascii_digit());
+        if !self.is_cash() && !is_ref {
+            return Err(
+                "the opening deposit comes from \"cash\", or one of the owner's ACC- or EXT- \
+                 accounts"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
 }
 
 /// A new Bank account that passed every check.
@@ -511,11 +573,17 @@ impl NewBankAccount {
     pub fn validate(self) -> Result<ValidBankAccount, String> {
         let name = clean_name(&self.name)?;
         if let NewBankAccountDetails::Deposit {
-            account_type: None,
-            product_id: None,
-        } = self.details
+            account_type,
+            product_id,
+            opening_deposit,
+        } = &self.details
         {
-            return Err("a deposit needs a product_id (or an account_type)".into());
+            if account_type.is_none() && product_id.is_none() {
+                return Err("a deposit needs a product_id (or an account_type)".into());
+            }
+            if let Some(d) = opening_deposit {
+                d.validate()?;
+            }
         }
         if let NewBankAccountDetails::CreditCard { credit_limit_minor } = self.details
             && !(1..=MAX_CREDIT_LIMIT_MINOR).contains(&credit_limit_minor)
@@ -1161,9 +1229,40 @@ mod tests {
             assert!(!Closed.can_become(next), "closed is final");
         }
         assert!(!Active.can_become(Active));
-        assert_eq!(AccountStatus::allowed_from(Closed), vec![Active, Frozen]);
+        assert_eq!(
+            AccountStatus::allowed_from(Closed),
+            vec![PendingFunding, Active, Frozen]
+        );
         assert_eq!(AccountStatus::allowed_from(Active), vec![Frozen]);
         assert!(AccountStatus::allowed_from(Frozen) == vec![Active]);
+        // Pending funding becomes active by itself, never by request, and nothing goes back.
+        assert!(!PendingFunding.can_become(Active));
+        assert!(!PendingFunding.can_become(Frozen));
+        assert!(AccountStatus::allowed_from(PendingFunding).is_empty());
+        assert_eq!(
+            "pending_funding".parse::<AccountStatus>(),
+            Ok(PendingFunding)
+        );
+    }
+
+    #[test]
+    fn opening_deposits() {
+        let d = |source: &str, amount_minor| OpeningDeposit {
+            source: source.into(),
+            amount_minor,
+        };
+        assert!(d("cash", 10_000).validate().is_ok());
+        assert!(d("ACC-00001001", 10_000).validate().is_ok());
+        assert!(d("EXT-00001001", 1).validate().is_ok());
+        assert!(d("BIL-00001001", 10_000).validate().is_err());
+        assert!(d("ACC-", 10_000).validate().is_err());
+        assert!(d("ACC-12x", 10_000).validate().is_err());
+        assert!(d("cash", 0).validate().is_err());
+        assert!(
+            d("cash", crate::ledger::MAX_POSTING_MINOR + 1)
+                .validate()
+                .is_err()
+        );
     }
 
     #[test]

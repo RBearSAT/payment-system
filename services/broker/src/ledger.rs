@@ -17,11 +17,14 @@
 //! | cancelled or failed                    | nothing                                         |
 //!
 //! **Spending.** A deposit may spend what's *available*: its balance less its holds (the
-//! payments out of it being sent: submitted). The money is checked when a payment is
+//! payments out of it being sent: submitted), plus its product's overdraft limit. The money is checked when a payment is
 //! sent, not when it's made (see `sending.rs`): one that's more than what's available
 //! then fails. Holds can't outgrow the balance, since every debit is checked against
 //! what's available. A card owes while its balance is negative: a charge may take it to
 //! its credit limit, and a payment can't pay more than is owed.
+//!
+//! **Opening deposits.** Money posted to a deposit pending funding makes it active once
+//! its balance reaches its product's minimum (`products::activate_if_funded`).
 //!
 //! Each check and its posting share a transaction, with the account locked (an advisory
 //! lock per account, taken in order), so two at once can't both spend the same money.
@@ -95,14 +98,18 @@ pub async fn lock(conn: &mut PgConnection, refs: &[&str]) -> Result<(), AppError
     Ok(())
 }
 
-/// What `account` may spend: its balance less its holds (read together, in one go).
+/// What `account` may spend: its balance less its holds, plus its product's overdraft
+/// (read together, in one go).
 pub async fn available(conn: &mut PgConnection, account: &str) -> Result<i64, AppError> {
-    Ok(
-        sqlx::query_scalar::<_, i64>("SELECT ledger_posted($1) - ledger_held($1)")
-            .bind(account)
-            .fetch_one(&mut *conn)
-            .await?,
+    Ok(sqlx::query_scalar::<_, i64>(
+        "SELECT ledger_posted($1) - ledger_held($1) + COALESCE((
+             SELECT v.overdraft_limit_minor FROM bank_accounts a
+             JOIN deposit_product_versions v ON v.id = a.product_version_id
+             WHERE a.account_ref = $1), 0)",
     )
+    .bind(account)
+    .fetch_one(&mut *conn)
+    .await?)
 }
 
 /// What's posted to `account` (negative on a card that owes).
@@ -183,6 +190,12 @@ pub async fn post_lines(
         .bind(amount)
         .execute(&mut *conn)
         .await?;
+    }
+    // A new deposit waiting for its opening deposit: this may be it.
+    for (account, _, amount) in lines {
+        if account.starts_with("ACC-") && *amount > 0 {
+            crate::products::activate_if_funded(conn, account).await?;
+        }
     }
     Ok(id)
 }
@@ -332,7 +345,10 @@ async fn bank_account(
             kind.label()
         )));
     }
-    if account.status != AccountStatus::Active {
+    // A deposit waiting for its opening deposit takes one in cash too.
+    let open = account.status == AccountStatus::Active
+        || (kind == AccountKind::Deposit && account.status == AccountStatus::PendingFunding);
+    if !open {
         return Err(AppError::Conflict(format!(
             "{} is {}: nothing can be posted to it",
             account.account_ref, account.status

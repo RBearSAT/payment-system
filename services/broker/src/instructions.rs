@@ -371,13 +371,35 @@ async fn insert(
     actor: &Actor,
     submitted_by: &str,
     key: &str,
+    new: NewInstruction,
+) -> Result<Instruction, AppError> {
+    // Check the accounts and insert in one transaction, so the accounts can't change in between.
+    let mut tx = s.db.begin().await?;
+    let instruction = insert_in(&mut tx, s, collection, actor, submitted_by, key, new).await?;
+    tx.commit().await?;
+    tracing::info!(
+        id = instruction.id,
+        kind = %instruction.kind,
+        rail = %instruction.rail,
+        "instruction created"
+    );
+    Ok(instruction)
+}
+
+/// Check and insert a new instruction in the caller's transaction (which also opens a
+/// deposit with it: `accounts::fund_opening`).
+pub async fn insert_in(
+    tx: &mut PgConnection,
+    s: &AppState,
+    collection: Collection,
+    actor: &Actor,
+    submitted_by: &str,
+    key: &str,
     mut new: NewInstruction,
 ) -> Result<Instruction, AppError> {
     let scope = actor.scope()?;
-    // Check the accounts and insert in one transaction, so the accounts can't change in between.
-    let mut tx = s.db.begin().await?;
     let accounts =
-        account_checks::load(&mut tx, &[&new.debtor_account, &new.creditor_account]).await?;
+        account_checks::load(&mut *tx, &[&new.debtor_account, &new.creditor_account]).await?;
     // `/v1/instructions`: a transfer if the money stays with one person, else a payment.
     if collection == Collection::Instructions {
         new.kind =
@@ -410,7 +432,7 @@ async fn insert(
     // when it's sent); nothing else has one.
     let fx = match (&new.fx_quote_id, crate::fx::is_foreign(rail)) {
         (Some(id), true) => {
-            Some(crate::fx::take(&mut tx, &s.fx, id, actor.user()?, &new, rail).await?)
+            Some(crate::fx::take(&mut *tx, &s.fx, id, actor.user()?, &new, rail).await?)
         }
         (None, true) => {
             return Err(AppError::BadRequest(format!(
@@ -432,7 +454,7 @@ async fn insert(
     let credited = book_account
         .clone()
         .unwrap_or_else(|| new.creditor_account.clone());
-    crate::ledger::lock(&mut tx, &[&new.debtor_account, &credited]).await?;
+    crate::ledger::lock(&mut *tx, &[&new.debtor_account, &credited]).await?;
     // Looked at again under the lock: a deposit may have been closed since.
     let closed: Option<String> = sqlx::query_scalar(
         "SELECT account_ref FROM bank_accounts
@@ -443,6 +465,19 @@ async fn insert(
     .await?;
     if let Some(r) = closed {
         return Err(AppError::Conflict(format!("{r} was just closed")));
+    }
+    // A savings product may limit the payments out a month (counted by payment date).
+    if let Some(why) = crate::products::over_withdrawal_limit(
+        &mut *tx,
+        &new.debtor_account,
+        payment_date,
+        None,
+        crate::products::PLANNED,
+        0,
+    )
+    .await?
+    {
+        return Err(AppError::Conflict(why));
     }
     let status = InstructionStatus::Pending;
     let row = sqlx::query_as::<_, Row>(
@@ -480,9 +515,9 @@ async fn insert(
     .fetch_one(&mut *tx)
     .await?;
     let instruction = row.into_instruction()?;
-    crate::bindings::bind_instructions(&mut tx, &s.keys.binder, &[instruction.id]).await?;
+    crate::bindings::bind_instructions(&mut *tx, &s.keys.binder, &[instruction.id]).await?;
     audit::record(
-        &mut tx,
+        &mut *tx,
         actor,
         "instruction.create",
         &format!("instruction {}", instruction.id),
@@ -511,13 +546,6 @@ async fn insert(
         ),
     )
     .await?;
-    tx.commit().await?;
-    tracing::info!(
-        id = instruction.id,
-        kind = %instruction.kind,
-        rail = %instruction.rail,
-        "instruction created"
-    );
     Ok(instruction)
 }
 
@@ -969,6 +997,19 @@ async fn change(
         return Err(AppError::BadRequest(
             "that's what it already is: nothing to change".into(),
         ));
+    }
+    if date != before.payment_date
+        && let Some(why) = crate::products::over_withdrawal_limit(
+            &mut tx,
+            &before.debtor_account,
+            date,
+            Some(id),
+            crate::products::PLANNED,
+            0,
+        )
+        .await?
+    {
+        return Err(AppError::Conflict(why));
     }
     sqlx::query(
         "UPDATE payment_instructions

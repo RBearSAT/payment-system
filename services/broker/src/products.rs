@@ -417,8 +417,10 @@ async fn change_status(
 
 /// The product a new deposit goes on, and its version then.
 pub struct ForNewDeposit {
+    pub name: String,
     pub kind: UsAccountType,
     pub version_id: i64,
+    pub min_opening_minor: i64,
 }
 
 /// What a new deposit is opened on: product `product_id`, or else the oldest active
@@ -475,14 +477,125 @@ pub async fn for_new_deposit(
             "{name} is a {kind} product, not {t}"
         )));
     }
-    let version_id: i64 = sqlx::query_scalar(
-        "SELECT id FROM deposit_product_versions WHERE product_id = $1
+    let (version_id, min_opening_minor): (i64, i64) = sqlx::query_as(
+        "SELECT id, min_opening_minor FROM deposit_product_versions WHERE product_id = $1
          ORDER BY version DESC LIMIT 1",
     )
     .bind(id)
     .fetch_one(&mut *conn)
     .await?;
-    Ok(ForNewDeposit { kind, version_id })
+    Ok(ForNewDeposit {
+        name,
+        kind,
+        version_id,
+        min_opening_minor,
+    })
+}
+
+/// Version `version_id`'s minimum opening deposit.
+pub async fn min_opening(conn: &mut PgConnection, version_id: i64) -> Result<i64, AppError> {
+    Ok(
+        sqlx::query_scalar("SELECT min_opening_minor FROM deposit_product_versions WHERE id = $1")
+            .bind(version_id)
+            .fetch_one(conn)
+            .await?,
+    )
+}
+
+/// A deposit pending funding becomes active once what's posted to it reaches its
+/// version's minimum opening deposit: called whenever money is posted to one of the
+/// Bank's accounts (`ledger::post_lines`), and when a deposit moves version.
+pub async fn activate_if_funded(
+    conn: &mut PgConnection,
+    account_ref: &str,
+) -> Result<(), AppError> {
+    let min: Option<i64> = sqlx::query_scalar(
+        "UPDATE bank_accounts a SET status = 'active', updated_at = now()
+         FROM deposit_product_versions v
+         WHERE a.account_ref = $1 AND a.status = 'pending_funding'
+           AND v.id = a.product_version_id
+           AND ledger_posted(a.account_ref) >= v.min_opening_minor
+         RETURNING v.min_opening_minor",
+    )
+    .bind(account_ref)
+    .fetch_optional(&mut *conn)
+    .await?;
+    if let Some(min) = min {
+        audit::record(
+            conn,
+            &Actor::service(auth::Caller::Settlement, "broker"),
+            "account.status",
+            &format!("account {account_ref}"),
+            &format!(
+                "now active: its opening deposit (at least {} USD) arrived",
+                common::money::format_amount(min, "USD")
+            ),
+        )
+        .await?;
+        tracing::info!(account_ref, "deposit funded: now active");
+    }
+    Ok(())
+}
+
+/// Instructions counted against a withdrawal limit when a payment is made or changed:
+/// every one not cancelled or failed.
+pub const PLANNED: &[&str] = &["pending", "submitted", "completed"];
+/// ...and when one is sent: those already sent.
+pub const SENT: &[&str] = &["submitted", "completed"];
+
+/// Why `account` can't make another payment out dated `date`, if its product limits how
+/// many it may make a month and that many (in `statuses`, other than `except`, plus
+/// `also`) are already dated that month. None for an account with no limit.
+pub async fn over_withdrawal_limit(
+    conn: &mut PgConnection,
+    account: &str,
+    date: chrono::NaiveDate,
+    except: Option<i64>,
+    statuses: &[&str],
+    also: i64,
+) -> Result<Option<String>, AppError> {
+    use chrono::{Datelike, Months};
+    if !account.starts_with("ACC-") {
+        return Ok(None);
+    }
+    let limit: Option<Option<i32>> = sqlx::query_scalar(
+        "SELECT v.monthly_withdrawal_limit FROM bank_accounts a
+         JOIN deposit_product_versions v ON v.id = a.product_version_id
+         WHERE a.account_ref = $1",
+    )
+    .bind(account)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(Some(limit)) = limit else {
+        return Ok(None);
+    };
+    let first = date.with_day(1).unwrap_or(date);
+    let next = first + Months::new(1);
+    let used: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM payment_instructions
+         WHERE debtor_account = $1 AND status = ANY($2)
+           AND payment_date >= $3 AND payment_date < $4
+           AND ($5::bigint IS NULL OR id <> $5)",
+    )
+    .bind(account)
+    .bind(statuses)
+    .bind(first)
+    .bind(next)
+    .bind(except)
+    .fetch_one(&mut *conn)
+    .await?;
+    let used = used + also;
+    if used < i64::from(limit) {
+        return Ok(None);
+    }
+    Ok(Some(format!(
+        "{account} may make {limit} payment{} out a month on its product, and {} already \
+         {} dated {}",
+        if limit == 1 { "" } else { "s" },
+        used,
+        if used == 1 { "is" } else { "are" },
+        first.format("%B %Y")
+    )))
 }
 
 #[derive(sqlx::FromRow)]
@@ -570,6 +683,8 @@ async fn move_account(
     .bind(id)
     .execute(&mut *tx)
     .await?;
+    // A lower minimum may be one it already has.
+    activate_if_funded(&mut tx, &account_ref).await?;
     let from = before
         .product
         .map(|p| format!("{} v{}", p.name, p.version))
