@@ -28,6 +28,8 @@ const statement: Statement = {
     currency: "USD",
     available: "9,900.00",
     limit: "",
+    product: "Basic Checking v1",
+    terms: "0.00% APY · no monthly fee",
   },
   lines: [
     { at: "2026-11-29 14:03", what: "Payment out", instruction_id: "41", amount: "-12.50", is_credit: false, balance: "9,987.50" },
@@ -61,6 +63,9 @@ test("the account, its balance and its lines, newest first", async () => {
   expect(fetchMock).toHaveBeenCalledWith("/accounts/api/accounts/12", expect.anything());
   expect(screen.getByText("XXXXXX0007")).toBeTruthy();
   expect(screen.getByText(/available 9,900\.00/)).toBeTruthy();
+  expect(screen.getByText("Basic Checking v1").parentElement!.textContent).toBe(
+    "On Basic Checking v1: 0.00% APY · no monthly fee",
+  );
   const rows = [...document.querySelectorAll("tbody tr")].map((r) => r.textContent);
   expect(rows).toEqual([
     "2026-11-29 14:03Payment out #41-12.509,987.50",

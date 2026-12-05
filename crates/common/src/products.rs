@@ -83,7 +83,39 @@ pub struct ProductTerms {
     pub monthly_withdrawal_limit: Option<i32>,
 }
 
+/// An APY in basis points as a percentage: 425 → "4.25%".
+pub fn apy_label(bps: i32) -> String {
+    format!("{}.{:02}%", bps / 100, (bps % 100).abs())
+}
+
 impl ProductTerms {
+    /// The terms in one line, e.g. "4.25% APY · no monthly fee · opens with 100.00 ·
+    /// 6 withdrawals a month". Amounts are USD.
+    pub fn summary(&self) -> String {
+        let usd = |m: i64| crate::money::format_amount(m, "USD");
+        let mut parts = vec![format!("{} APY", apy_label(self.apy_bps))];
+        parts.push(
+            match (self.monthly_fee_minor, self.fee_waiver_balance_minor) {
+                (0, _) => "no monthly fee".into(),
+                (f, Some(w)) => format!("{} a month, waived from {}", usd(f), usd(w)),
+                (f, None) => format!("{} a month", usd(f)),
+            },
+        );
+        if self.min_opening_minor > 0 {
+            parts.push(format!("opens with {}", usd(self.min_opening_minor)));
+        }
+        if self.overdraft_limit_minor > 0 {
+            parts.push(format!("overdraft {}", usd(self.overdraft_limit_minor)));
+        }
+        if let Some(n) = self.monthly_withdrawal_limit {
+            parts.push(format!(
+                "{n} withdrawal{} a month",
+                if n == 1 { "" } else { "s" }
+            ));
+        }
+        parts.join(" · ")
+    }
+
     /// What a product on these terms costs and pays nothing for, and limits nothing: what
     /// the seeded Basic products have.
     pub const NEUTRAL: Self = Self {

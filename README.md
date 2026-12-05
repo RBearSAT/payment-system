@@ -60,7 +60,9 @@ Payment, and Money for admins), each with an up/down indicator and some with hea
 Broker is down the pages still load, just without numbers.
 
 - **Account Management** (`/accounts`) lists the Bank's own accounts: deposits, and the
-  credit cards it issues. Only admins open them; a user sees their own.
+  credit cards it issues. Only admins open them; a user sees their own. A deposit opens on
+  a product, with its opening deposit; **Products** (`/accounts/products`) is the catalog:
+  everyone sees what's offered, admins add products, new terms and retire them.
 - **External accounts** (`/accounts/external`, under Account Management) adds accounts at
   other banks, in the US and abroad: the only accounts a user adds. They're for moving
   money in and out in Funds Transfer, never for paying bills.
@@ -136,7 +138,7 @@ browser ──▶ Traefik ──┬─ /assets/…  ─────────�
 | Function | Pages |
 |---|---|
 | Bank | the home page (`/`), `/web-check` (shows it's wired up) |
-| Account Management | the accounts list (`/accounts`), statements (`/accounts/accounts/{id}`), External accounts (`/accounts/external`) |
+| Account Management | the accounts list (`/accounts`), statements (`/accounts/accounts/{id}`), deposit products (`/accounts/products`), External accounts (`/accounts/external`) |
 | Money (admins) | the overview (`/money`), Activity (`/money/activity`) |
 | Funds Transfer, Disbursements, Bill Payment | the instructions page (`/money/transfers`, `/money/disbursements`, `/money/bill-payments`), with the quote for a payee abroad |
 | Bill Payment | My bills (`/money/bill-payments/bills`), the biller directory (`/money/bill-payments/billers`) |
@@ -1437,10 +1439,13 @@ Kubernetes.
 
 | Method | Path | What |
 |---|---|---|
-| GET / POST | `/api/accounts` | The Bank's own accounts (admins: everyone's, grouped by owner); open a deposit or issue a card (`{kind, name, account_type, credit_limit, owner}`) |
-| GET | `/api/accounts/{id}` | One account's statement |
+| GET / POST | `/api/accounts` | The Bank's own accounts (admins: everyone's, grouped by owner) with the products offered; open a deposit or issue a card (`{kind, name, account_type, product_id, opening_source, opening_amount, credit_limit, owner}`) |
+| GET | `/api/accounts/{id}` | One account's statement (a deposit's product and terms too) |
 | POST | `/api/accounts/{id}/status`, `/owner` | Freeze / unfreeze / close; give it to someone else (admins) |
 | POST | `/api/accounts/{id}/deposit`, `/charge` | `{amount, text}`: a cash deposit or a card charge (admins) |
+| POST | `/api/accounts/{id}/product` | `{version_id}`: move a deposit to other terms (admins) |
+| GET / POST | `/api/products` | The deposit products (`?status=`; admins: retired ones, every version and its open accounts); add one (`{name, kind, apy, monthly_fee, fee_waiver, min_opening, overdraft, withdrawals}`, as typed: admins) |
+| POST | `/api/products/{id}/versions`, `/status` | New terms (a new version), or `{status}`: retire / offer again (admins) |
 | GET | `/summary.json` | The Bank's home-page numbers |
 
 **External accounts** (`/accounts/external`)

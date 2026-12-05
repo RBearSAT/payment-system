@@ -184,6 +184,8 @@ tbody tr:last-child td { border-bottom: 0; }
 .status-active { color: var(--ok); }
 .status-frozen { color: var(--accent); }
 .status-closed { color: var(--muted); }
+.status-pending_funding { color: var(--pending); }
+.terms { font-size: 0.85em; }
 
 /* "Close…" opens an inline confirmation next to it; the real button is inside.
    (Inline rather than a popup, so the scrolling table can't clip it.) */
