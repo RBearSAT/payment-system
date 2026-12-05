@@ -4622,7 +4622,7 @@ def deposit_product_tests(R):
     psql_in(db, stdin=open(os.path.join(MIGRATIONS, PRODUCTS_MIGRATION), encoding="utf-8").read())
     got = psql_in(db, "SELECT a.account_ref || ':' || COALESCE(p.name, '-') FROM bank_accounts a "
                       "LEFT JOIN deposit_product_versions v ON v.id = a.product_version_id "
-                      "LEFT JOIN deposit_products p ON p.id = v.product_id ORDER BY a.account_ref").split()
+                      "LEFT JOIN deposit_products p ON p.id = v.product_id ORDER BY a.account_ref").splitlines()
     check("the migration puts each existing deposit on the Basic product of its type, and no card on one",
           got == ["ACC-90000000:Basic Checking", "ACC-90000001:Basic Savings", "ACC-90000002:-"], str(got))
     n = psql_in(db, "SELECT count(*) FROM audit_log WHERE action = 'account.product' AND actor = 'migration'")
