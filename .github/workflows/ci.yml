@@ -94,9 +94,17 @@ jobs:
         run: cargo audit
 
   # The end-to-end regression test (tests/regression.py): a throwaway Postgres container,
-  # every service and fresh keys, about 300 checks. Runs alongside `check`.
+  # every service and fresh keys. Runs alongside `check`, in parallel jobs: the areas in
+  # three shards (SHARDS in tests/regression/__main__.py: together they run every area,
+  # each with its own stack), and the payment-date areas on a fixed Friday, Saturday and
+  # Sunday.
   regression:
+    name: regression (${{ matrix.part }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [shard 1, shard 2, shard 3, Fri 2027-03-12, Sat 2027-03-13, Sun 2027-03-14]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -110,30 +118,32 @@ jobs:
         run: cargo build --workspace --locked
 
       - name: Regression test
+        if: startsWith(matrix.part, 'shard ')
         # --keep leaves the logs, keys and outbox files in $TMPDIR for the upload below.
         # They're throwaway: test keys and published test card numbers only.
         env:
           TMPDIR: ${{ runner.temp }}/regression
+          PART: ${{ matrix.part }}
         run: |
           mkdir -p "$TMPDIR"
-          python3 tests/regression.py --no-build --keep
+          python3 tests/regression.py --no-build --keep --shard "${PART#shard }"
 
-      - name: Payment dates on a fixed Friday, Saturday and Sunday
-        # The run above uses whatever day CI runs on; these fix the Bank's today
-        # (--today, honoured by debug builds only) so the date rules are checked on the
-        # days around a weekend every time.
+      - name: Payment dates on a fixed day
+        if: ${{ !startsWith(matrix.part, 'shard ') }}
+        # The shards use whatever day CI runs on; these fix the Bank's today (--today,
+        # honoured by debug builds only) so the date rules are checked on the days around
+        # a weekend every time.
         env:
           TMPDIR: ${{ runner.temp }}/regression
+          PART: ${{ matrix.part }}
         run: |
-          for day in 2027-03-12 2027-03-13 2027-03-14; do
-            python3 tests/regression.py --no-build --keep --today "$day" \
-              --only payment-dates,cancel-change,book
-          done
+          mkdir -p "$TMPDIR"
+          python3 tests/regression.py --no-build --keep --today "${PART#* }" --only payment-dates,cancel-change,book
 
       - name: Upload logs if it failed
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: regression-logs
+          name: regression-logs-${{ strategy.job-index }}
           path: ${{ runner.temp }}/regression
           retention-days: 7
