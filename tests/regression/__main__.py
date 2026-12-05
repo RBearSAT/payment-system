@@ -75,6 +75,31 @@ STEPS = [
     ("fingerprint-recovery", lambda c: fingerprint_recovery_tests(c["R"]), ("settlement", "book", "billers")),
 ]
 
+# CI runs the areas in shards, in parallel, each with its own stack (`--shard N`). Every
+# area but "leak" is in exactly one shard (a new area must be added to one); a shard also
+# runs what its areas need, and "leak" last, which scans everything that shard did. Each
+# shard's areas take about 60s on CI (`time:` at the end of a run shows them).
+SHARDS = [
+    ("audit", "identity", "tls", "access", "database", "deposit-close", "idempotency"),
+    ("owners", "settlement", "book", "billers", "migration", "products", "funding", "tokens", "rotation",
+     "fingerprint-recovery"),
+    ("fx", "correspondent", "recovery", "stuck-batches", "settlement-api", "ledger", "payment-dates",
+     "cancel-change", "request-ids", "web", "web-fx", "bank", "api"),
+]
+EVERY_SHARD = ("leak",)
+
+
+def check_shards():
+    """Every area in exactly one shard, so the shards together run them all."""
+    names = [n for n, _, _ in STEPS]
+    placed = [a for shard in SHARDS for a in shard]
+    dup = sorted({a for a in placed if placed.count(a) > 1})
+    unknown = sorted(set(placed) - set(names))
+    missing = [n for n in names if n not in placed and n not in EVERY_SHARD]
+    if dup or unknown or missing or set(EVERY_SHARD) & set(placed):
+        sys.exit(f"SHARDS in {__file__} is out of date: in more than one {dup}, unknown {unknown}, "
+                 f"in none {missing}")
+
 
 def main():
     ap = argparse.ArgumentParser(prog="tests/regression.py",
@@ -88,7 +113,15 @@ def main():
     ap.add_argument("--today", metavar="YYYY-MM-DD", type=datetime.date.fromisoformat,
                     help="run as if the Bank's today were this day (a weekend day too), to check "
                          "the payment-date rules on a known day; needs debug builds")
+    ap.add_argument("--shard", metavar="N", type=int, choices=range(1, len(SHARDS) + 1),
+                    help=f"run shard N of {len(SHARDS)} (SHARDS: CI runs them in parallel; together "
+                         "they run every area)")
     args = ap.parse_args()
+    check_shards()
+    if args.shard and args.only:
+        ap.error("--shard and --only don't go together")
+    if args.shard:
+        args.only = ",".join(SHARDS[args.shard - 1] + EVERY_SHARD)
     if args.today:
         H.FIXED_TODAY = args.today
         os.environ["PAYSYS_TODAY"] = args.today.isoformat()
