@@ -140,16 +140,23 @@ def main():
     H.ADMIN_URL = (f"postgres://payments:regress@localhost:{DB_PORT}/payments"
                  f"?sslmode=verify-full&sslrootcert={ca_url}")
     print(f"starting Postgres ({DB_CONTAINER}) on port {DB_PORT}...", flush=True)
+    timings = []  # (what, seconds): where the time goes, to balance CI's shards
+    started = time.monotonic()
     start_db()
     try:
         outbox, keys = boot()
+        timings.append(("boot", time.monotonic() - started))
         # Every area needs the accounts and instructions these make.
+        t = time.monotonic()
         A = accounts_tests()
         R, I = instruction_tests(A)
+        timings.append(("base", time.monotonic() - t))
         ctx = {"R": R, "I": I, "outbox": outbox, "keys": keys}
         for name, run, _ in STEPS:
             if only is None or name in only:
+                t = time.monotonic()
                 run(ctx)
+                timings.append((name, time.monotonic() - t))
     except Exception as e:  # report and stop, don't hang
         import traceback
         traceback.print_exc()
@@ -169,6 +176,7 @@ def main():
         by[sec][0 if ok else 1] += 1
     for sec, (p, f) in by.items():
         print(f"  {sec}: {p} passed" + (f", {f} FAILED" if f else ""))
+    print(f"time: {time.monotonic() - started:.0f}s; " + ", ".join(f"{n} {s:.0f}s" for n, s in timings))
     for sec, name, _, d in failed:
         print(f"FAILED [{sec}] {name}: {d}")
     if args.keep:
