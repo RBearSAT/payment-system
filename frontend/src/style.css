@@ -35,7 +35,13 @@ header {
   padding: 14px 16px; background: var(--card);
   border-bottom: 1px solid var(--border); border-top: 4px solid var(--accent);
 }
-.brand { font-weight: 700; color: var(--text); text-decoration: none; }
+.brand {
+  display: inline-flex; align-items: center; gap: 8px;
+  font-weight: 700; color: var(--text); text-decoration: none;
+}
+.brand .logo { flex: none; display: block; }
+.brand-name { font-family: Georgia, "Times New Roman", serif; letter-spacing: 0.02em; }
+.brand-name i { color: #b8892a; font-weight: 400; }
 header nav { margin-left: auto; display: flex; gap: 4px; flex-wrap: wrap; }
 header nav a {
   padding: 4px 10px; border-radius: 6px; text-decoration: none;
@@ -310,3 +316,59 @@ button:disabled { opacity: 0.45; cursor: not-allowed; filter: none; }
 .change-form { display: grid; gap: 10px; max-width: 30rem; padding: 6px 0; }
 .change-form label { display: grid; gap: 4px; font-weight: 500; font-size: 0.9rem; }
 .change-form input { max-width: 12rem; }
+
+/* ---- A monthly statement (/accounts/accounts/:id/statements/:month) ----
+   Mock National Bank's letterhead on paper: the same layout as the PDF. */
+.statement-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 12px; }
+.statement-actions .month-picker { display: flex; align-items: center; gap: 6px; margin-right: auto; }
+.statement-actions .month-picker select { width: auto; }
+.statement-sheet {
+  --mnb-navy: #1b2a4a; --mnb-gold: #d4a63a; --mnb-gold-dark: #b8892a; --mnb-paper: #f7f3ea; --mnb-ink: #1f2430;
+  background: #fff; color: var(--mnb-ink); border: 1px solid var(--border); border-radius: 10px;
+  overflow: hidden; max-width: 920px;
+}
+.statement-sheet .muted { color: #6b7280; }
+.sheet-head {
+  display: flex; flex-wrap: wrap; justify-content: space-between; gap: 16px;
+  padding: 22px 28px; background: var(--mnb-paper); border-bottom: 3px solid var(--mnb-gold);
+}
+.sheet-brand { display: flex; align-items: center; gap: 14px; }
+.sheet-brand .logo { display: block; }
+.wordmark { display: flex; flex-direction: column; line-height: 1.05; font-family: Georgia, "Times New Roman", serif; }
+.wordmark i { color: var(--mnb-gold-dark); font-size: 1.05rem; }
+.wordmark b { color: var(--mnb-navy); font-size: 1.6rem; letter-spacing: 0.04em; }
+.wordmark small { color: var(--mnb-gold-dark); font-family: system-ui, sans-serif; font-size: 0.68rem; letter-spacing: 0.14em; text-transform: uppercase; margin-top: 6px; }
+.sheet-period { text-align: right; }
+.sheet-period small { color: #6b7280; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; font-size: 0.72rem; }
+.sheet-period h1 { margin: 2px 0; color: var(--mnb-navy); font-family: Georgia, "Times New Roman", serif; font-size: 1.7rem; }
+.sheet-period .final { color: #1f7a3a; font-style: italic; font-size: 0.85rem; }
+.sheet-period .not-final { color: var(--mnb-gold-dark); font-style: italic; font-size: 0.85rem; }
+.sheet-top { display: flex; flex-wrap: wrap; gap: 24px; justify-content: space-between; padding: 22px 28px 6px; }
+.sheet-top h2 { margin: 2px 0 4px; font-size: 1.15rem; }
+.sheet-top .label { color: #6b7280; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; font-size: 0.7rem; }
+.sheet-summary { min-width: 260px; background: #fbf8f1; border-left: 3px solid var(--mnb-gold); padding: 10px 14px; }
+.sheet-summary table { width: 100%; border-collapse: collapse; }
+.sheet-summary th { text-align: left; font-weight: 400; padding: 3px 12px 3px 0; }
+.sheet-summary td { padding: 3px 0; }
+.sheet-summary tr.total th, .sheet-summary tr.total td { font-weight: 700; color: var(--mnb-navy); border-top: 1px solid #d9d4c7; padding-top: 6px; }
+.sheet-notes { margin: 10px 28px 14px; padding-left: 18px; font-size: 0.9rem; }
+.statement-sheet .table-wrap { padding: 0 28px; }
+.sheet-lines { width: 100%; border-collapse: collapse; font-size: 0.92rem; }
+.sheet-lines thead th { background: var(--mnb-navy); color: var(--mnb-paper); text-transform: uppercase; font-size: 0.72rem; letter-spacing: 0.06em; padding: 7px 8px; }
+.sheet-lines td { padding: 5px 8px; border: 0; }
+.sheet-lines tbody tr:nth-child(even) { background: #fbf8f1; }
+.sheet-lines .credit { color: #1f7a3a; }
+.sheet-foot { margin: 18px 28px 20px; padding-top: 8px; border-top: 1px solid #d9d4c7; color: #6b7280; font-size: 0.75rem; }
+.only-print { display: none; }
+@media print {
+  header, .no-print, .statement-actions { display: none !important; }
+  body, main { background: #fff; padding: 0; margin: 0; }
+  .statement-sheet { border: 0; border-radius: 0; max-width: none; }
+  .only-screen { display: none; }
+  .only-print { display: inline; }
+  .sheet-head, .sheet-lines thead th, .sheet-lines tbody tr:nth-child(even), .sheet-summary {
+    -webkit-print-color-adjust: exact; print-color-adjust: exact;
+  }
+}
+.monthly-list { display: flex; flex-wrap: wrap; gap: 6px 14px; padding: 0; margin: 0; list-style: none; }
+.monthly-list li { white-space: nowrap; }

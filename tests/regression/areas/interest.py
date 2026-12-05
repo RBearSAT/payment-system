@@ -206,9 +206,108 @@ def interest_tests(R):
     s, js, _, _ = broker("POST", DAYS + "/close", {}, user="alice")
     check("asking again: nothing waiting", s == 200 and js["closed"] == [], f"{s} {js}")
 
+    monthly_statement_tests(low_id, low, today, month1_end, month2_end, later, i1, i2, len(m1))
+
     # Back to the real today: the days already closed stay closed.
     relaunch("broker", PAYSYS_TODAY=None)
     check("the Broker restarts on today again", wait_up(P["broker"]))
     s, js, _, _ = broker("GET", DAYS + "?limit=1", user="alice")
     check("... and closes nothing more: the later days are closed already",
           s == 200 and js and js[0]["day"] == str(month2_end), f"{s} {str(js)[:200]}")
+    s, _, _, _ = broker("GET", f"/v1/bank-accounts/{low_id}/statements/{month2_end:%Y-%m}")
+    check("... where next month's statement hasn't begun: 404", s == 404, str(s))
+
+
+def monthly_statement_tests(aid, ref, opened, month1_end, month2_end, later, i1, i2, days1):
+    """The low deposit's monthly statements, with the Broker's today at `later` (the first
+    of the month after its two closed month ends): from the Broker, then as the Accounts
+    app's page API and PDF give them."""
+    start("Monthly statements: closed months and month to date, as a page and a PDF")
+    k1, k2, k3 = f"{month1_end:%Y-%m}", f"{month2_end:%Y-%m}", f"{later:%Y-%m}"
+    path = f"/v1/bank-accounts/{aid}/statements"
+    s, js, _, _ = broker("GET", path)
+    got = [(m["month"], m["is_final"]) for m in (js or {}).get("months", [])]
+    check("its owner lists its months, newest first: from the month it opened to today's, only today's not final",
+          s == 200 and got == [(k3, False), (k2, True), (k1, True)], f"{s} {got}")
+    s, _, _, _ = broker("GET", path, user="bob")
+    check("... someone else gets 404", s == 404, str(s))
+    s, _, _, _ = broker("GET", path, user="alice")
+    check("... an admin may", s == 200, str(s))
+
+    s, m1, text, _ = broker("GET", f"{path}/{k1}")
+    p = (m1 or {}).get("period", {})
+    lines = [(l["kind"], l["amount_minor"], l["balance_after_minor"]) for l in (m1 or {}).get("lines", [])]
+    check("the month it opened: its cash and the month's interest, the totals adding up",
+          s == 200 and p.get("first_day") == f"{k1}-01" and p.get("last_day") == str(month1_end) and p.get("is_final")
+          and m1["opening_balance_minor"] == 0 and m1["credits_minor"] == 50_000 + i1 and m1["debits_minor"] == 0
+          and m1["interest_paid_minor"] == i1 and m1["fees_minor"] == 0 and m1["closing_balance_minor"] == 50_000 + i1
+          and lines == [("cash_deposit", 50_000, 50_000), ("interest", i1, 50_000 + i1)] and not m1["truncated"],
+          f"{s} {text[:400]}")
+    d = (m1 or {}).get("daily") or {}
+    check("... and its days: each from the day it opened, at 50,000 cents",
+          d.get("days") == days1 and d.get("lowest_minor") == 50_000 and d.get("average_minor") == 50_000
+          and d.get("interest_earned_minor") == i1, str(d))
+    s, m2, text, _ = broker("GET", f"{path}/{k2}")
+    close2 = 50_000 + i1 + i2 - 500
+    lines = [(l["kind"], l["amount_minor"], l["balance_after_minor"]) for l in (m2 or {}).get("lines", [])]
+    check("the next month opens where it closed, with its interest and fee",
+          s == 200 and m2["opening_balance_minor"] == 50_000 + i1 and m2["credits_minor"] == i2
+          and m2["debits_minor"] == 500 and m2["fees_minor"] == 500 and m2["closing_balance_minor"] == close2
+          and lines == [("interest", i2, 50_000 + i1 + i2), ("fee", -500, close2)], f"{s} {text[:400]}")
+    s, m3, text, _ = broker("GET", f"{path}/{k3}")
+    check("today's month: begun, nothing posted, not final",
+          s == 200 and m3["period"]["is_final"] is False and m3["opening_balance_minor"] == close2
+          and m3["closing_balance_minor"] == close2 and m3["lines"] == [], f"{s} {text[:300]}")
+    before = (opened.replace(day=1) - datetime.timedelta(days=1)).strftime("%Y-%m")
+    for month, want, why in ((before, 404, "before it opened"), ("2026-13", 400, "not a month"),
+                             ("2026-1", 400, "not written YYYY-MM")):
+        s, _, _, _ = broker("GET", f"{path}/{month}")
+        check(f"... {month!r} ({why}): {want}", s == want, str(s))
+    s, _, _, _ = broker("GET", f"{path}/{k1}", user="bob")
+    check("... and someone else's statement: 404", s == 404, str(s))
+
+    # Through the Bank: the page's API and the PDF (alice, an admin, signed in).
+    b = P["bank"]
+    api = f"/accounts/api/accounts/{aid}/statements"
+    s, js, _, _ = req(b, "GET", api)
+    check("GET /accounts/api/accounts/:id/statements: the months, labelled",
+          s == 200 and js["account_ref"] == ref
+          and [(m["month"], m["label"], m["is_final"]) for m in js["months"]]
+          == [(k3, f"{later:%B %Y}", False), (k2, f"{month2_end:%B %Y}", True), (k1, f"{month1_end:%B %Y}", True)],
+          f"{s} {str(js)[:300]}")
+    s, v, text, _ = req(b, "GET", f"{api}/{k2}")
+    money = lambda m: f"{m // 100:,}.{m % 100:02d}"  # noqa: E731
+    check("... one month, on Mock National Bank's letterhead, its totals in words",
+          s == 200 and v["bank"] == "Mock National Bank" and v["status"] == "Final statement"
+          and v["label"] == f"{month2_end:%B %Y}" and v["pdf_name"] == f"MNB-{ref}-{k2}.pdf"
+          and [(r["label"], r["amount"]) for r in v["summary"]]
+          == [("Opening balance", money(50_000 + i1)), ("Money in", money(i2)), ("Money out", "-5.00"),
+              ("Closing balance", money(close2))]
+          and "Monthly fee: 5.00 charged." in v["notes"], f"{s} {text[:500]}")
+    s, v, text, _ = req(b, "GET", f"{api}/{k1}")
+    check("... the month it opened: no fee, and the interest paid on its last day",
+          s == 200 and "Monthly fee: none in the month the account opened." in v["notes"]
+          and any(n.startswith(f"Interest: {money(i1)} earned over {days1} day") for n in v["notes"]),
+          f"{s} {text[:500]}")
+    s, v, _, _ = req(b, "GET", f"{api}/{k3}")
+    check("... today's month says it isn't final", s == 200 and v["status"].endswith("not final"), f"{s} {v}")
+    s, js, _, _ = req(b, "GET", f"{api}/2026-13")
+    check("... a month that isn't one: 400, saying how to write it",
+          s == 400 and "YYYY-MM" in js["message"], f"{s} {js}")
+    s, _, text, _ = req(b, "GET", f"{api}/{k2}/pdf")
+    hd = dict(H.LAST_HEADERS)
+    check("the PDF: a download named for the account and month",
+          s == 200 and text.startswith("%PDF-") and hd.get("content-type") == "application/pdf"
+          and hd.get("content-disposition") == f'attachment; filename="MNB-{ref}-{k2}.pdf"',
+          f"{s} {hd} {text[:40]!r}")
+    bob_h = {"cookie": f"__Host-session={session_for('bob', H.USER_PW.get('bob') or H.BOB_PW)}"}
+    s, _, _, _ = req(b, "GET", f"{api}/{k2}/pdf", headers=bob_h)
+    check("... not for bob: 404", s == 404, str(s))
+    s, _, _, _ = req(b, "GET", f"{api}/{k2}", headers=bob_h)
+    check("... nor the page's", s == 404, str(s))
+    s, _, text, _ = req(b, "GET", "/static/mnb-logo.svg", anon=True)
+    check("the Bank serves the logo (on every page and the favicon)",
+          s == 200 and text.lstrip().startswith("<svg") and H.LAST_HEADERS.get("content-type") == "image/svg+xml",
+          f"{s} {H.LAST_HEADERS.get('content-type')}")
+    s, _, text, _ = req(b, "GET", "/static/mnb-logo-print.svg", anon=True)
+    check("... and its print version", s == 200 and text.lstrip().startswith("<svg"), str(s))

@@ -89,6 +89,30 @@ test("nothing posted yet", async () => {
   expect(await screen.findByText("Nothing posted to it yet.")).toBeTruthy();
 });
 
+test("its monthly statements, each as a page and a PDF", async () => {
+  const months = {
+    account_ref: "ACC-000012",
+    name: "Alice checking",
+    months: [
+      { month: "2026-12", label: "December 2026", is_final: false },
+      { month: "2026-11", label: "November 2026", is_final: true },
+    ],
+  };
+  show("/accounts/accounts/12", (p) =>
+    p === "/accounts/api/accounts/12/statements" ? Response.json(months) : Response.json(statement),
+  );
+  const card = await screen.findByRole("region", { name: "Monthly statements" }, { timeout: 5000 });
+  const links = [...card.querySelectorAll("a")].map((a) => [a.textContent, a.getAttribute("href")]);
+  expect(links).toEqual([
+    ["December 2026", "/accounts/accounts/12/statements/2026-12"],
+    ["PDF", "/accounts/api/accounts/12/statements/2026-12/pdf"],
+    ["November 2026", "/accounts/accounts/12/statements/2026-11"],
+    ["PDF", "/accounts/api/accounts/12/statements/2026-11/pdf"],
+  ]);
+  expect(card.textContent).toContain("December 2026 (to date)");
+  expect(card.textContent).not.toContain("November 2026 (to date)");
+});
+
 test("an account that isn't there: the error, and the way back", async () => {
   show("/accounts/accounts/999", () =>
     Response.json({ error: "not_found", title: "Not found", message: "No such account." }, { status: 404 }),

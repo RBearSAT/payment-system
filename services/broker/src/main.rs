@@ -29,6 +29,7 @@ mod products;
 mod rotation;
 mod sending;
 mod settlement;
+mod statements;
 mod summary;
 
 use std::{
@@ -295,6 +296,7 @@ async fn main() -> anyhow::Result<()> {
         .merge(ledger::routes(state.clone()))
         .merge(products::routes(state.clone()))
         .merge(deposit_days::routes(state.clone()))
+        .merge(statements::routes(state.clone()))
         .merge(billers::routes(state.clone()))
         .merge(summary::routes(state.clone()))
         .merge(audit::routes(state.clone()))

@@ -41,6 +41,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 zeroize = "1"
 # Exchange rates: fixed-point decimals (NUMERIC in Postgres), never floats.
 rust_decimal = { version = "1", default-features = false, features = ["std"] }
+# Monthly statements as PDF (services/account-app/src/statement_pdf.rs): drawing and the
+# built-in Helvetica only (no HTML layout, fonts or images), pinned exactly.
+printpdf = { version = "=0.13.1", default-features = false }
 
 # Release builds panic on integer overflow instead of wrapping, like debug builds: a
 # wrapped amount would be posted to the ledger, a panic only fails the request.

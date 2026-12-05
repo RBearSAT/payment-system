@@ -40,10 +40,11 @@ pub fn page(title: &str, theme: &str, badge: Option<&str>, nav: &str, content: &
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{title} · Bank</title>
   <link rel="stylesheet" href="/static/style.css">
+  <link rel="icon" type="image/svg+xml" href="/static/mnb-logo.svg">
 </head>
 <body class="theme-{theme}">
   <header>
-    <a class="brand" href="/" title="Bank: every function">Bank</a>
+    <a class="brand" href="/" title="Mock National Bank: every function"><img class="logo" src="/static/mnb-logo.svg" width="28" height="28" alt=""><span class="brand-name"><i>Mock</i> National Bank</span></a>
     {badge}
     <nav>{nav}</nav>
   </header>

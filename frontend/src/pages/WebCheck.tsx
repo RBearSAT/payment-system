@@ -5,6 +5,7 @@ import { useQuery } from "@tanstack/react-query";
 import { api } from "../api/client";
 import type { Shell } from "../api/generated/Shell";
 import { ErrorCard } from "../Layout";
+import { Brand } from "../Logo";
 
 export function WebCheck() {
   const shell = useQuery({
@@ -14,9 +15,7 @@ export function WebCheck() {
   return (
     <>
       <header>
-        <a className="brand" href="/" title="Bank: every function">
-          Bank
-        </a>
+        <Brand />
         <span className="app-badge">Frontend check</span>
       </header>
       <main>

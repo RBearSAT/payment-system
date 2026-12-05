@@ -6,6 +6,8 @@ mod api;
 mod days;
 mod pages;
 mod products;
+mod statement_pdf;
+mod statements;
 
 use common::webapp::{self, AppInfo, NavLink};
 
@@ -43,7 +45,8 @@ async fn main() -> anyhow::Result<()> {
         pages::api_routes()
             .merge(api::routes())
             .merge(products::routes())
-            .merge(days::routes()),
+            .merge(days::routes())
+            .merge(statements::routes()),
     )
     .await
 }

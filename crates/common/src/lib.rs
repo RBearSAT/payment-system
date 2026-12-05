@@ -72,6 +72,7 @@ pub mod server;
 pub mod session;
 pub mod settlement;
 pub mod shared_token;
+pub mod statements;
 pub mod throttle;
 pub mod users;
 pub mod webapi;
