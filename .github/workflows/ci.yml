@@ -96,14 +96,15 @@ jobs:
   # The end-to-end regression test (tests/regression.py): a throwaway Postgres container,
   # every service and fresh keys. Runs alongside `check`, in parallel jobs: the areas in
   # three shards (SHARDS in tests/regression/__main__.py: together they run every area,
-  # each with its own stack), and the payment-date areas on fixed days.
+  # each with its own stack), and the payment-date areas on a fixed Friday, Saturday and
+  # Sunday.
   regression:
     name: regression (${{ matrix.part }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        part: [shard 1, shard 2, shard 3, fixed days]
+        part: [shard 1, shard 2, shard 3, Fri 2027-03-12, Sat 2027-03-13, Sun 2027-03-14]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -127,18 +128,17 @@ jobs:
           mkdir -p "$TMPDIR"
           python3 tests/regression.py --no-build --keep --shard "${PART#shard }"
 
-      - name: Payment dates on a fixed Friday, Saturday and Sunday
-        if: matrix.part == 'fixed days'
+      - name: Payment dates on a fixed day
+        if: ${{ !startsWith(matrix.part, 'shard ') }}
         # The shards use whatever day CI runs on; these fix the Bank's today (--today,
         # honoured by debug builds only) so the date rules are checked on the days around
         # a weekend every time.
         env:
           TMPDIR: ${{ runner.temp }}/regression
+          PART: ${{ matrix.part }}
         run: |
           mkdir -p "$TMPDIR"
-          for day in 2027-03-12 2027-03-13 2027-03-14; do
-            python3 tests/regression.py --no-build --keep --today "$day" --only payment-dates,cancel-change,book
-          done
+          python3 tests/regression.py --no-build --keep --today "${PART#* }" --only payment-dates,cancel-change,book
 
       - name: Upload logs if it failed
         if: failure()

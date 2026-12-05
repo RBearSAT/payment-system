@@ -1275,9 +1275,9 @@ runs everything. A new area gets a module in `tests/regression/areas/`, an entry
 `STEPS` naming what it needs, and a place in one of the `SHARDS` (a run refuses to start
 until it has one).
 
-**In CI** the regression runs as four parallel jobs: `--shard 1`, `2` and `3` (each its own
+**In CI** the regression runs as six parallel jobs: `--shard 1`, `2` and `3` (each its own
 stack; together they run every area, and each ends with `leak`, which scans what that shard
-did), and the payment-date areas on a fixed Friday, Saturday and Sunday. A run ends with
+did), and the payment-date areas on a fixed Friday, Saturday and Sunday, one job each. A run ends with
 `time:`, the seconds each area took, to keep the shards even.
 
 It prints each check and exits non-zero if any fail. `--keep` keeps the logs, keys and
