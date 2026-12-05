@@ -5,6 +5,7 @@ import { useEffect, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { api, ApiFailure } from "./api/client";
 import type { AppHeader } from "./api/generated/AppHeader";
+import { Brand } from "./Logo";
 
 export function Layout({
   base,
@@ -43,9 +44,7 @@ export function Layout({
   return (
     <>
       <header>
-        <a className="brand" href="/" title="Bank: every function">
-          Bank
-        </a>
+        <Brand />
         {app && <span className="app-badge">{app.name}</span>}
         <nav>
           {app?.nav.map((link) => (

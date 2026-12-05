@@ -74,6 +74,8 @@ async fn main() -> anyhow::Result<()> {
     let router = Router::new()
         .route("/", get(pages::home))
         .route("/static/style.css", get(pages::stylesheet))
+        .route("/static/mnb-logo.svg", get(pages::logo))
+        .route("/static/mnb-logo-print.svg", get(pages::logo_print))
         .route("/health", get(|| async { "ok" }))
         // The frontend's view of the Bank: who is signed in, and their functions.
         .route("/api/shell", get(pages::shell))

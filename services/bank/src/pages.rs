@@ -89,6 +89,29 @@ pub async fn stylesheet() -> impl IntoResponse {
     )
 }
 
+/// Mock National Bank's logo: `/static/mnb-logo.svg` (cream and gold on navy, for the
+/// pages and the tab's icon) and `/static/mnb-logo-print.svg` (navy and gold on paper,
+/// for print). Served without a session, like the stylesheet: sign-in shows it.
+pub async fn logo() -> impl IntoResponse {
+    svg(include_str!("../../../frontend/src/assets/mnb-logo.svg"))
+}
+
+pub async fn logo_print() -> impl IntoResponse {
+    svg(include_str!(
+        "../../../frontend/src/assets/mnb-logo-print.svg"
+    ))
+}
+
+fn svg(body: &'static str) -> impl IntoResponse {
+    (
+        [
+            (header::CONTENT_TYPE, "image/svg+xml"),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        body,
+    )
+}
+
 // ---- Home ----
 
 /// Who is signed in, or the answer that sends the browser to sign in (and back to

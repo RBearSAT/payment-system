@@ -69,7 +69,7 @@ test("an app's page has the app's header and theme, from {base}/api/app", async 
   expect(screen.getByText("Money", { selector: ".app-badge" })).toBeTruthy();
   const links = screen.getAllByRole("link").map((a) => [a.textContent, a.getAttribute("href")]);
   expect(links).toEqual([
-    ["Bank", "/"],
+    ["Mock National Bank", "/"],
     ["Overview", "/money"],
     ["Activity", "/money/activity"],
     ["Connectivity", "/money/connectivity"],

@@ -15,6 +15,7 @@ import { Instructions } from "./pages/Instructions";
 import { Overview } from "./pages/Overview";
 import { Products } from "./pages/Products";
 import { Batch, Settlement } from "./pages/Settlement";
+import { MonthlyStatement } from "./pages/MonthlyStatement";
 import { Statement } from "./pages/Statement";
 import { Users } from "./pages/Users";
 import { WebCheck } from "./pages/WebCheck";
@@ -30,6 +31,7 @@ export const PAGES: Record<string, () => JSX.Element> = {
   "/money/activity": Activity,
   "/accounts": Accounts,
   "/accounts/accounts/:id": Statement,
+  "/accounts/accounts/:id/statements/:month": MonthlyStatement,
   "/accounts/products": Products,
   "/accounts/days": Days,
   "/accounts/external": Funding,

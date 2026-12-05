@@ -4,6 +4,7 @@ import { useQuery } from "@tanstack/react-query";
 import { useParams } from "react-router";
 import { api } from "../api/client";
 import type { AppHeader } from "../api/generated/AppHeader";
+import type { MonthList } from "../api/generated/MonthList";
 import type { Statement as Data } from "../api/generated/Statement";
 import { ErrorCard, Layout } from "../Layout";
 
@@ -19,16 +20,18 @@ export function Statement() {
   });
   return (
     <Layout base={BASE} title={data?.account.account_ref}>
-      {(app) => <Body app={app} statement={{ data, error }} />}
+      {(app) => <Body app={app} id={id} statement={{ data, error }} />}
     </Layout>
   );
 }
 
 function Body({
   app,
+  id,
   statement,
 }: {
   app: AppHeader;
+  id: string;
   statement: { data?: Data; error: Error | null };
 }) {
   const back = (
@@ -73,6 +76,8 @@ function Body({
         {a.interest !== "" && <p className="muted">Interest: {a.interest}.</p>}
       </section>
 
+      <MonthlyStatements base={app.base} id={id} />
+
       <section className="card flush">
         {s.lines.length === 0 ? (
           <p className="empty muted">Nothing posted to it yet.</p>
@@ -111,5 +116,28 @@ function Body({
         )}
       </section>
     </>
+  );
+}
+
+/** Its monthly statements, newest first: each as a page and as a PDF. */
+function MonthlyStatements({ base, id }: { base: string; id: string }) {
+  const url = `${base}/api/accounts/${encodeURIComponent(id)}/statements`;
+  const { data, error } = useQuery({ queryKey: ["statement-months", id], queryFn: () => api.get<MonthList>(url) });
+  if (error || !data?.months?.length) return null;
+  return (
+    <section className="card" aria-label="Monthly statements">
+      <h2>Monthly statements</h2>
+      <ul className="monthly-list">
+        {data.months.map((m) => (
+          <li key={m.month}>
+            <a href={`${base}/accounts/${encodeURIComponent(id)}/statements/${m.month}`}>{m.label}</a>
+            {!m.is_final && <span className="muted"> (to date)</span>}{" "}
+            <a className="muted" href={`${url}/${m.month}/pdf`} aria-label={`${m.label} as a PDF`}>
+              PDF
+            </a>
+          </li>
+        ))}
+      </ul>
+    </section>
   );
 }

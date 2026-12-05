@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Mock National Bank">
+  <title>Mock National Bank</title>
+  <!-- For print: navy and gold on paper. The web version (mnb-logo.svg) is the same temple reversed on navy. -->
+  <!-- Pediment, with a gold "M" coin in it -->
+  <path d="M32 4 L60 19 H4 Z" fill="#1b2a4a"/>
+  <circle cx="32" cy="13.5" r="3.6" fill="#d4a63a"/>
+  <path d="M30.6 15.4 V11.6 L32 13.6 L33.4 11.6 V15.4" fill="none" stroke="#1b2a4a" stroke-width="0.9" stroke-linejoin="round"/>
+  <!-- Entablature, with a gold rule -->
+  <rect x="6" y="20" width="52" height="5" fill="#1b2a4a"/>
+  <rect x="6" y="22" width="52" height="0.9" fill="#d4a63a"/>
+  <!-- Three stone columns -->
+  <g fill="#1b2a4a">
+    <rect x="10" y="26" width="8" height="2"/><rect x="11" y="28" width="6" height="21"/><rect x="10" y="49" width="8" height="2"/>
+    <rect x="21" y="26" width="8" height="2"/><rect x="22" y="28" width="6" height="21"/><rect x="21" y="49" width="8" height="2"/>
+    <rect x="46" y="26" width="8" height="2"/><rect x="47" y="28" width="6" height="21"/><rect x="46" y="49" width="8" height="2"/>
+  </g>
+  <!-- The pencil column: eraser, ferrule, gold body, sharpened point resting on the step -->
+  <rect x="35" y="26" width="6" height="3" rx="1" fill="#e07a7a"/>
+  <rect x="35" y="29" width="6" height="2" fill="#a9b1bd"/>
+  <rect x="35" y="31" width="6" height="14" fill="#d4a63a"/>
+  <rect x="37.4" y="31" width="1.2" height="14" fill="#b8892a"/>
+  <path d="M35 45 H41 L38 50.2 Z" fill="#ecd3a6"/>
+  <path d="M37 48.5 H39 L38 50.2 Z" fill="#1b2a4a"/>
+  <!-- Steps -->
+  <rect x="6" y="51" width="52" height="4" fill="#1b2a4a"/>
+  <rect x="2" y="56" width="60" height="4" fill="#1b2a4a"/>
+</svg>

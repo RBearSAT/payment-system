@@ -520,6 +520,38 @@ impl BrokerClient {
         .await
     }
 
+    /// The months account `id` has statements for, newest first (its owner or an admin).
+    pub async fn statement_months(
+        &self,
+        id: i64,
+    ) -> Result<crate::statements::StatementMonths, BrokerError> {
+        self.send(
+            self.http
+                .get(self.url(&format!("/v1/bank-accounts/{id}/statements"))),
+        )
+        .await
+    }
+
+    /// Account `id`'s statement for `month` ("2026-11": checked by the caller and the
+    /// Broker).
+    pub async fn monthly_statement(
+        &self,
+        id: i64,
+        month: &str,
+    ) -> Result<crate::statements::MonthlyStatement, BrokerError> {
+        // Only "YYYY-MM" reaches the URL: anything else would change the path.
+        if crate::statements::parse_month(month).is_none() {
+            return Err(BrokerError::Rejected(
+                "a month is written YYYY-MM, as 2026-11".into(),
+            ));
+        }
+        self.send(
+            self.http
+                .get(self.url(&format!("/v1/bank-accounts/{id}/statements/{month}"))),
+        )
+        .await
+    }
+
     /// Cash paid into one of the Bank's deposits (admins only; the Broker checks).
     pub async fn cash_deposit(
         &self,

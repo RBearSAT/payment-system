@@ -67,6 +67,9 @@ Broker is down the pages still load, just without numbers.
   days the Bank has closed, with each day's interest and what each month end paid and
   charged, and closes any days it missed. A deposit's statement shows the interest it has
   earned and not yet been paid.
+  Each deposit and card also has **monthly statements**
+  (`/accounts/accounts/:id/statements/:month`), on Mock National Bank's letterhead, to
+  read, print or download as a PDF.
 - **External accounts** (`/accounts/external`, under Account Management) adds accounts at
   other banks, in the US and abroad: the only accounts a user adds. They're for moving
   money in and out in Funds Transfer, never for paying bills.
@@ -490,6 +493,24 @@ fingerprint keeps them from ever being issued twice.
   to close).
   Admins see the closed days on the **Days** page (`/accounts/days`); a deposit's
   statement shows what it has earned since its last payment.
+- **Monthly statements** (`crates/common/src/statements.rs`,
+  `services/broker/src/statements.rs`, `services/account-app/src/statements.rs` and
+  `statement_pdf.rs`). Every deposit and credit card has one per calendar month (US
+  Eastern), from the month it opened to today's: a closed month's is **final** once the
+  Broker has closed its last day (so its interest and fee are on it); today's month is
+  **to date** and says so. Each has the opening and closing balance (a card: what's owed),
+  money in and out, every line with the balance after it (up to 2,000; the totals count
+  them all), and for a deposit its days' average and lowest balance, the interest they
+  earned and the fee, charged or why not. The Broker reads it all on one snapshot of the
+  ledger. The Accounts app formats it once, and both the page and the PDF draw that: the
+  PDF is made in the app by `printpdf` (pure Rust, the built-in PDF fonts, no files or
+  network), US Letter, with the bank's print logo. Only the account's owner and admins
+  see them.
+- **The bank's logo**: Mock National Bank's temple, whose third column is a pencil (it's
+  only a mock-up). Two versions in `frontend/src/assets/`: `mnb-logo.svg` (cream and gold
+  on a navy tile) for the pages and the favicon, and `mnb-logo-print.svg` (navy on paper)
+  for what's printed and the PDF. The Bank serves both at `/static/`; the React header
+  draws the same one inline (`frontend/src/Logo.tsx`).
 - Rules live in `crates/common/src/accounts.rs` and `account_rules.rs`; the tables are
   created by the migrations in `services/broker/migrations/`.
 
@@ -512,6 +533,10 @@ curl $CA -X PUT $B/v1/bank-accounts/1/product -H "$APP" -H "$WHO" -H 'content-ty
 curl $CA -H "$APP" -H "$WHO" "$B/v1/deposit-days?limit=31"
 curl $CA -X POST $B/v1/deposit-days/close -H "$APP" -H "$WHO"     # {"closed": [...]}: the days waiting, now
 curl $CA -H "$APP" -H "$WHO" $B/v1/bank-accounts/1/interest       # earned, not yet paid
+# Monthly statements: the months (newest first), then one month
+curl $CA -H "$APP" -H "$WHO" $B/v1/bank-accounts/1/statements
+curl $CA -H "$APP" -H "$WHO" $B/v1/bank-accounts/1/statements/2026-11
+# (the PDF is the Accounts app's: /accounts/api/accounts/1/statements/2026-11/pdf, signed in)
 # External
 curl $CA -X POST $B/v1/external-accounts -H "$APP" -H "$WHO" -H 'content-type: application/json' -d '{"name": "Acme",
   "details": {"kind": "us_bank", "routing_number": "021000021", "account_number": "123456789", "account_type": "checking"}}'
