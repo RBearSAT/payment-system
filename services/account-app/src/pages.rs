@@ -197,8 +197,10 @@ impl OpenForm {
                 credit_limit_minor: parse_amount(&self.credit_limit, CURRENCY)
                     .map_err(|e| format!("credit limit: {e}"))?,
             },
+            // Only the type: the Broker opens it on that type's oldest active product.
             _ => NewBankAccountDetails::Deposit {
-                account_type: self.account_type.parse()?,
+                account_type: Some(self.account_type.parse()?),
+                product_id: None,
             },
         };
         let owner = self.owner.trim();

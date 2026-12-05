@@ -24,6 +24,7 @@ mod fingerprint_key;
 mod fx;
 mod instructions;
 mod ledger;
+mod products;
 mod rotation;
 mod sending;
 mod settlement;
@@ -275,6 +276,7 @@ async fn main() -> anyhow::Result<()> {
         .merge(fx::routes(state.clone()))
         .merge(accounts::routes(state.clone()))
         .merge(ledger::routes(state.clone()))
+        .merge(products::routes(state.clone()))
         .merge(billers::routes(state.clone()))
         .merge(summary::routes(state.clone()))
         .merge(audit::routes(state.clone()))
