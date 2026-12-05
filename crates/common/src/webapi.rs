@@ -159,6 +159,7 @@ pub(crate) async fn app_header(State(ctx): State<AppContext>) -> Json<AppHeader>
         nav: app
             .nav
             .iter()
+            .filter(|l| !l.admin_only || users::acting_is_admin())
             .map(|l| HeaderLink {
                 label: l.label.into(),
                 href: format!("{}{}", app.base, l.href),

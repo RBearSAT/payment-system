@@ -30,6 +30,7 @@ const statement: Statement = {
     limit: "",
     product: "Basic Checking v1",
     terms: "0.00% APY · no monthly fee",
+    interest: "",
   },
   lines: [
     { at: "2026-11-29 14:03", what: "Payment out", instruction_id: "41", amount: "-12.50", is_credit: false, balance: "9,987.50" },
@@ -73,7 +74,14 @@ test("the account, its balance and its lines, newest first", async () => {
   ]);
   expect(screen.getByText("Balance after")).toBeTruthy();
   expect(screen.queryByText(/Showing the latest/)).toBeNull();
+  expect(screen.queryByText(/^Interest:/)).toBeNull();
   expect(document.title).toBe("ACC-000012 · Bank");
+});
+
+test("interest earned and not yet paid", async () => {
+  const interest = "1.23 earned 2026-12-01 through 2026-12-04, paid at the end of the month";
+  show("/accounts/accounts/12", () => Response.json({ ...statement, account: { ...statement.account, interest } }));
+  expect(await screen.findByText(`Interest: ${interest}.`)).toBeTruthy();
 });
 
 test("nothing posted yet", async () => {

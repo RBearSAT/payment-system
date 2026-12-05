@@ -83,6 +83,8 @@ pub struct HomeLine {
 pub struct NavLink {
     pub label: &'static str,
     pub href: &'static str,
+    /// Shown to admins only (the page's API refuses anyone else anyway).
+    pub admin_only: bool,
 }
 
 /// Handed to every page handler: which app this is, and the Broker client.

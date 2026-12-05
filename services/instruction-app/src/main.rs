@@ -30,6 +30,7 @@ static TRANSFERS: AppInfo = AppInfo {
     nav: &[NavLink {
         label: "Funds Transfer",
         href: "",
+        admin_only: false,
     }],
     broker_token: "APP_TOKEN",
     admins_only: false,
@@ -48,6 +49,7 @@ static TRANSFER_PAGES: InstructionPages = InstructionPages {
     add_account: Some(NavLink {
         label: "Add an account at another bank",
         href: "/accounts/external",
+        admin_only: false,
     }),
     form_note: "Between two of your own accounts it's a transfer; to anyone else it's a payment. \
         Only deposit accounts move money here: your accounts at this Bank (ACC-) and accounts at \
@@ -69,6 +71,7 @@ static DISBURSEMENTS: AppInfo = AppInfo {
     nav: &[NavLink {
         label: "Disbursements",
         href: "",
+        admin_only: false,
     }],
     broker_token: "APP_TOKEN",
     admins_only: true,
@@ -102,14 +105,17 @@ static BILL_PAYMENT: AppInfo = AppInfo {
         NavLink {
             label: "Pay a bill",
             href: "",
+            admin_only: false,
         },
         NavLink {
             label: "My bills",
             href: "/bills",
+            admin_only: false,
         },
         NavLink {
             label: "Billers",
             href: "/billers",
+            admin_only: false,
         },
     ],
     broker_token: "APP_TOKEN",
@@ -129,6 +135,7 @@ static BILL_PAGES: InstructionPages = InstructionPages {
     add_account: Some(NavLink {
         label: "Add a bill",
         href: "/money/bill-payments/bills?add=1#open",
+        admin_only: false,
     }),
     form_note: "Bills are paid from your deposit accounts at this Bank (ACC-), in USD. A biller \
         with bank details is paid by ACH; one with only a mailing address, by check. A credit \

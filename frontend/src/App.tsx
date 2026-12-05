@@ -6,6 +6,7 @@ import { useEffect, type JSX } from "react";
 import { Accounts } from "./pages/Accounts";
 import { Activity } from "./pages/Activity";
 import { Connectivity } from "./pages/Connectivity";
+import { Days } from "./pages/Days";
 import { Billers } from "./pages/Billers";
 import { Bills } from "./pages/Bills";
 import { Funding } from "./pages/Funding";
@@ -30,6 +31,7 @@ export const PAGES: Record<string, () => JSX.Element> = {
   "/accounts": Accounts,
   "/accounts/accounts/:id": Statement,
   "/accounts/products": Products,
+  "/accounts/days": Days,
   "/accounts/external": Funding,
   // One page for each app built on instruction_pages: it reads which from its path.
   "/money/transfers": Instructions,

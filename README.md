@@ -63,6 +63,10 @@ Broker is down the pages still load, just without numbers.
   credit cards it issues. Only admins open them; a user sees their own. A deposit opens on
   a product, with its opening deposit; **Products** (`/accounts/products`) is the catalog:
   everyone sees what's offered, admins add products, new terms and retire them.
+  **Days** (`/accounts/days`, admins only: the menu shows it to them alone) lists the
+  days the Bank has closed, with each day's interest and what each month end paid and
+  charged, and closes any days it missed. A deposit's statement shows the interest it has
+  earned and not yet been paid.
 - **External accounts** (`/accounts/external`, under Account Management) adds accounts at
   other banks, in the US and abroad: the only accounts a user adds. They're for moving
   money in and out in Funds Transfer, never for paying bills.
@@ -138,7 +142,7 @@ browser ──▶ Traefik ──┬─ /assets/…  ─────────�
 | Function | Pages |
 |---|---|
 | Bank | the home page (`/`), `/web-check` (shows it's wired up) |
-| Account Management | the accounts list (`/accounts`), statements (`/accounts/accounts/{id}`), deposit products (`/accounts/products`), External accounts (`/accounts/external`) |
+| Account Management | the accounts list (`/accounts`), statements (`/accounts/accounts/{id}`), deposit products (`/accounts/products`), closed days (`/accounts/days`, admins), External accounts (`/accounts/external`) |
 | Money (admins) | the overview (`/money`), Activity (`/money/activity`) |
 | Funds Transfer, Disbursements, Bill Payment | the instructions page (`/money/transfers`, `/money/disbursements`, `/money/bill-payments`), with the quote for a payee abroad |
 | Bill Payment | My bills (`/money/bill-payments/bills`), the biller directory (`/money/bill-payments/billers`) |
@@ -484,6 +488,8 @@ fingerprint keeps them from ever being issued twice.
   close it. The first close after the deploy covers only yesterday: no history is made
   up. A deposit closed mid-month isn't paid that month's interest (it had to be emptied
   to close).
+  Admins see the closed days on the **Days** page (`/accounts/days`); a deposit's
+  statement shows what it has earned since its last payment.
 - Rules live in `crates/common/src/accounts.rs` and `account_rules.rs`; the tables are
   created by the migrations in `services/broker/migrations/`.
 
@@ -1477,12 +1483,14 @@ Kubernetes.
 | Method | Path | What |
 |---|---|---|
 | GET / POST | `/api/accounts` | The Bank's own accounts (admins: everyone's, grouped by owner) with the products offered; open a deposit or issue a card (`{kind, name, account_type, product_id, opening_source, opening_amount, credit_limit, owner}`) |
-| GET | `/api/accounts/{id}` | One account's statement (a deposit's product and terms too) |
+| GET | `/api/accounts/{id}` | One account's statement (a deposit's product and terms too, and its interest earned and not yet paid) |
 | POST | `/api/accounts/{id}/status`, `/owner` | Freeze / unfreeze / close; give it to someone else (admins) |
 | POST | `/api/accounts/{id}/deposit`, `/charge` | `{amount, text}`: a cash deposit or a card charge (admins) |
 | POST | `/api/accounts/{id}/product` | `{version_id}`: move a deposit to other terms (admins) |
 | GET / POST | `/api/products` | The deposit products (`?status=`; admins: retired ones, every version and its open accounts); add one (`{name, kind, apy, monthly_fee, fee_waiver, min_opening, overdraft, withdrawals}`, as typed: admins) |
 | POST | `/api/products/{id}/versions`, `/status` | New terms (a new version), or `{status}`: retire / offer again (admins) |
+| GET | `/api/days` | The closed days, newest first, with each month end's interest and fees (`?limit=`, default 62; admins) |
+| POST | `/api/days/close` | Close the days missed, now: `Done` says which (admins) |
 | GET | `/summary.json` | The Bank's home-page numbers |
 
 **External accounts** (`/accounts/external`)

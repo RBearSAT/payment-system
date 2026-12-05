@@ -12,6 +12,7 @@ dependencies = [
  "common",
  "serde",
  "tokio",
+ "tracing",
  "ts-rs",
 ]
 

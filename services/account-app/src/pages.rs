@@ -25,6 +25,7 @@ use common::{
         OpeningDeposit,
     },
     bank_identity::CURRENCY,
+    deposit_days::AccruedInterest,
     ledger::StatementLine,
     money::{format_amount, parse_amount},
     owner_groups::{self, OwnerHead},
@@ -337,14 +338,43 @@ impl Line {
 }
 
 /// One account and its latest lines, as the statement shows them (page and API).
-async fn load_statement(ctx: &AppContext, id: i64) -> Result<(Row, Vec<Line>), PageError> {
+async fn load_statement(ctx: &AppContext, id: i64) -> Result<(Row, Vec<Line>, String), PageError> {
     let account = ctx.broker.get_account(AccountFamily::Bank, id).await?;
     let lines = ctx.broker.ledger(id, STATEMENT_LIMIT).await?;
     let card = account.kind == AccountKind::CreditCard;
+    let interest = if card {
+        String::new()
+    } else {
+        // Only a nicety on the page: a statement without it beats no statement.
+        match ctx.broker.accrued_interest(id).await {
+            Ok(a) => interest_line(&a, &account.currency),
+            Err(e) => {
+                tracing::warn!(account = id, error = %e, "interest earned not shown");
+                String::new()
+            }
+        }
+    };
     Ok((
         Row::from(account),
         lines.into_iter().map(|l| Line::new(l, card)).collect(),
+        interest,
     ))
+}
+
+/// "1.23 earned 2026-12-01 through 2026-12-04, paid at the end of the month"; "" when
+/// no day has closed since it was last paid (or since it opened).
+fn interest_line(a: &AccruedInterest, currency: &str) -> String {
+    match (a.since, a.through) {
+        (Some(since), Some(through)) if since == through => format!(
+            "{} earned on {since}, paid at the end of the month",
+            format_amount(a.accrued_minor, currency)
+        ),
+        (Some(since), Some(through)) => format!(
+            "{} earned {since} through {through}, paid at the end of the month",
+            format_amount(a.accrued_minor, currency)
+        ),
+        _ => String::new(),
+    }
 }
 
 /// Under `/accounts/api`.
@@ -386,6 +416,8 @@ pub struct StatementAccount {
     pub product: String,
     /// That version's terms in one line; else "".
     pub terms: String,
+    /// A deposit's interest earned and not yet paid, in words; else "".
+    pub interest: String,
 }
 
 #[derive(Debug, Serialize, TS)]
@@ -406,7 +438,7 @@ async fn statement_json(
     State(ctx): State<AppContext>,
     Path(id): Path<i64>,
 ) -> Result<Json<Statement>, ApiError> {
-    let (a, lines) = load_statement(&ctx, id).await?;
+    let (a, lines, interest) = load_statement(&ctx, id).await?;
     Ok(Json(Statement {
         account: StatementAccount {
             account_ref: a.account_ref,
@@ -421,6 +453,7 @@ async fn statement_json(
             limit: a.limit,
             product: a.product,
             terms: a.terms,
+            interest,
         },
         lines: lines
             .into_iter()

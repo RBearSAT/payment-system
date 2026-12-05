@@ -102,6 +102,7 @@ pages = [
   "/accounts",
   "/accounts/accounts/:id",
   "/accounts/products",
+  "/accounts/days",
   "/accounts/external",
   "/money/transfers",
   "/money/disbursements",

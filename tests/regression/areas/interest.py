@@ -94,6 +94,52 @@ def interest_tests(R):
     s, _, _, _ = broker("GET", f"/v1/bank-accounts/{low_id}/interest", user="bob")
     check("... someone else gets 404", s == 404, str(s))
 
+    # The pages, through the Accounts app's API (the React frontend's Days page and statement).
+    b = P["bank"]
+    bob_h = {"cookie": f"__Host-session={session_for('bob', H.USER_PW.get('bob') or H.BOB_PW)}"}
+    days_link = {"label": "Days", "href": "/accounts/days"}
+    s, js, _, _ = req(b, "GET", "/accounts/api/app")
+    check("Account Management's menu has Days for an admin", s == 200 and days_link in js["nav"], f"{s} {js}")
+    s, js, _, _ = req(b, "GET", "/accounts/api/app", headers=bob_h)
+    check("... and not for bob", s == 200 and days_link not in js["nav"], f"{s} {js}")
+    s, js, _, _ = req(b, "GET", "/accounts/api/days")
+    check("GET /accounts/api/days: the closed days, yesterday's closed by the Bank",
+          s == 200 and js["rows"] and js["rows"][0]["day"] == str(yesterday)
+          and js["rows"][0]["closed_by"] == "the Bank" and js["limit"] == 62, f"{s} {str(js)[:300]}")
+    s, js, _, _ = req(b, "GET", "/accounts/api/days", headers=bob_h)
+    check("... bob is refused: only admins", s in (400, 403) and "admins" in js["message"], f"{s} {js}")
+    s, js, _, _ = req(b, "POST", "/accounts/api/days/close", body={})
+    check("POST /accounts/api/days/close: none waiting, and it says so",
+          s == 200 and js["message"].startswith("No days were waiting"), f"{s} {js}")
+    s, js, _, _ = req(b, "POST", "/accounts/api/days/close", body={}, headers=bob_h)
+    check("... and bob may not", s in (400, 403) and js["message"] == "Only admins may close days", f"{s} {js}")
+    s, js, _, _ = req(b, "GET", f"/accounts/api/accounts/{low_id}")
+    check("the statement shows no interest line before a day has closed",
+          s == 200 and js["account"]["interest"] == "", f"{s} {str(js)[:300]}")
+
+    # A few days into next month: interest earned since the month end, not yet paid.
+    month2_start = month_after(today)
+    mid = month2_start + datetime.timedelta(days=3)
+    relaunch("broker", PAYSYS_TODAY=str(mid))
+    check("the Broker restarts a few days into next month", wait_up(P["broker"]))
+    last = mid - datetime.timedelta(days=1)
+    newest = wait_closed_through(last)
+    check(f"... and closes the days through {last}", newest == str(last), str(newest))
+    earned = cents(Decimal(psql(f"SELECT coalesce(sum(accrued), 0) FROM deposit_accruals "
+                                f"WHERE account_ref = '{low}' AND day >= '{month2_start}'")))
+    want = (f"{earned // 100}.{earned % 100:02d} earned {month2_start} through {last}, "
+            "paid at the end of the month")
+    s, js, _, _ = req(b, "GET", f"/accounts/api/accounts/{low_id}")
+    check("the statement: interest earned since the month end, not yet paid",
+          s == 200 and earned > 0 and js["account"]["interest"] == want,
+          f"{s} {(js or {}).get('account', {}).get('interest')!r} vs {want!r}")
+    s, js, _, _ = req(b, "GET", "/accounts/api/days?limit=40")
+    ends = [d for d in (js or {}).get("rows", []) if d["month_end"]]
+    check("the Days page: the month end, with what it paid and charged",
+          s == 200 and ends and ends[0]["day"] == str(month2_start - datetime.timedelta(days=1))
+          and ends[0]["month_end"]["month"] == (month2_start - datetime.timedelta(days=1)).strftime("%B %Y"),
+          str(ends)[:300])
+
     # Move the Bank's today on to the first of the month after next: the Broker closes
     # every day from today to then by itself, two month ends among them.
     month1_end = month_after(today) - datetime.timedelta(days=1)

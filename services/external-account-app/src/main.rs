@@ -18,6 +18,7 @@ static APP: AppInfo = AppInfo {
     nav: &[NavLink {
         label: "External accounts",
         href: "",
+        admin_only: false,
     }],
     broker_token: "APP_TOKEN",
     admins_only: false,
