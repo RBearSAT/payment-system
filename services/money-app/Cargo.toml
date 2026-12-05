@@ -10,6 +10,7 @@ common.workspace = true
 anyhow.workspace = true
 axum.workspace = true
 reqwest.workspace = true
+chrono.workspace = true
 serde.workspace = true
 tokio.workspace = true
 tracing.workspace = true

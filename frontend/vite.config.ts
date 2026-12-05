@@ -24,5 +24,8 @@ export default defineConfig({
   },
   test: {
     environment: "jsdom",
+    setupFiles: ["./src/test-setup.ts"],
+    // findBy* waits up to 5 s (src/test-setup.ts): a test may take longer than that.
+    testTimeout: 20000,
   },
 });

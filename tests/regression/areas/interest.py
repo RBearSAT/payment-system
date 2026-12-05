@@ -207,6 +207,7 @@ def interest_tests(R):
     check("asking again: nothing waiting", s == 200 and js["closed"] == [], f"{s} {js}")
 
     monthly_statement_tests(low_id, low, today, month1_end, month2_end, later, i1, i2, len(m1))
+    ledger_view_tests(low, month1_end, month2_end, i1)
 
     # Back to the real today: the days already closed stay closed.
     relaunch("broker", PAYSYS_TODAY=None)
@@ -311,3 +312,120 @@ def monthly_statement_tests(aid, ref, opened, month1_end, month2_end, later, i1,
           f"{s} {H.LAST_HEADERS.get('content-type')}")
     s, _, text, _ = req(b, "GET", "/static/mnb-logo-print.svg", anon=True)
     check("... and its print version", s == 200 and text.lstrip().startswith("<svg"), str(s))
+
+
+def ledger_view_tests(low, month1_end, month2_end, i1):
+    """The Bank's books (admins), with the Broker's today after the two month ends: the
+    trial balance now and at the first month end, a GL account's lines a page at a time,
+    and the customers behind a rolled-up row; then the Money app's Ledger page API."""
+    start("The ledger for admins: trial balance, GL lines, customers")
+    tb = "/v1/ledger/trial-balance"
+    s, js, text, _ = broker("GET", tb, user="alice")
+    blocks = {b["currency"]: b for b in (js or {}).get("currencies", [])}
+    check("the trial balance now: a block per currency, USD first, each summing to zero",
+          s == 200 and js["currencies"][0]["currency"] == "USD"
+          and all(b["total_minor"] == 0 and sum(r["balance_minor"] for r in b["rows"]) == 0 for b in blocks.values()),
+          f"{s} {text[:400]}")
+    usd = {r["account"]: r for r in blocks.get("USD", {}).get("rows", [])}
+    posted = lambda a: int(psql(f"SELECT ledger_posted('{a}')"))  # noqa: E731
+    want_dep = psql("SELECT coalesce(sum(l.amount_minor), 0) FROM ledger_lines l JOIN bank_accounts b "
+                    "ON b.account_ref = l.account WHERE b.kind = 'deposit' AND l.currency = 'USD'")
+    usd_posted = dict(l.split("|") for l in psql(
+        "SELECT account || '|' || sum(amount_minor) FROM ledger_lines WHERE account LIKE 'GL:%' "
+        "AND currency = 'USD' GROUP BY account").splitlines())
+    check("... each GL account's balance is what's posted to it in dollars, and customers' deposits are one row",
+          {a: str(r["balance_minor"]) for a, r in usd.items() if a.startswith("GL:")} == usd_posted
+          and "deposits" in usd and str(usd["deposits"]["balance_minor"]) == want_dep
+          and usd["GL:interest-expense"]["balance_minor"] < 0 and usd["GL:fee-income"]["balance_minor"] > 0
+          and not any(a.startswith("ACC-") for a in usd), str(usd)[:400])
+    names = list(usd)
+    tail = [a for a in names if not a.startswith("GL:")]
+    check("... GL accounts by name, then the customers' rows",
+          names[:len(names) - len(tail)] == sorted(a for a in names if a.startswith("GL:"))
+          and tail in (["deposits"], ["deposits", "cards"]), str(names))
+    s, js, text, _ = broker("GET", f"{tb}?as_of={month1_end}", user="alice")
+    usd1 = {r["account"]: r for b in (js or {}).get("currencies", []) if b["currency"] == "USD" for r in b["rows"]}
+    want = psql("SELECT coalesce(sum(l.amount_minor), 0) FROM ledger_lines l JOIN ledger_entries e ON e.id = l.entry_id "
+                "WHERE l.account = 'GL:interest-expense' AND e.at < "
+                f"(('{month1_end}'::date + 1)::timestamp AT TIME ZONE 'America/New_York')")
+    check("as of the first month end: closed, balanced, and interest expense as it stood then",
+          s == 200 and js["as_of"] == str(month1_end) and js["day_closed"] is True
+          and all(b["total_minor"] == 0 for b in js["currencies"])
+          and str(usd1.get("GL:interest-expense", {}).get("balance_minor", 0)) == want
+          and usd1.get("GL:fee-income", {}).get("balance_minor", 0) < usd["GL:fee-income"]["balance_minor"],
+          f"{s} {text[:300]} want {want}")
+    for q, why in ((f"as_of={broker_today()}", "today isn't over"), ("as_of=2026-02-30", "not a day")):
+        s, _, _, _ = broker("GET", f"{tb}?{q}", user="alice")
+        check(f"... {q} ({why}): 400", s == 400, str(s))
+    s, _, _, _ = broker("GET", tb)
+    check("... and only admins see the books: 403 for regress-bot", s == 403, str(s))
+
+    lines = "/v1/ledger/lines"
+    s, js, text, _ = broker("GET", f"{lines}?account=GL:fee-income&limit=200", user="alice")
+    fee = [l for l in (js or {}).get("lines", []) if low in l["others"]]
+    check("GL:fee-income's lines: the low deposit's fee, against it, newest first",
+          s == 200 and len(fee) == 1 and fee[0]["amount_minor"] == 500 and fee[0]["kind"] == "fee"
+          and fee[0]["others"] == [low]
+          and [l["at"] for l in js["lines"]] == sorted((l["at"] for l in js["lines"]), reverse=True)
+          and js["balances"] == [{"currency": "USD", "balance_minor": posted("GL:fee-income")}],
+          f"{s} {text[:400]}")
+    s, p1, _, _ = broker("GET", f"{lines}?account=GL:interest-expense&limit=1", user="alice")
+    s2, p2, _, _ = broker("GET", f"{lines}?account=GL:interest-expense&limit=1&before={(p1 or {}).get('next_before')}",
+                          user="alice")
+    check("... a page at a time: the next page starts after the last line",
+          s == 200 and s2 == 200 and len(p1["lines"]) == 1 and p1["next_before"] == p1["lines"][0]["line_id"]
+          and len(p2["lines"]) == 1 and p2["lines"][0]["line_id"] != p1["lines"][0]["line_id"]
+          and p2["lines"][0]["at"] <= p1["lines"][0]["at"], f"{p1} {p2}")
+    first = month1_end.replace(day=1)
+    s, js, _, _ = broker("GET", f"{lines}?account=GL:interest-expense&from={first}&to={month1_end}&limit=200",
+                         user="alice")
+    check("... from and to: only the first month's interest",
+          s == 200 and js["lines"] and all(l["memo"] == f"Interest for {month1_end:%B %Y}" for l in js["lines"])
+          and any(low in l["others"] and l["amount_minor"] == -i1 for l in js["lines"]), f"{s} {str(js)[:300]}")
+    for q, want, why in (("account=ACC-00000001", 400, "a customer's account"),
+                         ("account=GL:cash'--", 400, "not a GL name"),
+                         ("account=GL:cash&limit=201", 400, "too many"),
+                         ("account=GL:cash&from=2026-12-02&to=2026-12-01", 400, "from after to"),
+                         ("account=GL:no-such-account", 200, "a name nothing is posted to: no lines")):
+        s, js, _, _ = broker("GET", f"{lines}?{q}", user="alice")
+        check(f"... {why}: {want}", s == want and (want != 200 or js["lines"] == []), f"{s} {js}")
+
+    s, js, text, _ = broker("GET", "/v1/ledger/customers?kind=deposits", user="alice")
+    rows = {r["account_ref"]: r for r in (js or {}).get("rows", [])}
+    check("the customer deposits behind the row: each with its balance, adding up to it",
+          s == 200 and low in rows and rows[low]["balance_minor"] == posted(low)
+          and sum(r["balance_minor"] for r in rows.values()) == usd["deposits"]["balance_minor"],
+          f"{s} {text[:300]}")
+    s, _, _, _ = broker("GET", "/v1/ledger/customers?kind=everyone", user="alice")
+    check("... a kind it doesn't know: 400", s == 400, str(s))
+
+    # Through the Bank: Money's Ledger page API (alice, an admin). The Money app's today is
+    # the real one, so a far-off day is the one that isn't over.
+    b = P["bank"]
+    s, js, _, _ = req(b, "GET", "/money/api/app")
+    check("Money's menu has Ledger", s == 200 and {"label": "Ledger", "href": "/money/ledger"} in js["nav"],
+          f"{s} {js}")
+    s, js, text, _ = req(b, "GET", "/money/api/ledger")
+    usdv = next((x for x in (js or {}).get("blocks", []) if x["currency"] == "USD"), {})
+    check("GET /money/api/ledger: debits and credits, balanced, customers' rows open their accounts",
+          s == 200 and js["as_of_label"] == "Now" and usdv.get("balanced") is True
+          and usdv["total_debit"] == usdv["total_credit"]
+          and any(r["account"] == "deposits" and r["is_customers"] and r["label"] == "Customer deposits"
+                  for r in usdv["rows"]), f"{s} {text[:400]}")
+    s, js, _, _ = req(b, "GET", "/money/api/ledger?as_of=2999-01-01")
+    check("... a day that isn't over: 400, saying to pick one that is", s == 400 and "over" in js["message"],
+          f"{s} {js}")
+    s, js, _, _ = req(b, "GET", "/money/api/ledger/lines?account=GL%3Afee-income")
+    check("... a GL account's lines, labelled", s == 200 and js["label"] == "Fee income" and js["rows"]
+          and js["balances"][0].endswith("USD credit"), f"{s} {str(js)[:300]}")
+    s, js, _, _ = req(b, "GET", "/money/api/ledger/customers?kind=deposits")
+    check("... the customer deposits", s == 200 and any(r["account_ref"] == low for r in js["rows"]), f"{s}")
+    bob_h = {"cookie": f"__Host-session={session_for('bob', H.USER_PW.get('bob') or H.BOB_PW)}"}
+    s, _, _, _ = req(b, "GET", "/money/api/ledger", headers=bob_h)
+    check("... and not for bob (Money is for admins)", s in (400, 403, 404), str(s))
+
+
+def broker_today():
+    """The Broker's today while it runs with PAYSYS_TODAY: the day after the newest it closed."""
+    s, js, _, _ = broker("GET", DAYS + "?limit=1", user="alice")
+    return datetime.date.fromisoformat(js[0]["day"]) + datetime.timedelta(days=1)

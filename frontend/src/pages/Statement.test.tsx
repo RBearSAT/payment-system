@@ -101,7 +101,7 @@ test("its monthly statements, each as a page and a PDF", async () => {
   show("/accounts/accounts/12", (p) =>
     p === "/accounts/api/accounts/12/statements" ? Response.json(months) : Response.json(statement),
   );
-  const card = await screen.findByRole("region", { name: "Monthly statements" }, { timeout: 5000 });
+  const card = await screen.findByRole("region", { name: "Monthly statements" });
   const links = [...card.querySelectorAll("a")].map((a) => [a.textContent, a.getAttribute("href")]);
   expect(links).toEqual([
     ["December 2026", "/accounts/accounts/12/statements/2026-12"],

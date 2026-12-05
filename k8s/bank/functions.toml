@@ -99,6 +99,7 @@ pages = [
   "/web-check",
   "/money",
   "/money/activity",
+  "/money/ledger",
   "/accounts",
   "/accounts/accounts/:id",
   "/accounts/accounts/:id/statements/:month",
