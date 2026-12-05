@@ -10,7 +10,7 @@ kind: string,
  */
 number: string, 
 /**
- * "active", "frozen" or "closed".
+ * "pending_funding", "active", "frozen" or "closed".
  */
 status: string, 
 /**
@@ -28,4 +28,12 @@ available: string,
 /**
  * A card's limit; "" for deposits.
  */
-limit: string, };
+limit: string, 
+/**
+ * A deposit's product and version, "Basic Checking v1"; else "".
+ */
+product: string, 
+/**
+ * That version's terms in one line; else "".
+ */
+terms: string, };

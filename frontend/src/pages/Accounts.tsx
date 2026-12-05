@@ -9,12 +9,14 @@ import { ApiFailure, api } from "../api/client";
 import type { BankAccounts as Data } from "../api/generated/BankAccounts";
 import type { BankRow } from "../api/generated/BankRow";
 import type { Done } from "../api/generated/Done";
+import type { ProductRow } from "../api/generated/ProductRow";
 import { ErrorCard, Layout } from "../Layout";
 
 const BASE = "/accounts";
 const API = `${BASE}/api/accounts`;
 const STATUSES = [
   { label: "All", status: "" },
+  { label: "Pending funding", status: "pending_funding" },
   { label: "Active", status: "active" },
   { label: "Frozen", status: "frozen" },
   { label: "Closed", status: "closed" },
@@ -88,18 +90,43 @@ export function Accounts() {
   );
 }
 
-const blank = (kind: Kind) => ({ kind, name: "", account_type: "checking", credit_limit: "", owner: "" });
+const blank = (kind: Kind, products: ProductRow[]) => ({
+  kind,
+  name: "",
+  account_type: "",
+  product_id: products[0]?.id ?? "",
+  opening_source: "cash",
+  opening_amount: "",
+  credit_limit: "",
+  owner: "",
+});
+type Form = ReturnType<typeof blank>;
+
+/// What the open form sends: a deposit's product and opening deposit, or a card's limit.
+function body(f: Form) {
+  return f.kind === "credit_card"
+    ? { kind: f.kind, name: f.name, credit_limit: f.credit_limit, owner: f.owner }
+    : {
+        kind: f.kind,
+        name: f.name,
+        account_type: f.account_type,
+        product_id: f.product_id,
+        opening_source: f.opening_source,
+        opening_amount: f.opening_amount,
+        owner: f.owner,
+      };
+}
 
 function OpenForm({ data, initial, say }: { data: Data; initial: Kind | null; say: Say }) {
   const queries = useQueryClient();
   const [open, setOpen] = useState(initial != null);
-  const [form, setForm] = useState(blank(initial ?? "deposit"));
+  const [form, setForm] = useState(blank(initial ?? "deposit", data.products));
   const [problem, setProblem] = useState<string | null>(null);
   const add = useMutation({
-    mutationFn: () => api.post<Done>(API, form),
+    mutationFn: () => api.post<Done>(API, body(form)),
     onSuccess: (done) => {
       setProblem(null);
-      setForm(blank(form.kind));
+      setForm(blank(form.kind, data.products));
       setOpen(false);
       say({ text: done.message, isError: false });
       void queries.invalidateQueries({ queryKey: ["accounts"] });
@@ -107,7 +134,7 @@ function OpenForm({ data, initial, say }: { data: Data; initial: Kind | null; sa
     // Nothing in it is sensitive (the Bank issues the numbers), so it's all kept.
     onError: (e) => setProblem(said(e)),
   });
-  const field = (name: keyof ReturnType<typeof blank>) => (e: { target: { value: string } }) =>
+  const field = (name: keyof Form) => (e: { target: { value: string } }) =>
     setForm((f) => ({ ...f, [name]: e.target.value }));
   const submit = (e: FormEvent) => {
     e.preventDefault();
@@ -115,6 +142,7 @@ function OpenForm({ data, initial, say }: { data: Data; initial: Kind | null; sa
     add.mutate();
   };
   const card = form.kind === "credit_card";
+  const product = data.products.find((p) => p.id === form.product_id);
   return (
     <details className="card new-form" id="open" open={open} onToggle={(e) => setOpen(e.currentTarget.open)}>
       <summary>+ Open account</summary>
@@ -154,13 +182,60 @@ function OpenForm({ data, initial, say }: { data: Data; initial: Kind | null; sa
             />
           </label>
         ) : (
-          <label>
-            Account type
-            <select value={form.account_type} onChange={field("account_type")}>
-              <option value="checking">Checking</option>
-              <option value="savings">Savings</option>
-            </select>
-          </label>
+          <>
+            <label>
+              Product
+              <select value={form.product_id} onChange={field("product_id")} required>
+                {data.products.length === 0 && <option value="">No products are offered</option>}
+                {["checking", "savings"].map((kind) => {
+                  const of = data.products.filter((p) => p.kind === kind);
+                  return (
+                    of.length > 0 && (
+                      <optgroup key={kind} label={of[0].kind_label}>
+                        {of.map((p) => (
+                          <option key={p.id} value={p.id}>
+                            {p.name}
+                          </option>
+                        ))}
+                      </optgroup>
+                    )
+                  );
+                })}
+              </select>
+            </label>
+            <label>
+              Opening deposit{" "}
+              <span className="hint">{product?.current.min_opening ? `at least ${product.current.min_opening}` : "optional"}</span>
+              <input
+                value={form.opening_amount}
+                onChange={field("opening_amount")}
+                inputMode="decimal"
+                maxLength={20}
+                placeholder="e.g. 100.00"
+                required={!!product?.current.min_opening}
+              />
+            </label>
+            <label>
+              From <span className="hint">cash, or the owner's ACC-/EXT-</span>
+              <input
+                value={form.opening_source}
+                onChange={field("opening_source")}
+                maxLength={20}
+                placeholder="cash"
+                autoCapitalize="off"
+                spellCheck={false}
+              />
+            </label>
+            {product && (
+              <p className="wide muted terms" data-testid="product-terms">
+                {product.name} v{product.current.version}: {product.current.summary}.
+                {form.opening_source.trim().toLowerCase() !== "cash" &&
+                  form.opening_source.trim() !== "" &&
+                  !!product.current.min_opening &&
+                  " Moved from another account, it's pending funding until the money arrives."}
+              </p>
+            )}
+          </>
         )}
         <label>
           Currency <span className="fixed-value">{data.currency}</span>
@@ -217,7 +292,7 @@ function Rows({ data, say }: { data: Data; say: Say }) {
               <th>Kind</th>
               <th>Details</th>
               <th>Number</th>
-              <th>Limit</th>
+              <th>Product / limit</th>
               <th className="num">Balance</th>
               <th>Currency</th>
               <th>Opened</th>
@@ -230,7 +305,7 @@ function Rows({ data, say }: { data: Data; say: Say }) {
           </thead>
           <tbody>
             {data.rows.map((a) => (
-              <AccountRow key={a.id} a={a} admin={data.admin} say={say} />
+              <AccountRow key={a.id} a={a} admin={data.admin} products={data.products} say={say} />
             ))}
           </tbody>
         </table>
@@ -240,9 +315,15 @@ function Rows({ data, say }: { data: Data; say: Say }) {
   );
 }
 
-function AccountRow({ a, admin, say }: { a: BankRow; admin: boolean; say: Say }) {
+function AccountRow({ a, admin, products, say }: { a: BankRow; admin: boolean; products: ProductRow[]; say: Say }) {
   const queries = useQueryClient();
   const [owner, setOwner] = useState("");
+  const [version, setVersion] = useState("");
+  // Moving keeps a deposit's kind: offer the versions of products like the one it's on.
+  const on = products.find((p) => p.versions.some((v) => v.id === a.version_id));
+  const moves = products
+    .filter((p) => !on || p.kind === on.kind)
+    .flatMap((p) => p.versions.filter((v) => v.id !== a.version_id).map((v) => ({ p, v })));
   const [amount, setAmount] = useState("");
   const [text, setText] = useState("");
   const write = useMutation({
@@ -292,7 +373,15 @@ function AccountRow({ a, admin, say }: { a: BankRow; admin: boolean; say: Say })
         <td>
           <span className="masked">{a.number}</span>
         </td>
-        <td className="nowrap">{a.limit}</td>
+        <td className="nowrap">
+          {a.product ? (
+            <span title={a.terms} className="product">
+              {a.product}
+            </span>
+          ) : (
+            a.limit
+          )}
+        </td>
         <td className="num nowrap">
           {a.is_card && <span className="muted">owed </span>}
           {a.balance}
@@ -307,7 +396,7 @@ function AccountRow({ a, admin, say }: { a: BankRow; admin: boolean; say: Say })
         <td className="nowrap">{a.opened}</td>
         {admin && <td>{a.owner}</td>}
         <td>
-          <span className={`status status-${a.status}`}>{a.status}</span>
+          <span className={`status status-${a.status}`}>{a.status.replace("_", " ")}</span>
         </td>
         <td className="row-actions">
           {(a.can_freeze || a.can_unfreeze || a.can_close) && (
@@ -365,6 +454,33 @@ function AccountRow({ a, admin, say }: { a: BankRow; admin: boolean; say: Say })
                 </label>
                 <button className="small" disabled={write.isPending}>
                   {a.is_card ? "Post charge" : "Deposit"}
+                </button>
+              </form>
+            </details>
+          )}
+          {a.can_move && moves.length > 0 && (
+            <details className="confirm">
+              <summary className="small secondary">Move to…</summary>
+              <form
+                className="confirm-box"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  write.mutate({ path: "product", body: { version_id: version } });
+                }}
+              >
+                <label>
+                  Terms{" "}
+                  <select value={version} onChange={(e) => setVersion(e.target.value)} required>
+                    <option value="">Choose…</option>
+                    {moves.map(({ p, v }) => (
+                      <option key={v.id} value={v.id} title={v.summary}>
+                        {p.name} v{v.version} ({v.apy})
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <button className="small" disabled={write.isPending}>
+                  Move
                 </button>
               </form>
             </details>

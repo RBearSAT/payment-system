@@ -9,6 +9,11 @@
 //! | POST   | `/accounts/{id}/owner`    | `{owner}`: give it to someone else (admins)        |
 //! | POST   | `/accounts/{id}/deposit`  | `{amount, text}`: a cash deposit (admins)          |
 //! | POST   | `/accounts/{id}/charge`   | `{amount, text}`: a card charge (admins)           |
+//! | POST   | `/accounts/{id}/product`  | `{version_id}`: move a deposit to other terms (admins) |
+//!
+//! Opening a deposit also takes `product_id`, `opening_source` ("cash", ACC- or EXT-) and
+//! `opening_amount`; the products to choose from come with the list. Products themselves
+//! are in [`crate::products`].
 //!
 //! A refusal is a 400 saying why.
 
@@ -30,6 +35,8 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::pages::{LIST_LIMIT, OpenForm, Row, grouped, parse_filter, parse_kind, refusal};
+use crate::products::ProductRow;
+use common::products::ProductStatus;
 
 pub fn routes() -> Router<AppContext> {
     Router::new()
@@ -38,6 +45,7 @@ pub fn routes() -> Router<AppContext> {
         .route("/accounts/{id}/owner", post(change_owner))
         .route("/accounts/{id}/deposit", post(deposit))
         .route("/accounts/{id}/charge", post(charge))
+        .route("/accounts/{id}/product", post(move_product))
 }
 
 /// `GET /accounts/api/accounts`.
@@ -52,6 +60,9 @@ pub struct BankAccounts {
     pub limit: i32,
     /// What every account here is in.
     pub currency: String,
+    /// The products offered: what a deposit opens on (admins: with every version, to
+    /// move a deposit to).
+    pub products: Vec<ProductRow>,
 }
 
 #[derive(Debug, Serialize, TS)]
@@ -81,6 +92,14 @@ pub struct BankRow {
     pub can_freeze: bool,
     pub can_unfreeze: bool,
     pub can_close: bool,
+    /// A deposit's product and version, "Basic Checking v1"; else "".
+    pub product: String,
+    /// That version's terms in one line; else "".
+    pub terms: String,
+    /// That version's id; else "".
+    pub version_id: String,
+    /// Admins: a deposit not yet closed may move to other terms.
+    pub can_move: bool,
 }
 
 #[derive(Debug, Serialize, TS)]
@@ -118,6 +137,10 @@ impl From<Row> for BankRow {
             can_freeze: r.can_freeze,
             can_unfreeze: r.can_unfreeze,
             can_close: r.can_close,
+            can_move: !r.version_id.is_empty() && r.status != AccountStatus::Closed,
+            product: r.product,
+            terms: r.terms,
+            version_id: r.version_id,
         }
     }
 }
@@ -148,8 +171,17 @@ async fn list(
                 r.can_unfreeze = false;
                 r.can_close = false;
             }
-            BankRow::from(r)
+            let mut row = BankRow::from(r);
+            row.can_move &= admin;
+            row
         })
+        .collect();
+    let products = ctx
+        .broker
+        .list_products(Some(ProductStatus::Active))
+        .await?
+        .into_iter()
+        .map(ProductRow::from)
         .collect();
     Ok(Json(BankAccounts {
         admin,
@@ -157,6 +189,7 @@ async fn list(
         rows,
         limit: LIST_LIMIT as i32,
         currency: CURRENCY.into(),
+        products,
     }))
 }
 
@@ -179,7 +212,7 @@ async fn create(
     let new = form.to_new_account(kind).map_err(refused)?;
     new.clone().validate().map_err(refused)?;
     match ctx.broker.create_bank_account(&new).await {
-        Ok(a) => Ok(done(&a, format!("Account {} opened.", a.account_ref))),
+        Ok(a) => Ok(done(&a, opened(&a))),
         Err(BrokerError::Rejected(msg)) => Err(refused(msg)),
         Err(e) => Err(e.into()),
     }
@@ -298,4 +331,54 @@ async fn charge(
         merchant: body.text.trim().to_string(),
     };
     posted(ctx.broker.card_charge(id, &charge).await)
+}
+
+/// What opening an account says: its product, and whether it waits for its money.
+fn opened(a: &Account) -> String {
+    let on = a
+        .product
+        .as_ref()
+        .map(|p| format!(" on {} v{}", p.name, p.version))
+        .unwrap_or_default();
+    if a.status == AccountStatus::PendingFunding {
+        format!(
+            "Account {}{on} opened: it's pending funding until its opening deposit arrives.",
+            a.account_ref
+        )
+    } else {
+        format!("Account {}{on} opened.", a.account_ref)
+    }
+}
+
+#[derive(Deserialize)]
+struct ProductMove {
+    #[serde(default)]
+    version_id: String,
+}
+
+async fn move_product(
+    State(ctx): State<AppContext>,
+    Path(id): Path<i64>,
+    Json(body): Json<ProductMove>,
+) -> Result<Json<Done>, ApiError> {
+    let version_id: i64 = body
+        .version_id
+        .trim()
+        .parse()
+        .map_err(|_| refused("choose the terms to move it to".into()))?;
+    match ctx.broker.move_deposit(id, version_id).await {
+        Ok(a) => {
+            let on = a
+                .product
+                .as_ref()
+                .map(|p| format!("{} v{}", p.name, p.version))
+                .unwrap_or_default();
+            Ok(done(
+                &a,
+                format!("Account {} is now on {on}.", a.account_ref),
+            ))
+        }
+        Err(BrokerError::Rejected(msg)) => Err(refused(msg)),
+        Err(e) => Err(e.into()),
+    }
 }

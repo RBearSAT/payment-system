@@ -4,6 +4,7 @@
 
 mod api;
 mod pages;
+mod products;
 
 use common::webapp::{self, AppInfo, NavLink};
 
@@ -12,10 +13,16 @@ static APP: AppInfo = AppInfo {
     slug: "accounts",
     base: "/accounts",
     description: "Open and manage accounts.",
-    nav: &[NavLink {
-        label: "Accounts",
-        href: "",
-    }],
+    nav: &[
+        NavLink {
+            label: "Accounts",
+            href: "",
+        },
+        NavLink {
+            label: "Products",
+            href: "/products",
+        },
+    ],
     broker_token: "APP_TOKEN",
     admins_only: false,
 };
@@ -25,7 +32,9 @@ async fn main() -> anyhow::Result<()> {
     webapp::run_with_api(
         &APP,
         pages::routes(),
-        pages::api_routes().merge(api::routes()),
+        pages::api_routes()
+            .merge(api::routes())
+            .merge(products::routes()),
     )
     .await
 }

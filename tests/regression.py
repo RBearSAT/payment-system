@@ -4643,6 +4643,98 @@ def first_weekday_of_next_month(d):
     return nxt
 
 
+def web_product_tests(b, am, bob_h, nonce):
+    """Deposit products as the frontend reads and writes them: the catalog, an admin's
+    product and versions, a deposit opened on one with its opening deposit, moved, and
+    the product retired and offered again."""
+    pa = "/accounts/api/products"
+    s, js, _, _ = req(b, "GET", "/accounts/api/app")
+    check("Account Management's header links to Products",
+          s == 200 and {"label": "Products", "href": "/accounts/products"} in js["nav"], f"{s} {js}")
+    s, js, _, _ = req(b, "GET", am, headers=bob_h)
+    names = [p["name"] for p in (js or {}).get("products", [])]
+    check(f"GET {am}: the products a deposit opens on come with it",
+          s == 200 and "Basic Checking" in names and "Basic Savings" in names, f"{s} {names}")
+    rows = [r for r in js.get("rows", []) if r["product"]]
+    check("... each deposit with its product, version and terms; a user moves none",
+          rows and all(re.fullmatch(r".+ v\d+", r["product"]) and "APY" in r["terms"] and r["version_id"]
+                       and not r["can_move"] for r in rows), str(rows)[:300])
+    s, js, _, _ = req(b, "GET", pa, headers=bob_h)
+    check(f"GET {pa} as bob: the active products, without versions",
+          s == 200 and js["admin"] is False and js["rows"]
+          and all(p["status"] == "active" and p["versions"] == [] and p["current"]["summary"] for p in js["rows"]),
+          f"{s} {str(js)[:300]}")
+    form = {"apy": "2.50", "monthly_fee": "", "fee_waiver": "", "min_opening": "10", "overdraft": "",
+            "withdrawals": "3"}
+    name = f"API Savings {nonce}"
+    s, js, _, _ = req(b, "POST", pa, body={"name": name, "kind": "savings", **form}, headers=bob_h)
+    check("... and can't add one", s in (400, 403) and "admin" in js["message"].lower(), f"{s} {js}")
+    s, js, _, _ = req(b, "POST", pa, body={"name": name, "kind": "savings", **form, "apy": "lots"})
+    check("... an APY that isn't a number: a 400 that says so", s == 400 and "apy" in js["message"].lower(),
+          f"{s} {js}")
+    s, js, _, _ = req(b, "POST", pa, body={"name": name, "kind": "savings", **form})
+    pid = (js or {}).get("id")
+    check(f"POST {pa} as alice: added, with its terms in words",
+          s == 200 and pid and js["message"] == f"{name} added: 2.50% APY · no monthly fee · opens with 10.00 · "
+                                                "3 withdrawals a month.", f"{s} {js}")
+    if not pid:
+        return
+    s, js, _, _ = req(b, "POST", f"{pa}/{pid}/versions", body={**form, "overdraft": "50"})
+    check("... new terms with an overdraft on savings: a 400 that says why",
+          s == 400 and "overdraft" in js["message"].lower(), f"{s} {js}")
+    s, js, _, _ = req(b, "POST", f"{pa}/{pid}/versions", body={**form, "apy": "3%"})
+    check("... new terms: v2, and deposits already open keep theirs",
+          s == 200 and js["message"].startswith(f"{name} v2 added"), f"{s} {js}")
+    s, js, _, _ = req(b, "GET", pa)
+    mine = next((p for p in (js or {}).get("rows", []) if p["id"] == pid), None)
+    check("... alice's catalog: every version, newest first, with what it was given and its accounts",
+          mine and [v["version"] for v in mine["versions"]] == [2, 1] and mine["current"]["apy"] == "3.00%"
+          and mine["current"]["form"]["apy"] == "3.00" and mine["current"]["form"]["withdrawals"] == "3"
+          and mine["versions"][1]["open_accounts"] == "0", str(mine)[:400])
+    v1 = mine["versions"][1]["id"] if mine else ""
+    opening = {"kind": "deposit", "name": "API Product Deposit", "account_type": "", "product_id": pid,
+               "opening_source": "cash", "credit_limit": "", "owner": "bob"}
+    s, js, _, _ = req(b, "POST", am, body={**opening, "opening_amount": "5"})
+    check("... a deposit on it with too little to open: a 400 naming the minimum",
+          s == 400 and "at least 10.00" in js["message"], f"{s} {js}")
+    s, js, _, _ = req(b, "POST", am, body={**opening, "opening_amount": "5", "opening_source": "somewhere"})
+    check("... from somewhere that isn't an account: a 400", s == 400, f"{s} {js}")
+    s, js, _, _ = req(b, "POST", am, body={**opening, "opening_amount": "12.00"})
+    acc = (js or {}).get("id")
+    check("... 12.00 cash: opened on v2, active at once",
+          s == 200 and acc and re.fullmatch(rf"Account ACC-\d+ on {name} v2 opened\.", js["message"]), f"{s} {js}")
+    if acc:
+        s, js, _, _ = req(b, "GET", f"{am}/{acc}")
+        check("... its statement names the product and its terms, and the cash is in it",
+              s == 200 and js["account"]["product"] == f"{name} v2" and "3.00% APY" in js["account"]["terms"]
+              and js["account"]["status"] == "active" and js["account"]["balance"] == "12.00", f"{s} {str(js)[:300]}")
+        basic = next((p for p in req(b, "GET", pa)[1]["rows"] if p["name"] == "Basic Checking"), None)
+        s, js, _, _ = req(b, "POST", f"{am}/{acc}/product", body={"version_id": basic["current"]["id"]})
+        check("... moved to a checking product: a 400", s == 400, f"{s} {js}")
+        s, js, _, _ = req(b, "POST", f"{am}/{acc}/product", body={"version_id": v1}, headers=bob_h)
+        check("... bob can't move it", s in (400, 403), f"{s} {js}")
+        s, js, _, _ = req(b, "POST", f"{am}/{acc}/product", body={"version_id": v1})
+        check("... alice moves it to v1: it says so",
+              s == 200 and js["message"].endswith(f" is now on {name} v1."), f"{s} {js}")
+        s, js, _, _ = req(b, "GET", am + "?status=active")
+        row = next((r for r in (js or {}).get("rows", []) if r["id"] == acc), None)
+        check("... the list shows it on v1, movable by alice",
+              row and row["product"] == f"{name} v1" and row["version_id"] == v1 and row["can_move"], str(row))
+    s, js, _, _ = req(b, "POST", f"{pa}/{pid}/status", body={"status": "retired"})
+    check("... the product retired: those on it keep it",
+          s == 200 and js["message"].startswith(f"{name} is retired"), f"{s} {js}")
+    s, js, _, _ = req(b, "GET", am)
+    check("... and it's no longer offered to open on", s == 200 and pid not in [p["id"] for p in js["products"]],
+          str([p["name"] for p in (js or {}).get("products", [])]))
+    s, js, _, _ = req(b, "GET", pa + "?status=retired")
+    check(f"GET {pa}?status=retired: it's there", s == 200 and js["filter"] == "retired"
+          and pid in [p["id"] for p in js["rows"]], f"{s} {str(js)[:200]}")
+    s, js, _, _ = req(b, "POST", f"{pa}/{pid}/status", body={"status": "active"})
+    check("... offered again", s == 200 and js["message"] == f"{name} is offered again.", f"{s} {js}")
+    s, js, _, _ = req(b, "POST", f"{pa}/{pid}/status", body={"status": "gone"})
+    check("... a status that isn't one: a 400", s == 400, f"{s} {js}")
+
+
 def deposit_funding_tests(R):
     """Opening deposits (cash now, or a transfer that funds a pending deposit when it's
     posted), overdrafts, and savings withdrawal limits."""
@@ -5557,6 +5649,7 @@ def bank_tests():
     for path in ("/money", "/money/transfers", "/money/disbursements", "/money/bill-payments",
                  "/money/bill-payments/bills", "/money/bill-payments/billers", "/accounts/external",
                  "/money/settlement", "/money/settlement/batches/7", "/accounts", "/accounts/accounts/3",
+                 "/accounts/products",
                  "/identity/account", "/identity/users", "/money/activity", "/money/transfers/connectivity"):
         s, _, page, _ = req(b, "GET", path)
         check(f"{path} is the frontend's page", s == 200 and is_shell(page), str(s))
@@ -5871,8 +5964,9 @@ def api_tests():
     s, js, _, _ = req(b, "POST", am, body={"kind": "deposit", "name": "API Deposit", "account_type": "savings",
                                            "credit_limit": "", "owner": "bob"})
     dep = (js or {}).get("id")
-    check(f"POST {am} as alice, for bob: a deposit opened, and it says so",
-          s == 200 and dep and re.fullmatch(r"Account ACC-\d+ opened\.", js["message"]), f"{s} {js}")
+    check(f"POST {am} as alice, for bob: a deposit opened on the type's product, and it says so",
+          s == 200 and dep and re.fullmatch(r"Account ACC-\d+ on Basic Savings v\d+ opened\.", js["message"]),
+          f"{s} {js}")
     s, js, _, _ = req(b, "POST", am, body={"kind": "credit_card", "name": "API Card", "credit_limit": "lots",
                                            "owner": "bob"})
     check("... a card with a limit that isn't a number: a 400 that says why",
@@ -5893,6 +5987,7 @@ def api_tests():
         check("... and freezes it", s == 200 and js["message"].endswith(" is now frozen."), f"{s} {js}")
         s, js, _, _ = req(b, "POST", f"{am}/{dep}/status", body={"status": "frozen"})
         check("... again: a 400, already frozen", s == 400 and "already frozen" in js["message"], f"{s} {js}")
+    web_product_tests(b, am, bob_h, nonce)
 
     # Instructions (Funds Transfer, Disbursements, Bill Payment): one API for all three.
     # alice pays from a fresh account with 50.00 in it, so nothing else's balance matters.

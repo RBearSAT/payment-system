@@ -12,6 +12,7 @@ import { Funding } from "./pages/Funding";
 import { Home } from "./pages/Home";
 import { Instructions } from "./pages/Instructions";
 import { Overview } from "./pages/Overview";
+import { Products } from "./pages/Products";
 import { Batch, Settlement } from "./pages/Settlement";
 import { Statement } from "./pages/Statement";
 import { Users } from "./pages/Users";
@@ -28,6 +29,7 @@ export const PAGES: Record<string, () => JSX.Element> = {
   "/money/activity": Activity,
   "/accounts": Accounts,
   "/accounts/accounts/:id": Statement,
+  "/accounts/products": Products,
   "/accounts/external": Funding,
   // One page for each app built on instruction_pages: it reads which from its path.
   "/money/transfers": Instructions,

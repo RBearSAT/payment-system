@@ -21,4 +21,20 @@ balance: string,
 /**
  * A deposit with payments out on their way: what it may spend; else "".
  */
-available: string, is_card: boolean, currency: string, status: string, opened: string, owner: string, can_freeze: boolean, can_unfreeze: boolean, can_close: boolean, };
+available: string, is_card: boolean, currency: string, status: string, opened: string, owner: string, can_freeze: boolean, can_unfreeze: boolean, can_close: boolean, 
+/**
+ * A deposit's product and version, "Basic Checking v1"; else "".
+ */
+product: string, 
+/**
+ * That version's terms in one line; else "".
+ */
+terms: string, 
+/**
+ * That version's id; else "".
+ */
+version_id: string, 
+/**
+ * Admins: a deposit not yet closed may move to other terms.
+ */
+can_move: boolean, };

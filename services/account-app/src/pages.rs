@@ -22,6 +22,7 @@ use axum::{
 use common::{
     accounts::{
         Account, AccountFamily, AccountKind, AccountStatus, NewBankAccount, NewBankAccountDetails,
+        OpeningDeposit,
     },
     bank_identity::CURRENCY,
     ledger::StatementLine,
@@ -54,6 +55,7 @@ async fn summary_json(State(ctx): State<AppContext>) -> Result<axum::Json<HomeSu
     };
     Ok(axum::Json(HomeSummary {
         lines: vec![
+            line("Pending funding", AccountStatus::PendingFunding),
             line("Active", AccountStatus::Active),
             line("Frozen", AccountStatus::Frozen),
         ],
@@ -90,6 +92,12 @@ pub(crate) struct Row {
     pub(crate) can_freeze: bool,
     pub(crate) can_unfreeze: bool,
     pub(crate) can_close: bool,
+    /// A deposit's product and version, "Basic Checking v1"; else "".
+    pub(crate) product: String,
+    /// That version's terms in one line; else "".
+    pub(crate) terms: String,
+    /// That version's id; else "".
+    pub(crate) version_id: String,
     /// Admins: the owner's heading, on their first row.
     pub(crate) head: Option<OwnerHead>,
 }
@@ -138,6 +146,21 @@ impl From<Account> for Row {
             can_freeze: s.can_become(AccountStatus::Frozen),
             can_unfreeze: s == AccountStatus::Frozen && s.can_become(AccountStatus::Active),
             can_close: s.can_become(AccountStatus::Closed),
+            product: a
+                .product
+                .as_ref()
+                .map(|p| format!("{} v{}", p.name, p.version))
+                .unwrap_or_default(),
+            terms: a
+                .product
+                .as_ref()
+                .map(|p| p.terms.summary())
+                .unwrap_or_default(),
+            version_id: a
+                .product
+                .as_ref()
+                .map(|p| p.version_id.to_string())
+                .unwrap_or_default(),
             head: None,
         }
     }
@@ -188,6 +211,15 @@ pub struct OpenForm {
     /// Admins only: whose account it is (blank: the admin's own).
     #[serde(default)]
     owner: String,
+    /// A deposit's product (its id); blank: the oldest active product of `account_type`.
+    #[serde(default)]
+    product_id: String,
+    /// Where the opening deposit comes from: "cash" (or blank), or ACC-/EXT- of the owner's.
+    #[serde(default)]
+    opening_source: String,
+    /// The opening deposit; blank for none.
+    #[serde(default)]
+    opening_amount: String,
 }
 
 impl OpenForm {
@@ -197,12 +229,44 @@ impl OpenForm {
                 credit_limit_minor: parse_amount(&self.credit_limit, CURRENCY)
                     .map_err(|e| format!("credit limit: {e}"))?,
             },
-            // Only the type: the Broker opens it on that type's oldest active product.
-            _ => NewBankAccountDetails::Deposit {
-                account_type: Some(self.account_type.parse()?),
-                product_id: None,
-                opening_deposit: None,
-            },
+            // A product, or only the type: the Broker then opens it on that type's oldest
+            // active product.
+            _ => {
+                let product_id = match self.product_id.trim() {
+                    "" => None,
+                    id => Some(
+                        id.parse::<i64>()
+                            .map_err(|_| "choose a product from the list".to_string())?,
+                    ),
+                };
+                let account_type = match (product_id, self.account_type.trim()) {
+                    (Some(_), "") => None,
+                    (_, t) => Some(t.parse()?),
+                };
+                let opening_deposit = match self.opening_amount.trim() {
+                    "" => None,
+                    amount => {
+                        let source = self.opening_source.trim();
+                        let source = if source.is_empty() || source.eq_ignore_ascii_case("cash") {
+                            OpeningDeposit::CASH.to_string()
+                        } else {
+                            source.to_ascii_uppercase()
+                        };
+                        let d = OpeningDeposit {
+                            source,
+                            amount_minor: parse_amount(amount, CURRENCY)
+                                .map_err(|e| format!("opening deposit: {e}"))?,
+                        };
+                        d.validate()?;
+                        Some(d)
+                    }
+                };
+                NewBankAccountDetails::Deposit {
+                    account_type,
+                    product_id,
+                    opening_deposit,
+                }
+            }
         };
         let owner = self.owner.trim();
         Ok(NewBankAccount {
@@ -307,7 +371,7 @@ pub struct StatementAccount {
     pub kind: String,
     /// Always masked: "XXXXXX0007".
     pub number: String,
-    /// "active", "frozen" or "closed".
+    /// "pending_funding", "active", "frozen" or "closed".
     pub status: String,
     /// "Balance" (a deposit) or "Owed" (a card).
     pub balance_label: String,
@@ -318,6 +382,10 @@ pub struct StatementAccount {
     pub available: String,
     /// A card's limit; "" for deposits.
     pub limit: String,
+    /// A deposit's product and version, "Basic Checking v1"; else "".
+    pub product: String,
+    /// That version's terms in one line; else "".
+    pub terms: String,
 }
 
 #[derive(Debug, Serialize, TS)]
@@ -351,6 +419,8 @@ async fn statement_json(
             currency: a.currency,
             available: a.available,
             limit: a.limit,
+            product: a.product,
+            terms: a.terms,
         },
         lines: lines
             .into_iter()

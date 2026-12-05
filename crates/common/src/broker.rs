@@ -423,6 +423,68 @@ impl BrokerClient {
         .await
     }
 
+    /// The deposit products: active ones for a user; for an admin every one (or those
+    /// with `status`), with every version and its open deposits.
+    pub async fn list_products(
+        &self,
+        status: Option<crate::products::ProductStatus>,
+    ) -> Result<Vec<crate::products::Product>, BrokerError> {
+        let query: Vec<(&str, &str)> = status.iter().map(|s| ("status", s.as_str())).collect();
+        self.send(
+            self.http
+                .get(self.url("/v1/deposit-products"))
+                .query(&query),
+        )
+        .await
+    }
+
+    /// Add a deposit product with its first terms (admins only; the Broker checks).
+    pub async fn create_product(
+        &self,
+        new: &crate::products::NewProduct,
+    ) -> Result<crate::products::Product, BrokerError> {
+        self.send(self.http.post(self.url("/v1/deposit-products")).json(new))
+            .await
+    }
+
+    /// New terms for product `id`: its next version (admins only).
+    pub async fn add_product_version(
+        &self,
+        id: i64,
+        terms: crate::products::ProductTerms,
+    ) -> Result<crate::products::Product, BrokerError> {
+        self.send(
+            self.http
+                .post(self.url(&format!("/v1/deposit-products/{id}/versions")))
+                .json(&crate::products::NewProductVersion { terms }),
+        )
+        .await
+    }
+
+    /// Retire product `id`, or offer it again (admins only).
+    pub async fn change_product_status(
+        &self,
+        id: i64,
+        status: crate::products::ProductStatus,
+    ) -> Result<crate::products::Product, BrokerError> {
+        self.send(
+            self.http
+                .patch(self.url(&format!("/v1/deposit-products/{id}")))
+                .json(&crate::products::ProductStatusChange { status }),
+        )
+        .await
+    }
+
+    /// Move deposit `id` to product version `version_id` (admins only).
+    pub async fn move_deposit(&self, id: i64, version_id: i64) -> Result<Account, BrokerError> {
+        self.send(
+            self.http
+                .put(self.url(&format!("/v1/bank-accounts/{id}/product")))
+                .json(&crate::products::ProductMove { version_id }),
+        )
+        .await
+    }
+
     /// Cash paid into one of the Bank's deposits (admins only; the Broker checks).
     pub async fn cash_deposit(
         &self,

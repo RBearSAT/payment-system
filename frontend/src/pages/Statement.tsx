@@ -54,8 +54,13 @@ function Body({
         <code>{a.account_ref}</code> · {a.name}
       </h1>
       <p className="muted">
-        {a.kind} · <span className="masked">{a.number}</span> · {a.status}
+        {a.kind} · <span className="masked">{a.number}</span> · {a.status.replace("_", " ")}
       </p>
+      {a.product && (
+        <p className="muted">
+          On <strong>{a.product}</strong>: {a.terms}
+        </p>
+      )}
 
       <section className="card">
         <p>

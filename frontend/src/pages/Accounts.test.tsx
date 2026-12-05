@@ -6,6 +6,8 @@ import { App } from "../App";
 import type { AppHeader } from "../api/generated/AppHeader";
 import type { BankAccounts } from "../api/generated/BankAccounts";
 import type { BankRow } from "../api/generated/BankRow";
+import type { ProductRow } from "../api/generated/ProductRow";
+import type { VersionRow } from "../api/generated/VersionRow";
 
 const header: AppHeader = {
   name: "Account Management",
@@ -37,17 +39,62 @@ const row = (over: Partial<BankRow>): BankRow => ({
   can_freeze: true,
   can_unfreeze: false,
   can_close: true,
+  product: "Basic Checking v1",
+  terms: "0.00% APY · no monthly fee",
+  version_id: "1",
+  can_move: true,
   ...over,
 });
+
+const version = (over: Partial<VersionRow>): VersionRow => ({
+  id: "1",
+  version: 1,
+  apy: "0.00%",
+  monthly_fee: "",
+  fee_waiver: "",
+  min_opening: "",
+  overdraft: "",
+  withdrawals: "",
+  summary: "0.00% APY · no monthly fee",
+  created: "2026-12-04 by system",
+  open_accounts: "1",
+  form: { apy: "0.00", monthly_fee: "", fee_waiver: "", min_opening: "", overdraft: "", withdrawals: "" },
+  ...over,
+});
+
+const product = (over: Partial<ProductRow>): ProductRow => ({
+  id: "1",
+  name: "Basic Checking",
+  kind: "checking",
+  kind_label: "Checking",
+  status: "active",
+  current: version({}),
+  versions: [version({})],
+  ...over,
+});
+
+const premier = version({
+  id: "7",
+  version: 2,
+  apy: "1.00%",
+  min_opening: "100.00",
+  summary: "1.00% APY · no monthly fee · opens with 100.00",
+});
+const products = [
+  product({}),
+  product({ id: "3", name: "Premier Checking", current: premier, versions: [premier] }),
+  product({ id: "2", name: "Basic Savings", kind: "savings", kind_label: "Savings", current: version({ id: "2" }), versions: [version({ id: "2" })] }),
+];
 
 const accounts: BankAccounts = {
   admin: true,
   filter: null,
   limit: 50,
   currency: "USD",
+  products,
   rows: [
     row({ head: { owner: "bob", count: "2 accounts", totals: "Balance 100.00 USD" } }),
-    row({ id: "13", account_ref: "ACC-00000013", name: "Bob card", kind: "Credit card", detail_label: "Expires", detail: "11/2029", limit: "5,000.00", balance: "42.50", is_card: true }),
+    row({ id: "13", account_ref: "ACC-00000013", name: "Bob card", kind: "Credit card", detail_label: "Expires", detail: "11/2029", limit: "5,000.00", balance: "42.50", is_card: true, product: "", terms: "", version_id: "", can_move: false }),
   ],
 };
 
@@ -106,6 +153,73 @@ test("opening a credit card: its limit, then the notice", async () => {
     path: "/accounts/api/accounts",
     body: { kind: "credit_card", name: "Bob", credit_limit: "2,000.00", owner: "bob" },
   });
+});
+
+test("opening a deposit: a product, its terms, and the opening deposit", async () => {
+  const calls = show("/accounts?new=deposit", (c) =>
+    c.method === "POST"
+      ? Response.json({ message: "Account ACC-00000015 on Premier Checking v2 opened.", id: "15" })
+      : undefined,
+  );
+  await screen.findAllByText("ACC-00000012");
+  const select = screen.getByLabelText("Product") as HTMLSelectElement;
+  expect([...select.querySelectorAll("optgroup")].map((g) => g.label)).toEqual(["Checking", "Savings"]);
+  expect(screen.getByLabelText(/Opening deposit/).hasAttribute("required")).toBe(false);
+  fireEvent.change(select, { target: { value: "3" } });
+  expect(screen.getByTestId("product-terms").textContent).toBe(
+    "Premier Checking v2: 1.00% APY · no monthly fee · opens with 100.00.",
+  );
+  expect(screen.getByText("at least 100.00")).toBeTruthy();
+  expect(screen.getByLabelText(/Opening deposit/).hasAttribute("required")).toBe(true);
+  fireEvent.change(screen.getByLabelText("Holder name"), { target: { value: "Bob" } });
+  fireEvent.change(screen.getByLabelText(/Opening deposit/), { target: { value: "250" } });
+  fireEvent.change(screen.getByLabelText(/^From/), { target: { value: "EXT-00000003" } });
+  expect(screen.getByTestId("product-terms").textContent).toMatch(/pending funding until the money arrives/);
+  fireEvent.change(screen.getByLabelText(/Owner/), { target: { value: "bob" } });
+  fireEvent.click(screen.getByRole("button", { name: "Open account" }));
+  expect(await screen.findByText("Account ACC-00000015 on Premier Checking v2 opened.")).toBeTruthy();
+  expect(calls.find((c) => c.method === "POST")).toMatchObject({
+    path: "/accounts/api/accounts",
+    body: {
+      kind: "deposit",
+      name: "Bob",
+      product_id: "3",
+      opening_source: "EXT-00000003",
+      opening_amount: "250",
+      owner: "bob",
+    },
+  });
+});
+
+test("a deposit's product, and moving it to other terms of the same kind", async () => {
+  const calls = show("/accounts", (c) =>
+    c.method === "POST" ? Response.json({ message: "Account ACC-00000012 is now on Premier Checking v2.", id: "12" }) : undefined,
+  );
+  const deposit = (await screen.findByText("ACC-00000012", { selector: "a code" })).closest("tr")!;
+  expect(within(deposit).getByText("Basic Checking v1").getAttribute("title")).toBe("0.00% APY · no monthly fee");
+  const terms = within(deposit).getByLabelText(/Terms/) as HTMLSelectElement;
+  // Not the version it's on, and no savings.
+  expect([...terms.options].map((o) => o.textContent)).toEqual(["Choose…", "Premier Checking v2 (1.00%)"]);
+  fireEvent.change(terms, { target: { value: "7" } });
+  fireEvent.click(within(deposit).getByRole("button", { name: "Move" }));
+  expect(await screen.findByText("Account ACC-00000012 is now on Premier Checking v2.")).toBeTruthy();
+  expect(calls.find((c) => c.method === "POST")).toMatchObject({
+    path: "/accounts/api/accounts/12/product",
+    body: { version_id: "7" },
+  });
+  const card = screen.getByText("ACC-00000013", { selector: "a code" }).closest("tr")!;
+  expect(within(card).queryByText("Move to…")).toBeNull();
+  expect(within(card).getByText("5,000.00")).toBeTruthy();
+});
+
+test("a deposit waiting for its opening deposit", async () => {
+  show("/accounts?status=pending_funding", (c) =>
+    c.path.startsWith("/accounts/api/accounts")
+      ? Response.json({ ...accounts, filter: "pending_funding", rows: [row({ status: "pending_funding" })] })
+      : undefined,
+  );
+  expect((await screen.findByText("pending funding")).className).toBe("status status-pending_funding");
+  expect(screen.getByRole("link", { name: "Pending funding" }).getAttribute("aria-current")).toBe("page");
 });
 
 test("a cash deposit: what's posted, and a refusal says why", async () => {
