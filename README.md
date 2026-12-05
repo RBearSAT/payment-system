@@ -1232,7 +1232,7 @@ directory were closed (they had no address); both keep their history.
 
 ```bash
 cargo test --workspace         # unit tests (CI runs these, plus fmt and clippy)
-python tests/regression.py     # end-to-end: about 1,330 checks, a few minutes (CI runs it too)
+python tests/regression.py     # end-to-end: about 1,540 checks, a few minutes (CI runs it too)
 python tests/regression.py --only billers,web   # some areas, with what they need first
 python tests/regression.py --today 2027-03-13 --only payment-dates   # as if today were that day
 python tests/check_image_pins.py                # every third-party image pinned, the same everywhere
@@ -1257,12 +1257,22 @@ roles, the audit log, the pages' APIs, Identity, token and key rotation, migrati
 database, and that full numbers appear in none of the database, the HTTP responses or the
 logs, only in the transaction files.
 
+**Layout.** `tests/regression.py` only runs the `tests/regression/` package:
+`harness.py` (the shared state and helpers: HTTP, the stack, `boot()`), `areas/` (one
+module per area, with the helpers only it uses), and `__main__.py` (`STEPS`, the areas in
+order with what each needs, and `main()`). What a function reassigns, such as `SESSION`
+or `WORK`, lives in `harness` and is reached from an area as `H.SESSION`, so every module
+sees the current value. A check that looks for a log line uses `wait_log()`, which waits
+for it, since a service writes a line a moment after what it reports.
+
 **Running some areas.** `--only` takes area names (`owners`, `fx`, `settlement`, `book`,
 `billers`, `correspondent`, `recovery`, `stuck-batches`, `idempotency`, `migration`,
-`settlement-api`, `ledger`, `deposit-close`, `payment-dates`, `cancel-change`, `access`, `tls`, `database`,
-`audit`, `request-ids`, `web`, `web-fx`, `bank`, `api`, `identity`, `leak`, `tokens`,
-`rotation`; `--help` lists them). Each area runs with the areas it needs first, and passes
-on its own. A PR runs everything. A new area goes in `STEPS`, naming what it needs.
+`settlement-api`, `ledger`, `deposit-close`, `products`, `funding`, `payment-dates`,
+`cancel-change`, `access`, `tls`, `database`, `audit`, `request-ids`, `web`, `web-fx`,
+`bank`, `api`, `identity`, `leak`, `tokens`, `rotation`, `fingerprint-recovery`; `--help`
+lists them). Each area runs with the areas it needs first, and passes on its own. A PR
+runs everything. A new area gets a module in `tests/regression/areas/` and an entry in
+`STEPS`, naming what it needs.
 
 It prints each check and exits non-zero if any fail. `--keep` keeps the logs, keys and
 outbox files; `--no-build` skips the build. `--today YYYY-MM-DD` runs as if the Bank's
@@ -1305,7 +1315,7 @@ dates and windows follow it; session, quote and card-expiry clocks don't. Postgr
 | Change sign-in, sessions or users | `services/identity/src/` (`sessions.rs`, `web.rs`, `api.rs`, `users.rs`); its schema: `services/identity/migrations/` |
 | Change the identity token | `crates/common/src/identity_token.rs` |
 | Change Kubernetes settings | `k8s/` |
-| Add an end-to-end check | `tests/regression.py` (one function per area; `check(name, condition)`) |
+| Add an end-to-end check | `tests/regression/areas/<area>.py` (one module per area; `check(name, condition)`); a new area also goes in `STEPS` in `tests/regression/__main__.py` |
 
 ## Endpoints
 
