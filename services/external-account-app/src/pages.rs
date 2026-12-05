@@ -258,6 +258,7 @@ pub(crate) fn refusal(account: &Account, next: AccountStatus) -> Notice {
                 AccountStatus::Frozen => "frozen",
                 AccountStatus::Closed => "closed",
                 AccountStatus::PendingFunding => "made pending",
+                AccountStatus::Dormant => "made dormant",
             }
         )
     })

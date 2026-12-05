@@ -23,6 +23,10 @@ balance: string,
  */
 available: string, is_card: boolean, currency: string, status: string, opened: string, owner: string, can_freeze: boolean, can_unfreeze: boolean, can_close: boolean, 
 /**
+ * A dormant deposit: its owner (or an admin) may wake it.
+ */
+can_reactivate: boolean, 
+/**
  * A deposit's product and version, "Basic Checking v1"; else "".
  */
 product: string, 

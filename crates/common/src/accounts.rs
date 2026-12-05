@@ -105,26 +105,39 @@ string_enum!(AccountFamily, "account family");
 ///
 /// ```text
 /// pending_funding ──(its opening deposit arrives)──→ active ⇄ frozen
-///        └───────────────────────────────────────────┴──────┴──→ closed   (final)
+///                    (idle 12 months) dormant ⇄ ─┘      │
+///        └──────────────────────────────┴────────────┴──────┴──→ closed   (final)
 /// ```
 ///
 /// A frozen account is temporarily blocked; a closed one is permanently retired. A new
 /// deposit whose product asks for an opening deposit is **pending funding** until it has
 /// it: it can receive money, but not pay any out. Nobody makes it active by hand: it
 /// becomes active when its balance reaches its product's minimum (see `products`).
+///
+/// A deposit nobody has used for [`DORMANT_AFTER_MONTHS`] becomes **dormant** (the
+/// Broker does it, as it closes the days): like pending funding, it can receive money,
+/// and earns interest, but pays none out until its owner (or an admin) **reactivates**
+/// it, a step of its own rather than a status change ([`AccountStatus::can_become`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AccountStatus {
     PendingFunding,
     Active,
+    /// A deposit idle for [`DORMANT_AFTER_MONTHS`] (only the Broker makes one dormant).
+    Dormant,
     Frozen,
     Closed,
 }
 
+/// How long a deposit may go unused before it's dormant: nothing the customer started
+/// (a payment, a transfer, money in, a cash deposit), only the Bank's interest and fees.
+pub const DORMANT_AFTER_MONTHS: u32 = 12;
+
 impl AccountStatus {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::PendingFunding,
         Self::Active,
+        Self::Dormant,
         Self::Frozen,
         Self::Closed,
     ];
@@ -133,13 +146,15 @@ impl AccountStatus {
         match self {
             Self::PendingFunding => "pending_funding",
             Self::Active => "active",
+            Self::Dormant => "dormant",
             Self::Frozen => "frozen",
             Self::Closed => "closed",
         }
     }
 
-    /// Whether someone may move an account in this state to `next`. (Pending funding
-    /// becomes active by itself, never by request.)
+    /// Whether someone (an admin) may move an account in this state to `next`. Pending
+    /// funding becomes active by itself, never by request; a dormant deposit is made
+    /// active by reactivating it, which also counts as its owner using it.
     pub fn can_become(self, next: Self) -> bool {
         use AccountStatus::*;
         matches!(
@@ -149,6 +164,8 @@ impl AccountStatus {
                 | (Active, Closed)
                 | (Frozen, Closed)
                 | (PendingFunding, Closed)
+                | (Dormant, Frozen)
+                | (Dormant, Closed)
         )
     }
 
@@ -1231,10 +1248,17 @@ mod tests {
         assert!(!Active.can_become(Active));
         assert_eq!(
             AccountStatus::allowed_from(Closed),
-            vec![PendingFunding, Active, Frozen]
+            vec![PendingFunding, Active, Dormant, Frozen]
         );
         assert_eq!(AccountStatus::allowed_from(Active), vec![Frozen]);
-        assert!(AccountStatus::allowed_from(Frozen) == vec![Active]);
+        assert!(AccountStatus::allowed_from(Frozen) == vec![Active, Dormant]);
+        // Only the Broker makes a deposit dormant, and reactivating is its own step: an
+        // admin may still freeze or close one.
+        assert!(!Active.can_become(Dormant));
+        assert!(!Dormant.can_become(Active));
+        assert!(Dormant.can_become(Frozen) && Dormant.can_become(Closed));
+        assert!(AccountStatus::allowed_from(Dormant).is_empty());
+        assert_eq!("dormant".parse::<AccountStatus>(), Ok(Dormant));
         // Pending funding becomes active by itself, never by request, and nothing goes back.
         assert!(!PendingFunding.can_become(Active));
         assert!(!PendingFunding.can_become(Frozen));

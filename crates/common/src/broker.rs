@@ -405,6 +405,16 @@ impl BrokerClient {
         .await
     }
 
+    /// Reactivate a dormant deposit (its owner, or an admin; the Broker checks).
+    pub async fn reactivate_account(&self, id: i64) -> Result<Account, BrokerError> {
+        self.send(
+            self.http
+                .post(self.url(&format!("/v1/bank-accounts/{id}/reactivate")))
+                .json(&serde_json::json!({})),
+        )
+        .await
+    }
+
     /// Give an account to someone else (admins only; the Broker checks).
     pub async fn change_account_owner(
         &self,

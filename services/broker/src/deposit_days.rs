@@ -72,14 +72,19 @@ fn broker_actor() -> Actor {
     Actor::service(Caller::Settlement, CLOSED_BY_BROKER)
 }
 
-/// Close the days waiting, every `every`, forever.
+/// Close the days waiting, then make idle deposits dormant, every `every`, forever.
 pub async fn run(s: AppState, every: Duration) {
     let mut ticks = tokio::time::interval(every);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         ticks.tick().await;
-        if let Err(e) = close_waiting(&s, &broker_actor(), common::dates::today()).await {
+        let today = common::dates::today();
+        if let Err(e) = close_waiting(&s, &broker_actor(), today).await {
             tracing::warn!("couldn't close the days waiting: {e}");
+        }
+        // Then the deposits nobody has used for a year (dormancy.rs).
+        if let Err(e) = crate::dormancy::sweep(&s, &broker_actor(), today).await {
+            tracing::warn!("couldn't look for dormant deposits: {e}");
         }
     }
 }

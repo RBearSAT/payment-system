@@ -6,6 +6,7 @@
 //! | GET    | `/accounts?status=`       | The accounts ([`BankAccounts`]), as the page shows them |
 //! | POST   | `/accounts`               | Open one (`{kind, name, account_type, credit_limit, owner}`) → `Done` |
 //! | POST   | `/accounts/{id}/status`   | `{status}`: freeze / unfreeze / close (admins)     |
+//! | POST   | `/accounts/{id}/reactivate` | Wake a dormant deposit (its owner, or admins)    |
 //! | POST   | `/accounts/{id}/owner`    | `{owner}`: give it to someone else (admins)        |
 //! | POST   | `/accounts/{id}/deposit`  | `{amount, text}`: a cash deposit (admins)          |
 //! | POST   | `/accounts/{id}/charge`   | `{amount, text}`: a card charge (admins)           |
@@ -42,6 +43,7 @@ pub fn routes() -> Router<AppContext> {
     Router::new()
         .route("/accounts", get(list).post(create))
         .route("/accounts/{id}/status", post(change_status))
+        .route("/accounts/{id}/reactivate", post(reactivate))
         .route("/accounts/{id}/owner", post(change_owner))
         .route("/accounts/{id}/deposit", post(deposit))
         .route("/accounts/{id}/charge", post(charge))
@@ -92,6 +94,8 @@ pub struct BankRow {
     pub can_freeze: bool,
     pub can_unfreeze: bool,
     pub can_close: bool,
+    /// A dormant deposit: its owner (or an admin) may wake it.
+    pub can_reactivate: bool,
     /// A deposit's product and version, "Basic Checking v1"; else "".
     pub product: String,
     /// That version's terms in one line; else "".
@@ -137,6 +141,7 @@ impl From<Row> for BankRow {
             can_freeze: r.can_freeze,
             can_unfreeze: r.can_unfreeze,
             can_close: r.can_close,
+            can_reactivate: r.status == AccountStatus::Dormant,
             can_move: !r.version_id.is_empty() && r.status != AccountStatus::Closed,
             product: r.product,
             terms: r.terms,
@@ -242,6 +247,23 @@ async fn change_status(
             let account = ctx.broker.get_account(AccountFamily::Bank, id).await?;
             Err(PageError::BadRequest(refusal(&account, next)).into())
         }
+        Err(e) => Err(e.into()),
+    }
+}
+
+async fn reactivate(
+    State(ctx): State<AppContext>,
+    Path(id): Path<i64>,
+) -> Result<Json<Done>, ApiError> {
+    match ctx.broker.reactivate_account(id).await {
+        Ok(a) => Ok(done(
+            &a,
+            format!(
+                "Account {} is active again: it can pay out as before.",
+                a.account_ref
+            ),
+        )),
+        Err(BrokerError::Rejected(msg)) => Err(refused(msg)),
         Err(e) => Err(e.into()),
     }
 }

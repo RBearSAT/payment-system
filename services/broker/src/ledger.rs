@@ -367,9 +367,14 @@ async fn bank_account(
             kind.label()
         )));
     }
-    // A deposit waiting for its opening deposit takes one in cash too.
+    // A deposit waiting for its opening deposit takes one in cash too, and a dormant
+    // one takes money in (it doesn't wake it: only its owner reactivating it does).
     let open = account.status == AccountStatus::Active
-        || (kind == AccountKind::Deposit && account.status == AccountStatus::PendingFunding);
+        || (kind == AccountKind::Deposit
+            && matches!(
+                account.status,
+                AccountStatus::PendingFunding | AccountStatus::Dormant
+            ));
     if !open {
         return Err(AppError::Conflict(format!(
             "{} is {}: nothing can be posted to it",

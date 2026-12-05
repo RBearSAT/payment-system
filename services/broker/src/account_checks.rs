@@ -53,7 +53,7 @@
 use std::collections::HashMap;
 
 use common::{
-    accounts::{AccountFamily, AccountKind, AccountStatus, ForeignScheme},
+    accounts::{AccountFamily, AccountKind, AccountStatus, DORMANT_AFTER_MONTHS, ForeignScheme},
     billers::PaidBy,
     instructions::{InstructionKind, Rail},
     money,
@@ -437,7 +437,10 @@ fn rail(p: &Parties<'_>, debtor: &PartyAccount, creditor: &PartyAccount) -> Resu
         // Someone at this Bank: by book, into their open deposit account. A frozen or
         // closed one reads like none, so the payer learns nothing about it.
         (_, UsBank) if creditor.at_this_bank => match &creditor.book {
-            Some(b) if b.status == AccountStatus::Active => Ok(Rail::Book),
+            // A dormant deposit still takes money in.
+            Some(b) if matches!(b.status, AccountStatus::Active | AccountStatus::Dormant) => {
+                Ok(Rail::Book)
+            }
             _ => Err(format!(
                 "{} has this Bank's routing number, but no open account here has that number",
                 p.creditor
@@ -469,7 +472,13 @@ fn problem(side: &str, account_ref: &str, account: Option<&PartyAccount>) -> Opt
                  receive money, but not pay any out yet"
             ));
         }
-        AccountStatus::PendingFunding | AccountStatus::Active => {}
+        // A dormant deposit takes money too, but pays none out until its owner reactivates it.
+        AccountStatus::Dormant if side == "from" => {
+            return Some(format!(
+                "{side} account {account_ref} is dormant (unused for {DORMANT_AFTER_MONTHS} months):                  its owner must reactivate it before it can pay anything out"
+            ));
+        }
+        AccountStatus::PendingFunding | AccountStatus::Active | AccountStatus::Dormant => {}
     }
     if let Some(why) = &a.payee_problem {
         return Some(format!("bill {account_ref} can't be paid: {why}"));

@@ -20,6 +20,7 @@ mod billers;
 mod bindings;
 mod database;
 mod deposit_days;
+mod dormancy;
 mod error;
 mod fingerprint_key;
 mod fx;
@@ -297,6 +298,7 @@ async fn main() -> anyhow::Result<()> {
         .merge(ledger::routes(state.clone()))
         .merge(products::routes(state.clone()))
         .merge(deposit_days::routes(state.clone()))
+        .merge(dormancy::routes(state.clone()))
         .merge(statements::routes(state.clone()))
         .merge(gl::routes(state.clone()))
         .merge(billers::routes(state.clone()))
