@@ -97,7 +97,9 @@ pub async fn logo() -> impl IntoResponse {
 }
 
 pub async fn logo_print() -> impl IntoResponse {
-    svg(include_str!("../../../frontend/src/assets/mnb-logo-print.svg"))
+    svg(include_str!(
+        "../../../frontend/src/assets/mnb-logo-print.svg"
+    ))
 }
 
 fn svg(body: &'static str) -> impl IntoResponse {

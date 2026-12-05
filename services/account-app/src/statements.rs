@@ -385,8 +385,7 @@ mod tests {
     }
 
     fn account(kind: AccountKind, fee_minor: i64, opened: NaiveDate) -> Account {
-        let at = Utc
-            .from_utc_datetime(&opened.and_hms_opt(17, 0, 0).unwrap());
+        let at = Utc.from_utc_datetime(&opened.and_hms_opt(17, 0, 0).unwrap());
         Account {
             id: 12,
             account_ref: "ACC-00000012".into(),
@@ -499,11 +498,21 @@ mod tests {
         let lines: Vec<_> = v
             .lines
             .iter()
-            .map(|l| (l.date.as_str(), l.amount.as_str(), l.is_credit, l.balance.as_str()))
+            .map(|l| {
+                (
+                    l.date.as_str(),
+                    l.amount.as_str(),
+                    l.is_credit,
+                    l.balance.as_str(),
+                )
+            })
             .collect();
         assert_eq!(
             lines,
-            [("Nov 03", "5.00", true, "15.00"), ("Nov 09", "-2.50", false, "12.50")]
+            [
+                ("Nov 03", "5.00", true, "15.00"),
+                ("Nov 09", "-2.50", false, "12.50")
+            ]
         );
     }
 
@@ -525,7 +534,10 @@ mod tests {
         // Not final yet: what will happen, and no interest closed yet.
         let s = statement(account(AccountKind::Deposit, 500, day(10, 2)), false);
         let v = MonthView::new(s, day(11, 20));
-        assert_eq!(v.status, "Month to date, through November 20, 2026: not final");
+        assert_eq!(
+            v.status,
+            "Month to date, through November 20, 2026: not final"
+        );
         assert_eq!(
             v.notes,
             [
@@ -568,7 +580,10 @@ mod tests {
             .iter()
             .map(|l| (l.amount.as_str(), l.is_credit, l.balance.as_str()))
             .collect();
-        assert_eq!(lines, [("40.00", false, "50.00"), ("-20.00", true, "30.00")]);
+        assert_eq!(
+            lines,
+            [("40.00", false, "50.00"), ("-20.00", true, "30.00")]
+        );
     }
 
     #[test]
