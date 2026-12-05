@@ -468,8 +468,22 @@ fingerprint keeps them from ever being issued twice.
   nothing on its way. A checking product's **overdraft** limit counts toward what the
   deposit may spend. A savings product's **withdrawal limit** caps the payments out
   dated in one calendar month: a payment over it is refused (409) when it's made or
-  re-dated, and fails if it's still over the limit when it's sent. APY and the monthly
-  fee are stored and shown; nothing calculates them yet.
+  re-dated, and fails if it's still over the limit when it's sent.
+- **Interest and monthly fees** (`crates/common/src/deposit_days.rs`,
+  `services/broker/src/deposit_days.rs`). The Broker closes each US Eastern day once it's
+  over, by itself (every `DAY_CLOSE_SECONDS`, 300), and catches up on days it missed
+  while down. Each deposit's balance at the end of the day earns balance × r / 365, where
+  r = 12 × ((1 + APY)^(1/12) − 1) compounds monthly to the product's APY. It's kept to
+  1/10^8 of a cent, in Postgres's exact NUMERIC. A balance of zero or less earns nothing.
+  On a month's last day the month's interest is paid, rounded to the cent, from
+  `GL:interest-expense`. The monthly fee is charged to `GL:fee-income` unless the balance
+  stayed at or above the product's waiver every day; a deposit opened that month pays
+  none. A fee may take a deposit below zero: the overdraft limit is for the customer's
+  spending, not the Bank's charges. Both are dated at the end of the month's last day. A
+  day closes once (`deposit_days`, insert-only), with a lock so two Brokers can't both
+  close it. The first close after the deploy covers only yesterday: no history is made
+  up. A deposit closed mid-month isn't paid that month's interest (it had to be emptied
+  to close).
 - Rules live in `crates/common/src/accounts.rs` and `account_rules.rs`; the tables are
   created by the migrations in `services/broker/migrations/`.
 
@@ -488,6 +502,10 @@ curl $CA -X POST $B/v1/deposit-products/3/versions -H "$APP" -H "$WHO" -H 'conte
   -d '{"terms": {"apy_bps": 450, "min_opening_minor": 10000, "monthly_withdrawal_limit": 6}}'
 curl $CA -X PATCH $B/v1/deposit-products/3 -H "$APP" -H "$WHO" -H 'content-type: application/json' -d '{"status": "retired"}'
 curl $CA -X PUT $B/v1/bank-accounts/1/product -H "$APP" -H "$WHO" -H 'content-type: application/json' -d '{"version_id": 4}'
+# Closed days, interest and fees (the list and closing now: admins)
+curl $CA -H "$APP" -H "$WHO" "$B/v1/deposit-days?limit=31"
+curl $CA -X POST $B/v1/deposit-days/close -H "$APP" -H "$WHO"     # {"closed": [...]}: the days waiting, now
+curl $CA -H "$APP" -H "$WHO" $B/v1/bank-accounts/1/interest       # earned, not yet paid
 # External
 curl $CA -X POST $B/v1/external-accounts -H "$APP" -H "$WHO" -H 'content-type: application/json' -d '{"name": "Acme",
   "details": {"kind": "us_bank", "routing_number": "021000021", "account_number": "123456789", "account_type": "checking"}}'
@@ -1269,7 +1287,7 @@ for it, since a service writes a line a moment after what it reports.
 `billers`, `correspondent`, `recovery`, `stuck-batches`, `idempotency`, `migration`,
 `settlement-api`, `ledger`, `deposit-close`, `products`, `funding`, `payment-dates`,
 `cancel-change`, `access`, `tls`, `database`, `audit`, `request-ids`, `web`, `web-fx`,
-`bank`, `api`, `identity`, `leak`, `tokens`, `rotation`, `fingerprint-recovery`; `--help`
+`bank`, `api`, `identity`, `interest`, `leak`, `tokens`, `rotation`, `fingerprint-recovery`; `--help`
 lists them). Each area runs with the areas it needs first, and passes on its own. A PR
 runs everything. A new area gets a module in `tests/regression/areas/`, an entry in
 `STEPS` naming what it needs, and a place in one of the `SHARDS` (a run refuses to start
@@ -1351,6 +1369,9 @@ instruction call also needs the person's identity token.
 | POST | `/v1/bank-accounts/{id}/deposits` | app | `{"amount_minor", "memo"}`: a cash deposit; admins only |
 | POST | `/v1/bank-accounts/{id}/charges` | app | `{"amount_minor", "merchant"}`: a card purchase, up to its limit; admins only |
 | GET | `/v1/bank-accounts/{id}/ledger` | app | Its statement, newest first, each line with the balance after (`?limit=`) |
+| GET | `/v1/bank-accounts/{id}/interest` | app | A deposit's interest earned and not yet paid, with the days it covers |
+| GET | `/v1/deposit-days` | app | The closed days, newest first, with month ends' interest and fees (admins; `?limit=`, 1-366) |
+| POST | `/v1/deposit-days/close` | app | Close the days waiting now, rather than at the next look (admins) |
 | GET | `/v1/billers?q=` | app | Up to 20 active billers whose name contains `q`; `?mine=true` the asker's private ones; admins: `?review=true`, or no `q` for the whole directory (`?status=`) |
 | GET | `/v1/billers/{id}` | app | One biller; bank details, `added_by` and `duplicate_of` for admins only |
 | POST | `/v1/billers` | app | `{"name", "category", "address"}`, plus `"bank"` (admins); 201, or 409 if it's listed |

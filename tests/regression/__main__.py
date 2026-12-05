@@ -20,6 +20,7 @@ from .areas.funding import deposit_funding_tests
 from .areas.fx import fx_tests
 from .areas.idempotency import idempotency_tests
 from .areas.identity import identity_tests
+from .areas.interest import interest_tests
 from .areas.leak import leak_tests
 from .areas.ledger import ledger_tests
 from .areas.migration import migration_tests, past_migration_tests
@@ -67,6 +68,8 @@ STEPS = [
     ("bank", lambda c: bank_tests(), ()),
     ("api", lambda c: api_tests(), ()),
     ("identity", lambda c: identity_tests(), ()),
+    # Late: it moves the Broker's today on for a while, posting what's due by then.
+    ("interest", lambda c: interest_tests(c["R"]), ()),
     ("leak", lambda c: leak_tests(c["outbox"]), ("settlement", "migration")),
     ("tokens", lambda c: token_overlap_tests(), ()),
     # Last: afterwards the other Settlement apps, which hold only the old key, can't open
@@ -81,8 +84,8 @@ STEPS = [
 # shard's areas take about 60s on CI (`time:` at the end of a run shows them).
 SHARDS = [
     ("audit", "identity", "tls", "access", "database", "deposit-close", "idempotency"),
-    ("owners", "settlement", "book", "billers", "migration", "products", "funding", "tokens", "rotation",
-     "fingerprint-recovery"),
+    ("owners", "settlement", "book", "billers", "migration", "products", "funding", "interest", "tokens",
+     "rotation", "fingerprint-recovery"),
     ("fx", "correspondent", "recovery", "stuck-batches", "settlement-api", "ledger", "payment-dates",
      "cancel-change", "request-ids", "web", "web-fx", "bank", "api"),
 ]

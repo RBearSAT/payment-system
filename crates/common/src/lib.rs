@@ -55,6 +55,7 @@ pub mod billers;
 pub mod broker;
 pub mod correspondent;
 pub mod dates;
+pub mod deposit_days;
 pub mod fx;
 pub mod html;
 pub mod identity_token;

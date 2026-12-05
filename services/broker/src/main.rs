@@ -19,6 +19,7 @@ mod auth;
 mod billers;
 mod bindings;
 mod database;
+mod deposit_days;
 mod error;
 mod fingerprint_key;
 mod fx;
@@ -264,6 +265,22 @@ async fn main() -> anyhow::Result<()> {
         Duration::from_secs(book_every),
     ));
 
+    // Each day that's over is closed: deposit interest and monthly fees (deposit_days.rs).
+    let close_every: u64 = match env::var("DAY_CLOSE_SECONDS") {
+        Ok(v) if !v.trim().is_empty() => {
+            v.trim()
+                .parse()
+                .ok()
+                .filter(|n| (1..=3600).contains(n))
+                .ok_or_else(|| anyhow::anyhow!("DAY_CLOSE_SECONDS must be 1-3600"))?
+        }
+        _ => deposit_days::DEFAULT_CLOSE_SECONDS,
+    };
+    tokio::spawn(deposit_days::run(
+        state.clone(),
+        Duration::from_secs(close_every),
+    ));
+
     let router = Router::new()
         .route("/health", get(|| async { "ok" }))
         .route("/health/db", get(health_db))
@@ -277,6 +294,7 @@ async fn main() -> anyhow::Result<()> {
         .merge(accounts::routes(state.clone()))
         .merge(ledger::routes(state.clone()))
         .merge(products::routes(state.clone()))
+        .merge(deposit_days::routes(state.clone()))
         .merge(billers::routes(state.clone()))
         .merge(summary::routes(state.clone()))
         .merge(audit::routes(state.clone()))
