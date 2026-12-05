@@ -458,6 +458,19 @@ fingerprint keeps them from ever being issued twice.
   overdrawn), or while an instruction from or into it is pending or awaiting the bank,
   closing is refused with 409 saying what's left. The check holds the deposit's ledger
   lock to the commit, so no instruction slips in as it closes.
+- **Dormant deposits** (`services/broker/src/dormancy.rs`). A deposit nobody has used
+  for 12 months becomes `dormant` (`DORMANT_AFTER_MONTHS`). The Broker checks after it
+  closes the days, so every `DAY_CLOSE_SECONDS` and at start. Using it means money in or
+  out by anything but the Bank's own interest and fees, a payment made from it (even one
+  cancelled since), opening it, or reactivating it (`deposit_last_used` in the
+  migration). A dormant deposit still takes money in and earns interest (and pays its
+  fee), but payments out of it are refused, and money in doesn't wake it. Its **owner**
+  (or an admin) **reactivates** it with `POST /v1/bank-accounts/{id}/reactivate`, or the
+  **Reactivate** button in Account Management. The 12 months then start again from that
+  day. It's a step of its own, not a status change: `PATCH {"status": "active"}` is
+  refused. An admin may still freeze or close a dormant deposit. Credit cards never go
+  dormant. Both steps are in the audit log (`account.dormant` by `broker`,
+  `account.reactivated`).
 - **Deposit products** (`crates/common/src/products.rs`, `services/broker/src/products.rs`):
   every deposit is on one version of a product. A version holds the terms: APY, monthly
   fee and the balance that waives it, minimum opening deposit, overdraft limit (checking
@@ -875,6 +888,7 @@ numbers. The Broker's role may add and read rows but never change or delete them
 | Logged | When |
 |---|---|
 | `account.open`, `account.status`, `account.owner` | an account is opened, frozen, unfrozen, closed or given to someone else |
+| `account.dormant`, `account.reactivated` | a deposit unused for 12 months goes dormant (by `broker`); its owner or an admin wakes it |
 | `instruction.create`, `instruction.status` | an instruction is created, cancelled, completed or failed (the Broker's own, as it's sent, by `broker`) |
 | `instruction.rate` | a payment abroad's rate is fixed as it's sent (with the estimate it replaced) |
 | `instruction.change` | a pending one's amount or payment date is changed (old → new) |
@@ -1412,6 +1426,7 @@ instruction call also needs the person's identity token.
 | POST | `/v1/{family}` | app | Open an account (`bank-accounts`, `external-accounts`, `billing-accounts`); 201, or 409 if it's already open |
 | GET | `/v1/{family}`, `/v1/{family}/{id}` | app | That family, newest first (`?status=`, `?limit=`); one (ids are per family) |
 | PATCH | `/v1/{family}/{id}` | app | `{"status": "active" \| "frozen" \| "closed"}`; admins only |
+| POST | `/v1/bank-accounts/{id}/reactivate` | app | Wake a dormant deposit: its owner or an admin; 409 if it isn't dormant |
 | PUT | `/v1/{family}/{id}/owner` | app | `{"owner": "alice"}`; admins only; 409 if they already have it open, or while someone else has a payment pending on it |
 | GET | `/v1/accounts` | app | Every family, newest first (`?family=bank,external`, `?status=`, `?limit=`) |
 | POST | `/v1/bank-accounts/{id}/deposits` | app | `{"amount_minor", "memo"}`: a cash deposit; admins only |

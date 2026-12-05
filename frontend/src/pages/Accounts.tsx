@@ -18,6 +18,7 @@ const STATUSES = [
   { label: "All", status: "" },
   { label: "Pending funding", status: "pending_funding" },
   { label: "Active", status: "active" },
+  { label: "Dormant", status: "dormant" },
   { label: "Frozen", status: "frozen" },
   { label: "Closed", status: "closed" },
 ];
@@ -399,8 +400,18 @@ function AccountRow({ a, admin, products, say }: { a: BankRow; admin: boolean; p
           <span className={`status status-${a.status}`}>{a.status.replace("_", " ")}</span>
         </td>
         <td className="row-actions">
-          {(a.can_freeze || a.can_unfreeze || a.can_close) && (
+          {(a.can_reactivate || a.can_freeze || a.can_unfreeze || a.can_close) && (
             <div>
+              {a.can_reactivate && (
+                <button
+                  className="small"
+                  disabled={write.isPending}
+                  onClick={() => write.mutate({ path: "reactivate", body: {} })}
+                  title="Unused for 12 months: it can receive money, but pays nothing out until it's reactivated"
+                >
+                  Reactivate
+                </button>
+              )}
               {a.can_freeze && (
                 <button className="small secondary" disabled={write.isPending} onClick={() => status("frozen")}>
                   Freeze

@@ -1,4 +1,4 @@
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, expect, test, vi } from "vitest";
@@ -120,4 +120,20 @@ test("an account that isn't there: the error, and the way back", async () => {
   expect(await screen.findByText("No such account.")).toBeTruthy();
   expect(screen.getByRole("heading", { name: /^Not found/ })).toBeTruthy();
   expect(screen.getAllByRole("link", { name: /Accounts/ }).length).toBeGreaterThan(0);
+});
+
+test("a dormant deposit says so, and its owner can reactivate it", async () => {
+  const dormant = { ...statement, account: { ...statement.account, status: "dormant" } };
+  const fetchMock = show("/accounts/accounts/12", (p) =>
+    p === "/accounts/api/accounts/12/reactivate" ? Response.json({ message: "ok", id: "12" }) : Response.json(dormant),
+  );
+  const card = await screen.findByRole("region", { name: "Dormant" });
+  expect(card.textContent).toContain("nobody has used it for 12 months");
+  fireEvent.click(screen.getByRole("button", { name: "Reactivate it" }));
+  await waitFor(() =>
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/accounts/api/accounts/12/reactivate",
+      expect.objectContaining({ method: "POST" }),
+    ),
+  );
 });

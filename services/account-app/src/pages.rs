@@ -58,6 +58,7 @@ async fn summary_json(State(ctx): State<AppContext>) -> Result<axum::Json<HomeSu
         lines: vec![
             line("Pending funding", AccountStatus::PendingFunding),
             line("Active", AccountStatus::Active),
+            line("Dormant", AccountStatus::Dormant),
             line("Frozen", AccountStatus::Frozen),
         ],
     }))
@@ -297,6 +298,7 @@ pub(crate) fn refusal(account: &Account, next: AccountStatus) -> String {
                 AccountStatus::Frozen => "frozen",
                 AccountStatus::Closed => "closed",
                 AccountStatus::PendingFunding => "made pending",
+                AccountStatus::Dormant => "made dormant",
             }
         )
     }

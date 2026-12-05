@@ -1,6 +1,6 @@
 // An account's statement (/accounts/accounts/:id): its balance and latest lines, from
 // /accounts/api/accounts/:id. The same page as services/account-app/templates/statement.html.
-import { useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useParams } from "react-router";
 import { api } from "../api/client";
 import type { AppHeader } from "../api/generated/AppHeader";
@@ -64,6 +64,8 @@ function Body({
           On <strong>{a.product}</strong>: {a.terms}
         </p>
       )}
+
+      {a.status === "dormant" && <Dormant base={app.base} id={id} />}
 
       <section className="card">
         <p>
@@ -138,6 +140,27 @@ function MonthlyStatements({ base, id }: { base: string; id: string }) {
           </li>
         ))}
       </ul>
+    </section>
+  );
+}
+
+/** A dormant deposit: what that means, and the way to wake it (its owner, or an admin). */
+function Dormant({ base, id }: { base: string; id: string }) {
+  const queries = useQueryClient();
+  const wake = useMutation({
+    mutationFn: () => api.post<{ message: string }>(`${base}/api/accounts/${encodeURIComponent(id)}/reactivate`, {}),
+    onSuccess: () => queries.invalidateQueries(),
+  });
+  return (
+    <section className="card notice-card" aria-label="Dormant">
+      <p>
+        <strong>This account is dormant:</strong> nobody has used it for 12 months. It still receives money
+        and earns interest, but pays nothing out until it's reactivated.
+      </p>
+      {wake.error ? <p className="error">{wake.error.message}</p> : null}
+      <button type="button" disabled={wake.isPending} onClick={() => wake.mutate()}>
+        Reactivate it
+      </button>
     </section>
   );
 }

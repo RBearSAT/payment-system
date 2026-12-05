@@ -39,6 +39,7 @@ const row = (over: Partial<BankRow>): BankRow => ({
   can_freeze: true,
   can_unfreeze: false,
   can_close: true,
+  can_reactivate: false,
   product: "Basic Checking v1",
   terms: "0.00% APY · no monthly fee",
   version_id: "1",
@@ -210,6 +211,22 @@ test("a deposit's product, and moving it to other terms of the same kind", async
   const card = screen.getByText("ACC-00000013", { selector: "a code" }).closest("tr")!;
   expect(within(card).queryByText("Move to…")).toBeNull();
   expect(within(card).getByText("5,000.00")).toBeTruthy();
+});
+
+test("a dormant deposit: the filter, its status, and reactivating it", async () => {
+  const dormant = row({ status: "dormant", can_reactivate: true, can_freeze: true, can_unfreeze: false });
+  const calls = show("/accounts?status=dormant", (c) =>
+    c.method === "POST"
+      ? Response.json({ message: "Account ACC-00000012 is active again: it can pay out as before.", id: "12" })
+      : c.path.startsWith("/accounts/api/accounts")
+        ? Response.json({ ...accounts, filter: "dormant", rows: [dormant] })
+        : undefined,
+  );
+  expect((await screen.findByText("dormant")).className).toBe("status status-dormant");
+  expect(screen.getByRole("link", { name: "Dormant" }).getAttribute("aria-current")).toBe("page");
+  fireEvent.click(screen.getByRole("button", { name: "Reactivate" }));
+  expect(await screen.findByText("Account ACC-00000012 is active again: it can pay out as before.")).toBeTruthy();
+  expect(calls.find((c) => c.method === "POST")).toMatchObject({ path: "/accounts/api/accounts/12/reactivate", body: {} });
 });
 
 test("a deposit waiting for its opening deposit", async () => {

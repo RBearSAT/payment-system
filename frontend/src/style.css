@@ -191,6 +191,7 @@ tbody tr:last-child td { border-bottom: 0; }
 .status-frozen { color: var(--accent); }
 .status-closed { color: var(--muted); }
 .status-pending_funding { color: var(--pending); }
+.status-dormant { color: var(--pending); font-style: italic; }
 .terms { font-size: 0.85em; }
 
 /* "Close…" opens an inline confirmation next to it; the real button is inside.

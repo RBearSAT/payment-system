@@ -854,8 +854,15 @@ async fn change_status(
     if family == AccountFamily::Bank && next == AccountStatus::Closed {
         require_empty_to_close(&mut tx, id).await?;
     }
+    // A dormant deposit frozen or closed is no longer dormant (only the Bank's own have
+    // the column; `next` is never dormant: only the Broker makes a deposit so).
+    let undormant = if family == AccountFamily::Bank {
+        ", dormant_since = NULL"
+    } else {
+        ""
+    };
     let updated: Option<String> = sqlx::query_scalar(AssertSqlSafe(format!(
-        "UPDATE {table} SET status = $1, updated_at = now()
+        "UPDATE {table} SET status = $1{undormant}, updated_at = now()
          WHERE id = $2 AND status = ANY($3)
          RETURNING account_ref"
     )))
