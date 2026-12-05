@@ -447,14 +447,33 @@ fingerprint keeps them from ever being issued twice.
   overdrawn), or while an instruction from or into it is pending or awaiting the bank,
   closing is refused with 409 saying what's left. The check holds the deposit's ledger
   lock to the commit, so no instruction slips in as it closes.
+- **Deposit products** (`crates/common/src/products.rs`, `services/broker/src/products.rs`):
+  every deposit is on one version of a product. A version holds the terms: APY, monthly
+  fee and the balance that waives it, minimum opening deposit, overdraft limit (checking
+  only) and monthly withdrawal limit (savings only). A version is never changed: new
+  terms are a new version, which new deposits get. Deposits already open keep theirs
+  until an admin moves them (`PUT /v1/bank-accounts/{id}/product`). Admins add, re-term,
+  retire and re-offer products; everyone sees the active ones. A deposit opened with just
+  an `account_type` goes on the oldest active product of that type. The migration put
+  existing deposits on Basic Checking and Basic Savings v1, which have neutral terms.
+  The terms are stored and shown; they aren't applied yet.
 - Rules live in `crates/common/src/accounts.rs` and `account_rules.rs`; the tables are
   created by the migrations in `services/broker/migrations/`.
 
 ```bash
 # The Bank's own: a deposit, or a credit card (the Broker issues the number)
 curl $CA -X POST $B/v1/bank-accounts -H "$APP" -H "$WHO" -H 'content-type: application/json' \
-  -d '{"name": "Jane Doe", "details": {"kind": "deposit", "account_type": "checking"}}'
+  -d '{"name": "Jane Doe", "details": {"kind": "deposit", "product_id": 1}}'
+#   {"kind": "deposit", "account_type": "checking"}   (that type's oldest active product)
 #   {"kind": "credit_card", "credit_limit_minor": 500000}
+# Deposit products (adding, re-terming, retiring and moving: admins)
+curl $CA -H "$APP" -H "$WHO" $B/v1/deposit-products
+curl $CA -X POST $B/v1/deposit-products -H "$APP" -H "$WHO" -H 'content-type: application/json' \
+  -d '{"name": "High-Yield Savings", "kind": "savings", "terms": {"apy_bps": 425, "min_opening_minor": 10000, "monthly_withdrawal_limit": 6}}'
+curl $CA -X POST $B/v1/deposit-products/3/versions -H "$APP" -H "$WHO" -H 'content-type: application/json' \
+  -d '{"terms": {"apy_bps": 450, "min_opening_minor": 10000, "monthly_withdrawal_limit": 6}}'
+curl $CA -X PATCH $B/v1/deposit-products/3 -H "$APP" -H "$WHO" -H 'content-type: application/json' -d '{"status": "retired"}'
+curl $CA -X PUT $B/v1/bank-accounts/1/product -H "$APP" -H "$WHO" -H 'content-type: application/json' -d '{"version_id": 4}'
 # External
 curl $CA -X POST $B/v1/external-accounts -H "$APP" -H "$WHO" -H 'content-type: application/json' -d '{"name": "Acme",
   "details": {"kind": "us_bank", "routing_number": "021000021", "account_number": "123456789", "account_type": "checking"}}'

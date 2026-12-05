@@ -12,6 +12,7 @@
 //! - [`html`]: the few pages still drawn on the server (sign-in, errors).
 //! - [`request_id`]: one ID per browser request, carried to every service it reaches.
 //! - [`money`]: parsing and formatting amounts with each currency's decimals.
+//! - [`products`]: deposit products and their versioned terms.
 //! - [`sensitive`]: [`sensitive::Sensitive`] for plain-text numbers, and masking.
 //! - [`settlement`]: what the Broker and the Settlement app exchange to write
 //!   transaction files.
@@ -63,6 +64,7 @@ pub mod instructions;
 pub mod ledger;
 pub mod money;
 pub mod owner_groups;
+pub mod products;
 pub mod request_id;
 pub mod sensitive;
 pub mod server;

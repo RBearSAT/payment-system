@@ -347,6 +347,9 @@ pub struct Account {
     /// The Bank's own accounts only: its payments out not yet final.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held_minor: Option<i64>,
+    /// Deposits only: the product and version it's on (see `products`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub product: Option<crate::products::AccountProduct>,
 }
 
 impl Account {
@@ -475,8 +478,17 @@ pub struct NewBankAccount {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum NewBankAccountDetails {
-    Deposit { account_type: UsAccountType },
-    CreditCard { credit_limit_minor: i64 },
+    /// A deposit on a product (`products`): `product_id`, or the oldest active product of
+    /// `account_type` when only that is given. With both, they must agree.
+    Deposit {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account_type: Option<UsAccountType>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        product_id: Option<i64>,
+    },
+    CreditCard {
+        credit_limit_minor: i64,
+    },
 }
 
 /// A new Bank account that passed every check.
@@ -498,6 +510,13 @@ impl ValidBankAccount {
 impl NewBankAccount {
     pub fn validate(self) -> Result<ValidBankAccount, String> {
         let name = clean_name(&self.name)?;
+        if let NewBankAccountDetails::Deposit {
+            account_type: None,
+            product_id: None,
+        } = self.details
+        {
+            return Err("a deposit needs a product_id (or an account_type)".into());
+        }
         if let NewBankAccountDetails::CreditCard { credit_limit_minor } = self.details
             && !(1..=MAX_CREDIT_LIMIT_MINOR).contains(&credit_limit_minor)
         {
@@ -1086,6 +1105,7 @@ mod tests {
             updated_at: Utc::now(),
             balance_minor: None,
             held_minor: None,
+            product: None,
         };
         assert_eq!(a.available_minor(), None);
         assert_eq!(a.kind_label(), "US bank · Checking");
@@ -1117,6 +1137,7 @@ mod tests {
         }
         let bank_bodies = [
             r#"{"name":"A","details":{"kind":"deposit","account_type":"savings"}}"#,
+            r#"{"name":"A","details":{"kind":"deposit","product_id":3}}"#,
             r#"{"name":"A","details":{"kind":"credit_card","credit_limit_minor":100000}}"#,
         ];
         for body in bank_bodies {
@@ -1124,6 +1145,9 @@ mod tests {
                 serde_json::from_str(body).unwrap_or_else(|e| panic!("{body}: {e}"));
             new.validate().unwrap_or_else(|e| panic!("{body}: {e}"));
         }
+        let neither: NewBankAccount =
+            serde_json::from_str(r#"{"name":"A","details":{"kind":"deposit"}}"#).unwrap();
+        assert!(neither.validate().is_err());
     }
 
     #[test]

@@ -36,7 +36,7 @@ pub async fn migrate(admin: &PgPool, password: &str) -> anyhow::Result<()> {
         .await?;
     let role = RUNTIME_ROLE;
     let verb = if exists { "ALTER" } else { "CREATE" };
-    let statements: [(&str, &[&str]); 21] = [
+    let statements: [(&str, &[&str]); 24] = [
         (
             "%s ROLE %I WITH LOGIN PASSWORD %L NOSUPERUSER NOCREATEDB NOCREATEROLE \
              NOREPLICATION NOBYPASSRLS NOINHERIT CONNECTION LIMIT 20",
@@ -86,8 +86,16 @@ pub async fn migrate(admin: &PgPool, password: &str) -> anyhow::Result<()> {
         ),
         ("REVOKE UPDATE ON bank_accounts FROM %I", &[role]),
         (
-            "GRANT UPDATE (status, owner, number_sealed, fingerprint, updated_at) \
-             ON bank_accounts TO %I",
+            "GRANT UPDATE (status, owner, number_sealed, fingerprint, product_version_id, \
+             updated_at) ON bank_accounts TO %I",
+            &[role],
+        ),
+        // ...and deposit products: a version's terms are fixed once written (new terms
+        // are a new version); a product only changes whether it's offered.
+        ("REVOKE UPDATE ON deposit_product_versions FROM %I", &[role]),
+        ("REVOKE UPDATE ON deposit_products FROM %I", &[role]),
+        (
+            "GRANT UPDATE (status, updated_at) ON deposit_products TO %I",
             &[role],
         ),
         ("REVOKE UPDATE ON external_accounts FROM %I", &[role]),

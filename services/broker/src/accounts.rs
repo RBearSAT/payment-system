@@ -48,6 +48,7 @@ use common::{
         NewBillingAccount, NewExternalAccount,
     },
     bank_identity::BankIdentity,
+    products::AccountProduct,
     sensitive::Sensitive,
 };
 use serde::Deserialize;
@@ -70,7 +71,7 @@ const MAX_LIMIT: i64 = 200;
 pub const PUBLIC_COLUMNS: &str = "family, id, account_ref, name, currency, status, kind, \
     scheme, routing_number, account_type, sort_code, bic, country, card_brand, \
     card_exp_month, card_exp_year, credit_limit_minor, number_masked, \
-    created_at, updated_at, owner, biller_id, biller_name, paid_by, balance_minor, held_minor";
+    created_at, updated_at, owner, biller_id, biller_name, paid_by, balance_minor, held_minor,     product_id, product_name, product_version_id, product_version";
 
 /// Each family's own table (constants, so they're safe to splice into SQL).
 pub fn table(family: AccountFamily) -> &'static str {
@@ -136,6 +137,10 @@ pub struct Row {
     pub paid_by: Option<String>,
     pub balance_minor: Option<i64>,
     pub held_minor: Option<i64>,
+    pub product_id: Option<i64>,
+    pub product_name: Option<String>,
+    pub product_version_id: Option<i64>,
+    pub product_version: Option<i32>,
 }
 
 /// Parse an optional stored TEXT value into its enum.
@@ -190,6 +195,22 @@ impl Row {
             updated_at: self.updated_at,
             balance_minor: self.balance_minor,
             held_minor: self.held_minor,
+            product: match (
+                self.product_id,
+                self.product_name,
+                self.product_version_id,
+                self.product_version,
+            ) {
+                (Some(product_id), Some(name), Some(version_id), Some(version)) => {
+                    Some(AccountProduct {
+                        product_id,
+                        name,
+                        version_id,
+                        version,
+                    })
+                }
+                _ => None,
+            },
         })
     }
 }
@@ -266,12 +287,17 @@ fn new_owner(actor: &Actor, requested: Option<&str>) -> Result<String, AppError>
 
 /// Record the opening and log it; then the caller commits.
 async fn opened(tx: &mut PgConnection, actor: &Actor, account: &Account) -> Result<(), AppError> {
+    let on = account
+        .product
+        .as_ref()
+        .map(|p| format!(", on {} v{}", p.name, p.version))
+        .unwrap_or_default();
     audit::record(
         tx,
         actor,
         "account.open",
         &format!("account {}", account.account_ref),
-        &format!("{} account in {}", account.kind, account.currency),
+        &format!("{} account in {}{on}", account.kind, account.currency),
     )
     .await
 }
@@ -298,15 +324,22 @@ async fn create_bank(
 
     let mut tx = s.db.begin().await?;
     let fp = fingerprint_key::active(&mut tx, &s.keys.fingerprints).await?;
-    let account_ref = new_ref(&mut tx, AccountFamily::Bank).await?;
-    let (account_type, limit, expiry) = match new.details {
-        NewBankAccountDetails::Deposit { account_type } => (Some(account_type), None, None),
+    let (account_type, version_id, limit, expiry) = match new.details {
+        NewBankAccountDetails::Deposit {
+            account_type,
+            product_id,
+        } => {
+            let p = crate::products::for_new_deposit(&mut tx, product_id, account_type).await?;
+            (Some(p.kind), Some(p.version_id), None, None)
+        }
         NewBankAccountDetails::CreditCard { credit_limit_minor } => (
+            None,
             None,
             Some(credit_limit_minor),
             Some(accounts::issued_card_expiry(Utc::now().date_naive())),
         ),
     };
+    let account_ref = new_ref(&mut tx, AccountFamily::Bank).await?;
     let (month, year) = match expiry {
         Some((m, y)) => (
             Some(i16::from(m)),
@@ -328,8 +361,8 @@ async fn create_bank(
         let id: Option<i64> = sqlx::query_scalar(
             "INSERT INTO bank_accounts (account_ref, name, kind, routing_number, account_type,
                  credit_limit_minor, card_exp_month, card_exp_year, number_sealed, number_masked,
-                 fingerprint, owner)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+                 fingerprint, owner, product_version_id)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
              ON CONFLICT (fingerprint) DO NOTHING
              RETURNING id",
         )
@@ -345,6 +378,7 @@ async fn create_bank(
         .bind(number.masked())
         .bind(&fingerprint)
         .bind(&owner)
+        .bind(version_id)
         .fetch_optional(&mut *tx)
         .await?;
         if id.is_some() {
