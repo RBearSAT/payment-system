@@ -36,7 +36,7 @@ and a mock **correspondent bank** pays everything abroad.
 | `instruction-app` | `services/instruction-app/` | Everything that makes payment instructions, as three apps in one service, each with its own page and home-page card: **Funds Transfer** (`/money/transfers`), **Disbursements** (`/money/disbursements`) and **Bill Payment** (`/money/bill-payments`, with My bills and the biller directory). |
 | `account-app` | `services/account-app/` | **Account Management**: the Bank's own accounts (ACC-): admins open deposits, issue credit cards, freeze and close them; users see theirs. |
 | `external-account-app` | `services/external-account-app/` | **External accounts** (`/accounts/external`, under Account Management): accounts at other banks (EXT-), in the US and abroad. |
-| `money-app` | `services/money-app/` | **Money**: the overview of its components, with live status and headline numbers, and the Activity page. |
+| `money-app` | `services/money-app/` | **Money**: the overview of its components, with live status and headline numbers, the Activity page and the Ledger (the Bank's books). |
 | `settlement-app` | `services/settlement-app/` | Writes the transaction files sent to the banks. The only holder of the private key. |
 | `correspondent-mock` | `services/correspondent-mock/` | A stand-in correspondent bank, labelled MOCK: rates, files abroad, results, nostro balances. |
 | `common` | `crates/common/` | Shared code: server setup, the Broker client and its API types, account and instruction rules, the JSON API helpers. |
@@ -83,7 +83,9 @@ Broker is down the pages still load, just without numbers.
 - **Money** (`/money`, admins) is the overview: a card for each of its components with
   instruction counts, completed volume per currency, account counts by status and files
   written, plus the Broker and database status. Its **Activity** page lists every change
-  and who made it.
+  and who made it. Its **Ledger** page (`/money/ledger`) is the Bank's own books: a trial
+  balance, now or at the end of any past day, with each GL account's lines and the
+  customer accounts behind the rolled-up rows.
 - **Settlement** (`/money/settlement`, admins only) writes each rail's transaction file
   and records the bank's answer for each instruction.
 - **Identity**: **Your account** (`/identity/account`: your sessions, your password) and
@@ -658,11 +660,26 @@ back with `balance_minor` and `held_minor`.
   difference (paid there but not booked, booked but not paid there, or different
   amounts) and the exchange gain or loss so far; the poller logs a warning when the
   differences change. A difference is only flagged: payments abroad keep going.
+- **The books, for admins** (`common::gl`, `services/broker/src/gl.rs`, Money's
+  `ledger.rs`). The ledger keeps one sign everywhere: positive is what the Bank owes or
+  has earned (a deposit, fee income), negative what it holds or has spent (cash, a
+  nostro, interest expense, what a card holder owes). So the trial balance shows a
+  negative balance as a **debit** and a positive one as a **credit**. Each currency is a
+  block of its own that must sum to zero, as every entry does. There's no conversion
+  between currencies. Customers' deposits and cards are one row each and open into
+  their accounts. Each GL account opens its lines, newest first, 50 at a time, between
+  two days if asked, each with the entry's other accounts. `as_of` reads everything at
+  the end of a past day (US Eastern), on one snapshot, and says whether the Bank has
+  closed that day yet.
 
 ```sh
 curl $CA -X POST $B/v1/bank-accounts/1/deposits -H "$APP" -H "$WHO" -H 'content-type: application/json' -d '{"amount_minor": 50000, "memo": "branch deposit"}'     # admins
 curl $CA -X POST $B/v1/bank-accounts/2/charges -H "$APP" -H "$WHO" -H 'content-type: application/json' -d '{"amount_minor": 4250, "merchant": "Corner Grocery"}'  # admins, a card
 curl $CA -H "$APP" -H "$WHO" "$B/v1/bank-accounts/1/ledger?limit=50"   # its statement, newest first
+# The Bank's books (admins): trial balance, a GL account's lines, the customers behind a row
+curl $CA -H "$APP" -H "$WHO" "$B/v1/ledger/trial-balance?as_of=2026-11-30"
+curl $CA -H "$APP" -H "$WHO" "$B/v1/ledger/lines?account=GL:fee-income&from=2026-11-01&to=2026-11-30&limit=50"   # &before=<line id>: older
+curl $CA -H "$APP" -H "$WHO" "$B/v1/ledger/customers?kind=deposits"     # or cards
 ```
 
 ## Settlement (transaction files)
@@ -1496,6 +1513,9 @@ Bank's own pages (403 otherwise); a refusal is a 400 whose `message` says why.
 |---|---|---|
 | GET | `/api/overview` | A card per component, with its health and numbers |
 | GET | `/api/activity?actor=` | Recent changes, with who made them |
+| GET | `/api/ledger?as_of=` | The trial balance, in debits and credits, a block per currency |
+| GET | `/api/ledger/lines?account=&from=&to=&before=` | A GL account's lines, newest first |
+| GET | `/api/ledger/customers?kind=&as_of=` | The customer deposits or cards behind a row |
 | GET | `/summary.json` | The Bank's home-page numbers |
 
 Settings: `INSTRUCTIONS_URL` / `DISBURSEMENTS_URL` / `BILL_PAYMENTS_URL` / `ACCOUNTS_URL` /

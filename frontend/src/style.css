@@ -372,3 +372,11 @@ button:disabled { opacity: 0.45; cursor: not-allowed; filter: none; }
 }
 .monthly-list { display: flex; flex-wrap: wrap; gap: 6px 14px; padding: 0; margin: 0; list-style: none; }
 .monthly-list li { white-space: nowrap; }
+
+/* ---- Money's Ledger page (/money/ledger) ---- */
+.as-of { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 8px 0 14px; }
+.as-of input[type="date"] { width: auto; }
+tfoot tr.total th, tfoot tr.total td { font-weight: 700; border-top: 2px solid var(--border); }
+.badge { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 0.75rem; font-weight: 600; }
+.badge.ok { color: var(--ok); border: 1px solid var(--ok); }
+.badge.bad { color: var(--down); border: 1px solid var(--down); }

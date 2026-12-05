@@ -4,6 +4,7 @@
 
 mod activity;
 mod hub;
+mod ledger;
 
 use common::webapp::{self, AppInfo, NavLink};
 
@@ -23,6 +24,11 @@ static APP: AppInfo = AppInfo {
             href: "/activity",
             admin_only: false,
         },
+        NavLink {
+            label: "Ledger",
+            href: "/ledger",
+            admin_only: true,
+        },
     ],
     broker_token: "APP_TOKEN",
     admins_only: true,
@@ -31,5 +37,12 @@ static APP: AppInfo = AppInfo {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let (hub_pages, hub_api) = hub::routes()?;
-    webapp::run_with_api(&APP, hub_pages, hub_api.merge(activity::api_routes())).await
+    webapp::run_with_api(
+        &APP,
+        hub_pages,
+        hub_api
+            .merge(activity::api_routes())
+            .merge(ledger::api_routes()),
+    )
+    .await
 }

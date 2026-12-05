@@ -23,6 +23,7 @@ mod deposit_days;
 mod error;
 mod fingerprint_key;
 mod fx;
+mod gl;
 mod instructions;
 mod ledger;
 mod products;
@@ -297,6 +298,7 @@ async fn main() -> anyhow::Result<()> {
         .merge(products::routes(state.clone()))
         .merge(deposit_days::routes(state.clone()))
         .merge(statements::routes(state.clone()))
+        .merge(gl::routes(state.clone()))
         .merge(billers::routes(state.clone()))
         .merge(summary::routes(state.clone()))
         .merge(audit::routes(state.clone()))

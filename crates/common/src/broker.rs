@@ -552,6 +552,65 @@ impl BrokerClient {
         .await
     }
 
+    /// The trial balance, now or at the end of `as_of` (admins only).
+    pub async fn trial_balance(
+        &self,
+        as_of: Option<chrono::NaiveDate>,
+    ) -> Result<crate::gl::TrialBalance, BrokerError> {
+        let mut q: Vec<(&str, String)> = Vec::new();
+        if let Some(d) = as_of {
+            q.push(("as_of", d.to_string()));
+        }
+        self.send(
+            self.http
+                .get(self.url("/v1/ledger/trial-balance"))
+                .query(&q),
+        )
+        .await
+    }
+
+    /// A GL account's lines, newest first (admins only). Every value goes in the query
+    /// string, encoded.
+    pub async fn gl_lines(
+        &self,
+        account: &str,
+        from: Option<chrono::NaiveDate>,
+        to: Option<chrono::NaiveDate>,
+        before: Option<i64>,
+        limit: i64,
+    ) -> Result<crate::gl::GlLines, BrokerError> {
+        let mut q: Vec<(&str, String)> = vec![
+            ("account", account.to_string()),
+            ("limit", limit.to_string()),
+        ];
+        if let Some(d) = from {
+            q.push(("from", d.to_string()));
+        }
+        if let Some(d) = to {
+            q.push(("to", d.to_string()));
+        }
+        if let Some(b) = before {
+            q.push(("before", b.to_string()));
+        }
+        self.send(self.http.get(self.url("/v1/ledger/lines")).query(&q))
+            .await
+    }
+
+    /// The customer deposits or cards (`gl::DEPOSITS` / `gl::CARDS`) with their balances
+    /// (admins only).
+    pub async fn customer_balances(
+        &self,
+        kind: &str,
+        as_of: Option<chrono::NaiveDate>,
+    ) -> Result<crate::gl::CustomerBalances, BrokerError> {
+        let mut q: Vec<(&str, String)> = vec![("kind", kind.to_string())];
+        if let Some(d) = as_of {
+            q.push(("as_of", d.to_string()));
+        }
+        self.send(self.http.get(self.url("/v1/ledger/customers")).query(&q))
+            .await
+    }
+
     /// Cash paid into one of the Bank's deposits (admins only; the Broker checks).
     pub async fn cash_deposit(
         &self,
