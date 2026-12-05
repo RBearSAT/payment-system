@@ -201,6 +201,7 @@ impl OpenForm {
             _ => NewBankAccountDetails::Deposit {
                 account_type: Some(self.account_type.parse()?),
                 product_id: None,
+                opening_deposit: None,
             },
         };
         let owner = self.owner.trim();
@@ -230,6 +231,7 @@ pub(crate) fn refusal(account: &Account, next: AccountStatus) -> String {
                 AccountStatus::Active => "unfrozen",
                 AccountStatus::Frozen => "frozen",
                 AccountStatus::Closed => "closed",
+                AccountStatus::PendingFunding => "made pending",
             }
         )
     }

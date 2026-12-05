@@ -3,7 +3,7 @@
 //!
 //! | Method | Path                   | What                                                   |
 //! |--------|------------------------|--------------------------------------------------------|
-//! | POST   | `/v1/{family}`         | Open one (starts `active`); 409 if it's already open   |
+//! | POST   | `/v1/{family}`         | Open one (`active`, or a deposit `pending_funding`); 409 if it's already open |
 //! | GET    | `/v1/{family}`         | List that family, newest first; `?status=&limit=`      |
 //! | GET    | `/v1/{family}/{id}`    | Fetch one                                              |
 //! | PATCH  | `/v1/{family}/{id}`    | Change status: `{"status": "frozen"}` etc. (admins)    |
@@ -45,10 +45,10 @@ use common::{
     accounts::{
         self, Account, AccountDetails, AccountFamily, AccountKind, AccountOwnerChange,
         AccountStatus, AccountStatusChange, NewBankAccount, NewBankAccountDetails,
-        NewBillingAccount, NewExternalAccount,
+        NewBillingAccount, NewExternalAccount, OpeningDeposit,
     },
     bank_identity::BankIdentity,
-    products::AccountProduct,
+    products::{AccountProduct, ProductTerms},
     sensitive::Sensitive,
 };
 use serde::Deserialize;
@@ -71,7 +71,10 @@ const MAX_LIMIT: i64 = 200;
 pub const PUBLIC_COLUMNS: &str = "family, id, account_ref, name, currency, status, kind, \
     scheme, routing_number, account_type, sort_code, bic, country, card_brand, \
     card_exp_month, card_exp_year, credit_limit_minor, number_masked, \
-    created_at, updated_at, owner, biller_id, biller_name, paid_by, balance_minor, held_minor,     product_id, product_name, product_version_id, product_version";
+    created_at, updated_at, owner, biller_id, biller_name, paid_by, balance_minor, held_minor, \
+    product_id, product_name, product_version_id, product_version, apy_bps, \
+    monthly_fee_minor, fee_waiver_balance_minor, min_opening_minor, overdraft_limit_minor, \
+    monthly_withdrawal_limit";
 
 /// Each family's own table (constants, so they're safe to splice into SQL).
 pub fn table(family: AccountFamily) -> &'static str {
@@ -141,6 +144,12 @@ pub struct Row {
     pub product_name: Option<String>,
     pub product_version_id: Option<i64>,
     pub product_version: Option<i32>,
+    pub apy_bps: Option<i32>,
+    pub monthly_fee_minor: Option<i64>,
+    pub fee_waiver_balance_minor: Option<i64>,
+    pub min_opening_minor: Option<i64>,
+    pub overdraft_limit_minor: Option<i64>,
+    pub monthly_withdrawal_limit: Option<i32>,
 }
 
 /// Parse an optional stored TEXT value into its enum.
@@ -207,6 +216,14 @@ impl Row {
                         name,
                         version_id,
                         version,
+                        terms: ProductTerms {
+                            apy_bps: self.apy_bps.unwrap_or(0),
+                            monthly_fee_minor: self.monthly_fee_minor.unwrap_or(0),
+                            fee_waiver_balance_minor: self.fee_waiver_balance_minor,
+                            min_opening_minor: self.min_opening_minor.unwrap_or(0),
+                            overdraft_limit_minor: self.overdraft_limit_minor.unwrap_or(0),
+                            monthly_withdrawal_limit: self.monthly_withdrawal_limit,
+                        },
                     })
                 }
                 _ => None,
@@ -324,20 +341,45 @@ async fn create_bank(
 
     let mut tx = s.db.begin().await?;
     let fp = fingerprint_key::active(&mut tx, &s.keys.fingerprints).await?;
-    let (account_type, version_id, limit, expiry) = match new.details {
+    let (account_type, version_id, limit, expiry) = match &new.details {
         NewBankAccountDetails::Deposit {
             account_type,
             product_id,
+            opening_deposit,
         } => {
-            let p = crate::products::for_new_deposit(&mut tx, product_id, account_type).await?;
+            let p = crate::products::for_new_deposit(&mut tx, *product_id, *account_type).await?;
+            let given = opening_deposit.as_ref().map_or(0, |d| d.amount_minor);
+            if given < p.min_opening_minor {
+                return Err(AppError::BadRequest(format!(
+                    "{} needs an opening deposit of at least {} USD",
+                    p.name,
+                    common::money::format_amount(p.min_opening_minor, "USD")
+                )));
+            }
             (Some(p.kind), Some(p.version_id), None, None)
         }
         NewBankAccountDetails::CreditCard { credit_limit_minor } => (
             None,
             None,
-            Some(credit_limit_minor),
+            Some(*credit_limit_minor),
             Some(accounts::issued_card_expiry(Utc::now().date_naive())),
         ),
+    };
+    // Waiting for its opening deposit: one that arrives later, when its product needs one.
+    let opening = match &new.details {
+        NewBankAccountDetails::Deposit {
+            opening_deposit, ..
+        } => opening_deposit.clone(),
+        NewBankAccountDetails::CreditCard { .. } => None,
+    };
+    let pending = match (&opening, version_id) {
+        (Some(d), Some(v)) if !d.is_cash() => crate::products::min_opening(&mut tx, v).await? > 0,
+        _ => false,
+    };
+    let status = if pending {
+        AccountStatus::PendingFunding
+    } else {
+        AccountStatus::Active
     };
     let account_ref = new_ref(&mut tx, AccountFamily::Bank).await?;
     let (month, year) = match expiry {
@@ -352,7 +394,7 @@ async fn create_bank(
     // nearly full; after ISSUE_ATTEMPTS in a row, give up rather than loop.
     let mut issued = None;
     for _ in 0..ISSUE_ATTEMPTS {
-        let number = Sensitive::new(match new.details {
+        let number = Sensitive::new(match &new.details {
             NewBankAccountDetails::Deposit { .. } => BankIdentity::random_account_number(),
             NewBankAccountDetails::CreditCard { .. } => bank.random_card_number(),
         });
@@ -361,8 +403,8 @@ async fn create_bank(
         let id: Option<i64> = sqlx::query_scalar(
             "INSERT INTO bank_accounts (account_ref, name, kind, routing_number, account_type,
                  credit_limit_minor, card_exp_month, card_exp_year, number_sealed, number_masked,
-                 fingerprint, owner, product_version_id)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+                 fingerprint, owner, product_version_id, status)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
              ON CONFLICT (fingerprint) DO NOTHING
              RETURNING id",
         )
@@ -379,6 +421,7 @@ async fn create_bank(
         .bind(&fingerprint)
         .bind(&owner)
         .bind(version_id)
+        .bind(status.as_str())
         .fetch_optional(&mut *tx)
         .await?;
         if id.is_some() {
@@ -396,9 +439,102 @@ async fn create_bank(
     let account = load(&mut tx, AccountFamily::Bank, id, &Scope::All).await?;
     crate::bindings::bind_parties(&mut tx, &s.keys.binder, &[account.account_ref.as_str()]).await?;
     opened(&mut tx, &actor, &account).await?;
+    if let Some(d) = &opening {
+        fund_opening(&s, &mut tx, &actor, &account, d).await?;
+    }
+    let account = load(&mut tx, AccountFamily::Bank, id, &Scope::All).await?;
     tx.commit().await?;
-    tracing::info!(id, account_ref = %account.account_ref, kind = %account.kind, "bank account opened");
+    tracing::info!(id, account_ref = %account.account_ref, kind = %account.kind, status = %account.status, "bank account opened");
     Ok((StatusCode::CREATED, Json(account)))
+}
+
+/// A new deposit's opening deposit: cash, posted now; or a transfer from one of its
+/// owner's own accounts (by book from a deposit, by ACH from a US bank account), made as
+/// an instruction like any other, which funds it when it's posted.
+async fn fund_opening(
+    s: &AppState,
+    tx: &mut PgConnection,
+    actor: &Actor,
+    account: &Account,
+    d: &OpeningDeposit,
+) -> Result<(), AppError> {
+    let r = account.account_ref.as_str();
+    let amount = common::money::format_amount(d.amount_minor, "USD");
+    if d.is_cash() {
+        crate::ledger::post_entry(
+            tx,
+            "cash_deposit",
+            None,
+            actor.user()?,
+            "opening deposit",
+            "USD",
+            &[
+                (r, d.amount_minor),
+                (crate::ledger::GL_CASH, -d.amount_minor),
+            ],
+        )
+        .await?;
+        return audit::record(
+            tx,
+            actor,
+            "ledger.cash_deposit",
+            &format!("account {r}"),
+            &format!("{amount} USD paid in: opening deposit"),
+        )
+        .await;
+    }
+    // The source: the owner's own deposit or US bank account. (Nobody else's: the
+    // money is theirs to move.)
+    let source: Option<(String, String)> =
+        sqlx::query_as("SELECT kind, owner FROM account_directory WHERE account_ref = $1")
+            .bind(&d.source)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let Some((kind, owner)) = source else {
+        return Err(AppError::BadRequest(format!(
+            "the opening deposit's source {} doesn't exist",
+            d.source
+        )));
+    };
+    if owner != account.owner {
+        return Err(AppError::BadRequest(format!(
+            "the opening deposit must come from one of {}'s own accounts",
+            account.owner
+        )));
+    }
+    if kind != AccountKind::Deposit.as_str() && kind != AccountKind::UsBank.as_str() {
+        return Err(AppError::BadRequest(
+            "the opening deposit comes from a deposit (ACC-) or a US bank account (EXT-)".into(),
+        ));
+    }
+    let new = common::instructions::NewInstruction {
+        kind: common::instructions::InstructionKind::Transfer,
+        amount_minor: d.amount_minor,
+        currency: "USD".into(),
+        debtor_account: d.source.clone(),
+        creditor_account: r.to_string(),
+        reference: "opening deposit".into(),
+        fx_quote_id: None,
+        payment_date: None,
+    }
+    .normalized()
+    .map_err(AppError::BadRequest)?;
+    let instruction = crate::instructions::insert_in(
+        tx,
+        s,
+        common::instructions::Collection::Instructions,
+        actor,
+        actor.user()?,
+        &format!("opening-{r}"),
+        new,
+    )
+    .await?;
+    tracing::info!(
+        account_ref = r,
+        instruction_id = instruction.id,
+        "opening deposit on its way"
+    );
+    Ok(())
 }
 
 // ---- POST /v1/external-accounts ----

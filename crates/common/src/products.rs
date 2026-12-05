@@ -225,13 +225,15 @@ pub struct ProductMove {
     pub version_id: i64,
 }
 
-/// The product a deposit is on, as `Account` carries it.
+/// The product a deposit is on, as `Account` carries it, with that version's terms.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountProduct {
     pub product_id: i64,
     pub name: String,
     pub version_id: i64,
     pub version: i32,
+    #[serde(flatten)]
+    pub terms: ProductTerms,
 }
 
 #[cfg(test)]

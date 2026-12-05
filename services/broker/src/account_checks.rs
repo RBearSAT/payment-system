@@ -462,7 +462,14 @@ fn problem(side: &str, account_ref: &str, account: Option<&PartyAccount>) -> Opt
     match a.status {
         AccountStatus::Frozen => return Some(format!("{side} account {account_ref} is frozen")),
         AccountStatus::Closed => return Some(format!("{side} account {account_ref} is closed")),
-        AccountStatus::Active => {}
+        // A new deposit waiting for its opening deposit takes money, but pays none out.
+        AccountStatus::PendingFunding if side == "from" => {
+            return Some(format!(
+                "{side} account {account_ref} is waiting for its opening deposit: it can \
+                 receive money, but not pay any out yet"
+            ));
+        }
+        AccountStatus::PendingFunding | AccountStatus::Active => {}
     }
     if let Some(why) = &a.payee_problem {
         return Some(format!("bill {account_ref} can't be paid: {why}"));

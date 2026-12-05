@@ -456,14 +456,26 @@ fingerprint keeps them from ever being issued twice.
   retire and re-offer products; everyone sees the active ones. A deposit opened with just
   an `account_type` goes on the oldest active product of that type. The migration put
   existing deposits on Basic Checking and Basic Savings v1, which have neutral terms.
-  The terms are stored and shown; they aren't applied yet.
+- **What the terms do now.** A product with a minimum needs an `opening_deposit` of at
+  least that much. Its source is `"cash"`, posted as the deposit opens, or one of the
+  owner's own accounts: an ACC- deposit, moved by book, or an EXT- US bank account,
+  pulled by ACH. The transfer is an ordinary instruction made by the admin who opened
+  the deposit. The deposit is **pending funding** until its balance reaches the minimum,
+  then the Broker makes it active by itself. While pending, it can receive money but not
+  pay any out. Nobody can make it active or freeze it, and it closes only at $0 with
+  nothing on its way. A checking product's **overdraft** limit counts toward what the
+  deposit may spend. A savings product's **withdrawal limit** caps the payments out
+  dated in one calendar month: a payment over it is refused (409) when it's made or
+  re-dated, and fails if it's still over the limit when it's sent. APY and the monthly
+  fee are stored and shown; nothing calculates them yet.
 - Rules live in `crates/common/src/accounts.rs` and `account_rules.rs`; the tables are
   created by the migrations in `services/broker/migrations/`.
 
 ```bash
 # The Bank's own: a deposit, or a credit card (the Broker issues the number)
 curl $CA -X POST $B/v1/bank-accounts -H "$APP" -H "$WHO" -H 'content-type: application/json' \
-  -d '{"name": "Jane Doe", "details": {"kind": "deposit", "product_id": 1}}'
+  -d '{"name": "Jane Doe", "details": {"kind": "deposit", "product_id": 1,
+        "opening_deposit": {"source": "EXT-00001002", "amount_minor": 10000}}}'   # or "source": "cash"
 #   {"kind": "deposit", "account_type": "checking"}   (that type's oldest active product)
 #   {"kind": "credit_card", "credit_limit_minor": 500000}
 # Deposit products (adding, re-terming, retiring and moving: admins)
