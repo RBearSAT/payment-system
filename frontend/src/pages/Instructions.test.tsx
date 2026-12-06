@@ -127,7 +127,7 @@ test("the list: its kind, the parties, the note's link, and Cancel", async () =>
   expect(await screen.findByText("Bob · Savings deposit XXXXXX0008")).toBeTruthy();
   expect(screen.getByRole("cell", { name: "Transfer" })).toBeTruthy();
   expect(screen.getByRole("link", { name: "Bill Payment" }).getAttribute("href")).toBe("/money/bill-payments/bills");
-  expect(calls[1].path).toBe("/money/transfers/api/transfers");
+  expect(calls.map((c) => c.path)).toContain("/money/transfers/api/transfers");
   fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
   expect(await screen.findByText("Transfer #7 is now cancelled.")).toBeTruthy();
   expect(calls.find((c) => c.method === "POST")!.path).toBe("/money/transfers/api/transfers/7/cancel");

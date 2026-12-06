@@ -36,7 +36,7 @@ pub async fn migrate(admin: &PgPool, password: &str) -> anyhow::Result<()> {
         .await?;
     let role = RUNTIME_ROLE;
     let verb = if exists { "ALTER" } else { "CREATE" };
-    let statements: [(&str, &[&str]); 25] = [
+    let statements: [(&str, &[&str]); 28] = [
         (
             "%s ROLE %I WITH LOGIN PASSWORD %L NOSUPERUSER NOCREATEDB NOCREATEROLE \
              NOREPLICATION NOBYPASSRLS NOINHERIT CONNECTION LIMIT 20",
@@ -53,7 +53,7 @@ pub async fn migrate(admin: &PgPool, password: &str) -> anyhow::Result<()> {
             "REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM %I",
             &[role],
         ),
-        // Read, add and change rows (the Broker never deletes one)...
+        // Read, add and change rows (the Broker never deletes one, but old notices: below)...
         (
             "GRANT SELECT, INSERT, UPDATE ON ALL TABLES IN SCHEMA public TO %I",
             &[role],
@@ -115,6 +115,11 @@ pub async fn migrate(admin: &PgPool, password: &str) -> anyhow::Result<()> {
              ON billing_accounts TO %I",
             &[role],
         ),
+        // ...and notices: their text is fixed once written; only whether they've been read
+        // changes. They're the one thing the Broker removes: after 12 months.
+        ("REVOKE UPDATE ON notices FROM %I", &[role]),
+        ("GRANT UPDATE (read_at) ON notices TO %I", &[role]),
+        ("GRANT DELETE ON notices TO %I", &[role]),
         (
             "GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO %I",
             &[role],

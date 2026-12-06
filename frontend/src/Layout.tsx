@@ -6,6 +6,7 @@ import { useQuery } from "@tanstack/react-query";
 import { api, ApiFailure } from "./api/client";
 import type { AppHeader } from "./api/generated/AppHeader";
 import { Brand } from "./Logo";
+import { NoticesLink } from "./NoticesLink";
 
 export function Layout({
   base,
@@ -53,6 +54,7 @@ export function Layout({
             </a>
           ))}
           {connectivity && <a href={`${base}/connectivity`}>Connectivity</a>}
+          <NoticesLink />
           <a href="/identity/account">Your account</a>
           <form method="post" action="/identity/sign-out" className="inline-form">
             <button className="small secondary">Sign out</button>

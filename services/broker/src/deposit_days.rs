@@ -86,6 +86,15 @@ pub async fn run(s: AppState, every: Duration) {
         if let Err(e) = crate::dormancy::sweep(&s, &broker_actor(), today).await {
             tracing::warn!("couldn't look for dormant deposits: {e}");
         }
+        // And notices too old to keep (notices.rs).
+        match s.db.acquire().await {
+            Ok(mut conn) => {
+                if let Err(e) = crate::notices::prune(&mut conn).await {
+                    tracing::warn!("couldn't remove old notices: {e}");
+                }
+            }
+            Err(e) => tracing::warn!("couldn't remove old notices: {e}"),
+        }
     }
 }
 
@@ -323,6 +332,8 @@ async fn month_end(
     .bind(m.fees_waived)
     .execute(&mut *conn)
     .await?;
+    // The month is complete: every account's statement for it is ready (notices.rs).
+    crate::notices::statements_ready(conn, &month, ends).await?;
     Ok(m)
 }
 

@@ -48,6 +48,7 @@ use common::{
         NewBillingAccount, NewExternalAccount, OpeningDeposit,
     },
     bank_identity::BankIdentity,
+    notices::NoticeKind,
     products::{AccountProduct, ProductTerms},
     sensitive::Sensitive,
 };
@@ -58,7 +59,7 @@ use crate::{
     AppState, audit,
     auth::{self, Actor, Scope},
     error::AppError,
-    fingerprint_key,
+    fingerprint_key, notices,
 };
 
 const DEFAULT_LIMIT: i64 = 50;
@@ -831,6 +832,18 @@ async fn fetch(
     Ok(Json(load(&mut conn, family, id, &scope).await?))
 }
 
+/// What a notice tells an account's owner when an admin moves it to `next`.
+fn status_notice(account_ref: &str, next: AccountStatus) -> String {
+    match next {
+        AccountStatus::Frozen => format!(
+            "{account_ref} was frozen by the Bank: nothing can be paid in or out until it's unfrozen."
+        ),
+        AccountStatus::Active => format!("{account_ref} was unfrozen: it works as before."),
+        AccountStatus::Closed => format!("{account_ref} was closed by the Bank."),
+        other => format!("{account_ref} is now {other}."),
+    }
+}
+
 /// Change an account's status if the lifecycle allows it. The update only applies when the
 /// current status is one `next` may come from, so the check and the change are one
 /// atomic step and concurrent requests can't both win.
@@ -885,6 +898,15 @@ async fn change_status(
             )
             .await?;
             let account = load(&mut tx, family, id, &Scope::All).await?;
+            notices::tell(
+                &mut tx,
+                &account.owner,
+                NoticeKind::Status,
+                Some(&account_ref),
+                None,
+                &status_notice(&account_ref, next),
+            )
+            .await?;
             tx.commit().await?;
             tracing::info!(id, account_ref = %account.account_ref, status = %next, "account status changed");
             Ok(Json(account))
@@ -1068,6 +1090,25 @@ async fn change_owner(
         "account.owner",
         &format!("account {account_ref}"),
         &format!("from {previous} to {owner}"),
+    )
+    .await?;
+    // Each owner learns only their own side: not who it went to, or came from.
+    notices::tell(
+        &mut tx,
+        &previous,
+        NoticeKind::Owner,
+        Some(&account_ref),
+        None,
+        &format!("{account_ref} was given to someone else by the Bank: it's no longer yours."),
+    )
+    .await?;
+    notices::tell(
+        &mut tx,
+        owner,
+        NoticeKind::Owner,
+        Some(&account_ref),
+        None,
+        &format!("{account_ref} is now yours: the Bank gave it to you."),
     )
     .await?;
     let account = load(&mut tx, family, id, &Scope::All).await?;

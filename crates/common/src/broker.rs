@@ -415,6 +415,37 @@ impl BrokerClient {
         .await
     }
 
+    /// The signed-in person's notices, newest first (at most `limit`), and how many are
+    /// unread.
+    pub async fn notices(&self, limit: i64) -> Result<crate::notices::Notices, BrokerError> {
+        self.send(
+            self.http
+                .get(self.url("/v1/notices"))
+                .query(&[("limit", limit.to_string())]),
+        )
+        .await
+    }
+
+    /// How many of the signed-in person's notices are unread.
+    pub async fn unread_notices(&self) -> Result<crate::notices::UnreadCount, BrokerError> {
+        self.send(self.http.get(self.url("/v1/notices/unread")))
+            .await
+    }
+
+    /// Mark the signed-in person's notices up to `up_to` as read; how many are unread
+    /// after.
+    pub async fn mark_notices_read(
+        &self,
+        up_to: i64,
+    ) -> Result<crate::notices::UnreadCount, BrokerError> {
+        self.send(
+            self.http
+                .post(self.url("/v1/notices/read"))
+                .json(&crate::notices::MarkRead { up_to }),
+        )
+        .await
+    }
+
     /// Give an account to someone else (admins only; the Broker checks).
     pub async fn change_account_owner(
         &self,

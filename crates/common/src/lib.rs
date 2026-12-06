@@ -65,6 +65,7 @@ pub mod instruction_pages;
 pub mod instructions;
 pub mod ledger;
 pub mod money;
+pub mod notices;
 pub mod owner_groups;
 pub mod products;
 pub mod request_id;

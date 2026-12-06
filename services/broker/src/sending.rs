@@ -67,6 +67,7 @@ async fn fail(conn: &mut PgConnection, id: i64, why: &str) -> Result<(), AppErro
             ),
         )
         .await?;
+        crate::notices::payment_failed(conn, id, why).await?;
         tracing::info!(instruction_id = id, "failed as it was sent: {why}");
     }
     Ok(())

@@ -27,6 +27,7 @@ mod fx;
 mod gl;
 mod instructions;
 mod ledger;
+mod notices;
 mod products;
 mod rotation;
 mod sending;
@@ -299,6 +300,7 @@ async fn main() -> anyhow::Result<()> {
         .merge(products::routes(state.clone()))
         .merge(deposit_days::routes(state.clone()))
         .merge(dormancy::routes(state.clone()))
+        .merge(notices::routes(state.clone()))
         .merge(statements::routes(state.clone()))
         .merge(gl::routes(state.clone()))
         .merge(billers::routes(state.clone()))

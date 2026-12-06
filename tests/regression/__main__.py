@@ -16,6 +16,7 @@ from .areas.correspondent import correspondent_tests
 from .areas.database import database_tests
 from .areas.deposit_close import deposit_close_tests
 from .areas.dormancy import dormancy_tests
+from .areas.notices import notices_tests
 from .areas.fingerprint_recovery import fingerprint_recovery_tests
 from .areas.funding import deposit_funding_tests
 from .areas.fx import fx_tests
@@ -73,6 +74,7 @@ STEPS = [
     ("interest", lambda c: interest_tests(c["R"]), ()),
     # After it: it moves the Broker's today on a year, then wakes every deposit it put to sleep.
     ("dormancy", lambda c: dormancy_tests(c["R"]), ()),
+    ("notices", lambda c: notices_tests(c["R"]), ()),
     ("leak", lambda c: leak_tests(c["outbox"]), ("settlement", "migration")),
     ("tokens", lambda c: token_overlap_tests(), ()),
     # Last: afterwards the other Settlement apps, which hold only the old key, can't open
@@ -86,7 +88,7 @@ STEPS = [
 # runs what its areas need, and "leak" last, which scans everything that shard did. Each
 # shard's areas take about 60s on CI (`time:` at the end of a run shows them).
 SHARDS = [
-    ("audit", "identity", "tls", "access", "database", "deposit-close", "idempotency"),
+    ("audit", "identity", "tls", "access", "database", "deposit-close", "idempotency", "notices"),
     ("owners", "settlement", "book", "billers", "migration", "products", "funding", "interest", "dormancy", "tokens",
      "rotation", "fingerprint-recovery"),
     ("fx", "correspondent", "recovery", "stuck-batches", "settlement-api", "ledger", "payment-dates",

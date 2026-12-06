@@ -8,6 +8,7 @@ import { api } from "../api/client";
 import type { Home as Data } from "../api/generated/Home";
 import { ErrorCard } from "../Layout";
 import { Brand } from "../Logo";
+import { NoticesLink } from "../NoticesLink";
 
 export function Home() {
   const { data, error } = useQuery({ queryKey: ["home"], queryFn: () => api.get<Data>("/api/home") });
@@ -20,6 +21,7 @@ export function Home() {
       <header>
         <Brand />
         <nav>
+          <NoticesLink />
           <a href="/identity/account">Your account</a>
           {data?.is_admin && <a href="/identity/users">Users</a>}
           <form method="post" action="/identity/sign-out" className="inline-form">

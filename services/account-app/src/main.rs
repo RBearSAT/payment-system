@@ -4,6 +4,7 @@
 
 mod api;
 mod days;
+mod notices;
 mod pages;
 mod products;
 mod statement_pdf;
@@ -46,7 +47,8 @@ async fn main() -> anyhow::Result<()> {
             .merge(api::routes())
             .merge(products::routes())
             .merge(days::routes())
-            .merge(statements::routes()),
+            .merge(statements::routes())
+            .merge(notices::routes()),
     )
     .await
 }
