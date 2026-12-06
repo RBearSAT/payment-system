@@ -134,7 +134,7 @@ test("an admin's review list: who added it, the likely copy, merge into it", asy
       : undefined,
   );
   expect(await screen.findByText("likely a copy of biller 3")).toBeTruthy();
-  expect(calls[1].path).toBe("/money/bill-payments/api/directory?q=&status=review");
+  expect(calls.map((c) => c.path)).toContain("/money/bill-payments/api/directory?q=&status=review");
   const row = screen.getByText("City Powr").closest("tr")!;
   expect(within(row).getByText("bob")).toBeTruthy();
   expect((within(row).getByLabelText(/Shared biller #/) as HTMLInputElement).value).toBe("3");

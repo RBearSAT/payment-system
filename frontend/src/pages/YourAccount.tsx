@@ -46,6 +46,10 @@ export function YourAccount() {
             Signed in as <strong>{data.user}</strong> ({data.role}). This session ends at {data.expires} UTC unless you
             keep using it: 20 minutes after your last click.
           </p>
+          <p>
+            <a href="/accounts/notices">Your notices</a>
+            <span className="muted">: what the Bank has told you about your accounts and payments.</span>
+          </p>
           {notice && (
             <p className={`notice${notice.isError ? " error" : ""}`} role="status">
               {notice.text}

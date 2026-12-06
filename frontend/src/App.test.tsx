@@ -73,6 +73,7 @@ test("an app's page has the app's header and theme, from {base}/api/app", async 
     ["Overview", "/money"],
     ["Activity", "/money/activity"],
     ["Connectivity", "/money/connectivity"],
+    ["Notices", "/accounts/notices"],
     ["Your account", "/identity/account"],
   ]);
   expect(document.body.classList.contains("theme-money")).toBe(true);

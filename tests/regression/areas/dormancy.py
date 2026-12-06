@@ -50,6 +50,9 @@ def dormancy_tests(R):
                  f"AND target = 'account {dora['account_ref']}'")
     check("... in the audit log, by the Broker, saying when it was last used",
           audit == f"broker now dormant: last used {today}, more than 12 months ago", audit)
+    told = psql("SELECT owner || ' ' || count(*) FROM notices WHERE kind = 'dormant' "
+                f"AND account_ref = '{dora['account_ref']}' GROUP BY owner")
+    check("... and its owner gets a notice saying so", told == "regress-bot 1", told)
     card = psql("SELECT count(*) FROM bank_accounts WHERE kind = 'credit_card' AND status = 'dormant'")
     check("... and no credit card goes dormant", card == "0", card)
 
@@ -82,6 +85,9 @@ def dormancy_tests(R):
     audit = psql("SELECT actor FROM audit_log WHERE action = 'account.reactivated' "
                  f"AND target = 'account {dora['account_ref']}'")
     check("... in the audit log, by its owner", audit == "regress-bot", audit)
+    told = psql("SELECT count(*) FROM notices WHERE kind = 'reactivated' "
+                f"AND account_ref = '{dora['account_ref']}' AND owner = 'regress-bot'")
+    check("... and a notice that it's active again", told == "1", told)
     s, _, text, _ = broker("POST", path, {})
     check("... and again: 409, it isn't dormant", s == 409 and "not dormant" in text, f"{s} {text[:200]}")
     pia_before = int(psql(f"SELECT ledger_posted('{pia['account_ref']}')"))
@@ -117,8 +123,22 @@ def dormancy_tests(R):
 
     # Back to the real today, and every deposit made dormant here woken again, so the
     # areas after this one find their accounts as they left them.
+    # Notices are kept for 12 months (by the clock): one older goes as the Broker restarts.
+    psql("INSERT INTO notices (owner, kind, message, created_at) VALUES "
+         "('regress-bot', 'status', 'regression: 13 months old', now() - interval '13 months'), "
+         "('regress-bot', 'status', 'regression: 11 months old', now() - interval '11 months')")
     relaunch("broker", PAYSYS_TODAY=None)
     check("the Broker restarts on today again", wait_up(P["broker"]))
+    deadline = time.monotonic() + 60
+    left = ""
+    while time.monotonic() < deadline:
+        left = psql("SELECT string_agg(message, ',' ORDER BY message) FROM notices "
+                    "WHERE message LIKE 'regression: % months old'")
+        if left == "regression: 11 months old":
+            break
+        time.sleep(1)
+    check("... and removes notices more than 12 months old, keeping the rest", left == "regression: 11 months old", left)
+    psql("DELETE FROM notices WHERE message LIKE 'regression: % months old'")
     woke = []
     for _ in range(20):  # 200 at a time, the most a list gives
         s, js, _, _ = broker("GET", "/v1/bank-accounts?status=dormant&limit=200", user="alice")

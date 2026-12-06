@@ -55,6 +55,11 @@ fn fixed_today() -> Option<NaiveDate> {
 /// The US Eastern date at `at`: UTC−5, or UTC−4 from the second Sunday in March (2:00
 /// local) to the first Sunday in November (2:00 local), as US daylight saving time runs.
 pub fn eastern_date(at: DateTime<Utc>) -> NaiveDate {
+    eastern_time(at).date()
+}
+
+/// The US Eastern wall-clock time at `at` (see [`eastern_date`]).
+pub fn eastern_time(at: DateTime<Utc>) -> NaiveDateTime {
     let year = at.year();
     // 2:00 EST = 7:00 UTC; 2:00 EDT = 6:00 UTC.
     let starts = nth_sunday(year, 3, 2).and_hms_opt(7, 0, 0).expect("a time");
@@ -63,7 +68,7 @@ pub fn eastern_date(at: DateTime<Utc>) -> NaiveDate {
         .expect("a time");
     let utc: NaiveDateTime = at.naive_utc();
     let offset = if utc >= starts && utc < ends { 4 } else { 5 };
-    (utc - Duration::hours(offset)).date()
+    utc - Duration::hours(offset)
 }
 
 fn nth_sunday(year: i32, month: u32, n: u8) -> NaiveDate {

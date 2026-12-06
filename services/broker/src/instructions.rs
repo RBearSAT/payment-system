@@ -873,6 +873,15 @@ async fn change_status(
         },
     )
     .await?;
+    // Whoever's payment it is hears that it failed.
+    if next == InstructionStatus::Failed {
+        crate::notices::payment_failed(
+            &mut tx,
+            id,
+            reason.unwrap_or("the bank reported that it failed"),
+        )
+        .await?;
+    }
     // A payment that completed moves money: posted to the ledger with its result.
     let instruction = row.into_instruction()?;
     if next == InstructionStatus::Completed {

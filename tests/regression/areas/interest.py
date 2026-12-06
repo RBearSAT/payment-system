@@ -159,6 +159,12 @@ def interest_tests(R):
           and ends[str(month2_end)]["fees_charged"] >= 1 and ends[str(month2_end)]["fees_waived"] >= 1,
           str(ends)[:400])
 
+    told = psql("SELECT string_agg(message, ' | ' ORDER BY id) FROM notices "
+                f"WHERE kind = 'statement' AND account_ref = '{low}' AND owner = 'regress-bot'")
+    want = [f"Your statement for {low} for {d.strftime('%B %Y')} is ready." for d in (month1_end, month2_end)]
+    check("... and each month end tells the owner its statement is ready, once a month",
+          told == " | ".join(want), str(told))
+
     # What the Broker kept for each day, against the formula.
     rows = psql(f"SELECT day || '|' || balance_minor || '|' || apy_bps || '|' || accrued FROM deposit_accruals "
                 f"WHERE account_ref = '{low}' ORDER BY day").splitlines()

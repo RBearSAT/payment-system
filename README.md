@@ -471,6 +471,18 @@ fingerprint keeps them from ever being issued twice.
   refused. An admin may still freeze or close a dormant deposit. Credit cards never go
   dormant. Both steps are in the audit log (`account.dormant` by `broker`,
   `account.reactivated`).
+- **Notices** (`services/broker/src/notices.rs`, `crates/common/src/notices.rs`). The
+  Bank tells an account's owner when their deposit goes dormant or is active again; when
+  an admin freezes, unfreezes or closes one of their accounts; when an account is given
+  to someone else (the old and the new owner are both told, neither who the other is);
+  when one of their payments fails, as it's sent or by the bank's result (its submitter
+  and the owner of the account it was from); and when a month closes, that its statement
+  is ready (once per account and month). Each notice is written in the same transaction
+  as the change it tells of, and names accounts by reference, never by number. They're
+  personal: everyone, admins too, sees only their own. Every page's header shows
+  **Notices** with the unread count, linking to Account Management's **Notices** page
+  (`/accounts/notices`, also linked from Your account); opening it marks what it shows
+  as read. Notices older than 12 months are removed as the Broker closes the days.
 - **Deposit products** (`crates/common/src/products.rs`, `services/broker/src/products.rs`):
   every deposit is on one version of a product. A version holds the terms: APY, monthly
   fee and the balance that waives it, minimum opening deposit, overdraft limit (checking
@@ -1117,8 +1129,9 @@ Broker's role can:
 
 | May | May not |
 |---|---|
-| read and add rows in its tables, use their sequences | delete rows, or create, change or drop tables |
-| change only the columns its work changes (an instruction's status, batch and settled rate; an account's status, owner and sealed number) | change who an instruction pays, its amount or FX, or an account's routing details |
+| read and add rows in its tables, use their sequences | create, change or drop tables |
+| change only the columns its work changes (an instruction's status, batch and settled rate; an account's status, owner and sealed number; whether a notice was read) | change who an instruction pays, its amount or FX, or an account's routing details, or a notice's text |
+| delete notices (only those: after 12 months) | delete any other row |
 | read the migration history | change the migration history, the audit log, the ledger or `binding_backfills` (only add to them) |
 | connect to this database | create roles or databases, read server files, run programs (`COPY … PROGRAM`), see password hashes |
 
@@ -1452,6 +1465,9 @@ instruction call also needs the person's identity token.
 | GET | `/v1/{family}`, `/v1/{family}/{id}` | app | That family, newest first (`?status=`, `?limit=`); one (ids are per family) |
 | PATCH | `/v1/{family}/{id}` | app | `{"status": "active" \| "frozen" \| "closed"}`; admins only |
 | POST | `/v1/bank-accounts/{id}/reactivate` | app | Wake a dormant deposit: its owner or an admin; 409 if it isn't dormant |
+| GET | `/v1/notices` | app | The signed-in person's own notices, newest first, and how many are unread (`?limit=`, at most 100); 403 with no person |
+| GET | `/v1/notices/unread` | app | How many of their notices are unread |
+| POST | `/v1/notices/read` | app | `{"up_to": id}`: theirs up to that one are read; the unread count after |
 | PUT | `/v1/{family}/{id}/owner` | app | `{"owner": "alice"}`; admins only; 409 if they already have it open, or while someone else has a payment pending on it |
 | GET | `/v1/accounts` | app | Every family, newest first (`?family=bank,external`, `?status=`, `?limit=`) |
 | POST | `/v1/bank-accounts/{id}/deposits` | app | `{"amount_minor", "memo"}`: a cash deposit; admins only |
@@ -1556,6 +1572,9 @@ Bank's own pages (403 otherwise); a refusal is a 400 whose `message` says why.
 | GET | `/api/ledger?as_of=` | The trial balance, in debits and credits, a block per currency |
 | GET | `/api/ledger/lines?account=&from=&to=&before=` | A GL account's lines, newest first |
 | GET | `/api/ledger/customers?kind=&as_of=` | The customer deposits or cards behind a row |
+| GET | `/api/notices` | The signed-in person's notices, newest first (at most 100), and the unread count |
+| POST | `/api/notices/read` | `{up_to}`: what the Notices page showed is read |
+| GET | `/api/notices/unread` | The unread count, for every page's header |
 | GET | `/summary.json` | The Bank's home-page numbers |
 
 Settings: `INSTRUCTIONS_URL` / `DISBURSEMENTS_URL` / `BILL_PAYMENTS_URL` / `ACCOUNTS_URL` /

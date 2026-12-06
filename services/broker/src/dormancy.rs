@@ -23,10 +23,13 @@ use common::{
     dates,
 };
 
+use common::notices::NoticeKind;
+
 use crate::{
     AppState, accounts, audit,
     auth::{self, Actor, Scope},
     error::AppError,
+    notices,
 };
 
 pub fn routes(state: AppState) -> Router<AppState> {
@@ -40,18 +43,19 @@ pub fn routes(state: AppState) -> Router<AppState> {
 /// Returns the accounts it made dormant.
 pub async fn sweep(s: &AppState, actor: &Actor, today: NaiveDate) -> Result<Vec<String>, AppError> {
     let mut tx = s.db.begin().await?;
-    let rows: Vec<(String, Option<NaiveDate>)> = sqlx::query_as(
+    let rows: Vec<(String, Option<NaiveDate>, String)> = sqlx::query_as(
         "UPDATE bank_accounts a SET status = 'dormant', dormant_since = $1, updated_at = now()
          WHERE a.kind = 'deposit' AND a.status = 'active'
            AND deposit_last_used(a.account_ref, a.created_at, a.reactivated_on)
                < ($1::date - make_interval(months => $2))::date
-         RETURNING a.account_ref, deposit_last_used(a.account_ref, a.created_at, a.reactivated_on)",
+         RETURNING a.account_ref, deposit_last_used(a.account_ref, a.created_at, a.reactivated_on),
+                   a.owner",
     )
     .bind(today)
     .bind(i32::try_from(DORMANT_AFTER_MONTHS).unwrap_or(i32::MAX))
     .fetch_all(&mut *tx)
     .await?;
-    for (account_ref, last) in &rows {
+    for (account_ref, last, owner) in &rows {
         let since = last
             .map(|d| d.to_string())
             .unwrap_or_else(|| "never".into());
@@ -63,12 +67,23 @@ pub async fn sweep(s: &AppState, actor: &Actor, today: NaiveDate) -> Result<Vec<
             &format!("now dormant: last used {since}, more than {DORMANT_AFTER_MONTHS} months ago"),
         )
         .await?;
+        notices::tell(
+            &mut tx,
+            owner,
+            NoticeKind::Dormant,
+            Some(account_ref),
+            None,
+            &format!(
+                "{account_ref} is now dormant: it hasn't been used since {since}. It still                  receives money and earns interest, but pays nothing out until you reactivate it."
+            ),
+        )
+        .await?;
     }
     tx.commit().await?;
     if !rows.is_empty() {
         tracing::info!(count = rows.len(), "deposits made dormant");
     }
-    Ok(rows.into_iter().map(|(r, _)| r).collect())
+    Ok(rows.into_iter().map(|(r, _, _)| r).collect())
 }
 
 /// Reactivate a dormant deposit: its owner (or an admin). 404 if it isn't theirs, 409 if
@@ -111,6 +126,15 @@ async fn reactivate(
         "account.reactivated",
         &format!("account {account_ref}"),
         &format!("active again from {today}"),
+    )
+    .await?;
+    notices::tell(
+        &mut tx,
+        &account.owner,
+        NoticeKind::Reactivated,
+        Some(&account_ref),
+        None,
+        &format!("{account_ref} is active again: it can pay out as before."),
     )
     .await?;
     let account = accounts::load(&mut tx, AccountFamily::Bank, id, &Scope::All).await?;
