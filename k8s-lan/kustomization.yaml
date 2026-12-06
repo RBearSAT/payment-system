@@ -1,0 +1,59 @@
+# The Payment System on a computer of its own, reached from the others on your home
+# network at https://bank.home.arpa (home.arpa is reserved for home networks, RFC 8375).
+#   kubectl apply -k k8s-lan
+# Everything is the base (k8s/, which keeps working on its own at bank.localhost), plus:
+# - the Ingress answers to bank.home.arpa on 443, and redirects it from port 80;
+# - the Bank's own address (PUBLIC_URL, where the old *.localhost hosts are sent) is it.
+# The certificate already answers to it (`settlement-app certgen`; for older certs,
+# `certgen renew k8s/certs web`). Each computer that browses there needs the name to
+# point at the cluster's computer (a hosts-file line, or your router's DNS), and to
+# trust k8s/certs/ca.crt.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - ../k8s
+
+patches:
+  - target: { group: networking.k8s.io, version: v1, kind: Ingress, name: bank }
+    patch: |-
+      - op: add
+        path: /spec/tls/0/hosts/-
+        value: bank.home.arpa
+      - op: add
+        path: /spec/rules/-
+        value:
+          host: bank.home.arpa
+          http:
+            paths:
+              - path: /assets/
+                pathType: Prefix
+                backend: { service: { name: frontend, port: { name: https } } }
+              - path: /
+                pathType: Prefix
+                backend: { service: { name: bank, port: { name: http } } }
+  - target: { group: networking.k8s.io, version: v1, kind: Ingress, name: web-apps-redirect }
+    patch: |-
+      - op: add
+        path: /spec/rules/-
+        value:
+          host: bank.home.arpa
+          http:
+            paths:
+              - path: /
+                pathType: Prefix
+                backend: { service: { name: bank, port: { name: http } } }
+  - target: { group: apps, version: v1, kind: Deployment, name: bank }
+    patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: bank
+      spec:
+        template:
+          spec:
+            containers:
+              - name: bank
+                env:
+                  - name: PUBLIC_URL
+                    value: https://bank.home.arpa
