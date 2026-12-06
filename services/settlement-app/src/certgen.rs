@@ -7,7 +7,7 @@
 //! | `ca.key`                 | **only `certgen renew`**: the CA's private key. Never given to a service |
 //! | `broker.crt`, `broker.key` | the Broker's HTTPS (`TLS_CERT`, `TLS_KEY`)                  |
 //! | `db.crt`, `db.key`       | Postgres                                                      |
-//! | `web.crt`, `web.key`     | the Kubernetes Ingress (bank.localhost and the old app hosts) |
+//! | `web.crt`, `web.key`     | the Kubernetes Ingress (bank.localhost, the old app hosts, and bank.home.arpa for a cluster on your home network) |
 //! | `correspondent-mock.crt`, `.key` | the MOCK correspondent bank's HTTPS; the Broker and the Settlement app connect to it |
 //! | `<app>.crt`, `<app>.key` | each web app's own HTTPS in Kubernetes (`instruction-app`, `external-account-app`, `account-app`, `money-app`, `settlement-app`, `identity`, `bank`, and `frontend`, the React frontend's nginx); the Bank, Traefik (to the Bank and the frontend) and the Money hub connect to them |
 //!
@@ -43,6 +43,10 @@ pub const APPS: [&str; 8] = [
     "frontend",
 ];
 
+/// The Bank's address on a home network, when the cluster runs on another computer
+/// (k8s-lan/). The Ingress certificate (`web`) answers to it as well.
+pub const LAN_HOST: &str = "bank.home.arpa";
+
 /// The names each server certificate answers to: Compose and Kubernetes service names,
 /// and localhost for `cargo run` and the regression test.
 fn servers() -> Vec<(&'static str, Vec<String>)> {
@@ -57,7 +61,7 @@ fn servers() -> Vec<(&'static str, Vec<String>)> {
         names.extend(["localhost", "127.0.0.1", "::1"].map(String::from));
         names
     };
-    let web = [
+    let mut web = [
         "bank",
         "money",
         "payments",
@@ -68,6 +72,9 @@ fn servers() -> Vec<(&'static str, Vec<String>)> {
     ]
     .map(|app| format!("{app}.localhost"))
     .to_vec();
+    // The Bank on a home network (k8s-lan/): `home.arpa` is reserved for that
+    // (RFC 8375), so the name can't belong to anyone else's site.
+    web.push(LAN_HOST.to_string());
     let mut servers = vec![
         ("broker", service("broker")),
         ("db", service("db")),
@@ -325,6 +332,24 @@ mod tests {
         let (_, p) = x509_parser::pem::parse_x509_pem(&pem).unwrap();
         let c = p.parse_x509().unwrap();
         c.verify_signature(Some(ca.public_key())).is_ok()
+    }
+
+    #[test]
+    fn the_ingress_answers_on_the_home_network_too() {
+        let web = servers().into_iter().find(|(n, _)| *n == "web").unwrap().1;
+        assert_eq!(web[0], "bank.localhost", "the certificate's common name");
+        assert!(web.iter().any(|n| n == LAN_HOST));
+        let dir = folder("lan");
+        run(&dir).unwrap();
+        let pem = fs::read(dir.join("web.crt")).unwrap();
+        let (_, p) = x509_parser::pem::parse_x509_pem(&pem).unwrap();
+        let c = p.parse_x509().unwrap();
+        let sans = c.subject_alternative_name().unwrap().unwrap();
+        assert!(sans.value.general_names.iter().any(|g| matches!(
+            g,
+            x509_parser::extensions::GeneralName::DNSName(d) if *d == LAN_HOST
+        )));
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
