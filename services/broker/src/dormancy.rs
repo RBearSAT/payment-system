@@ -46,6 +46,8 @@ pub async fn sweep(s: &AppState, actor: &Actor, today: NaiveDate) -> Result<Vec<
     let rows: Vec<(String, Option<NaiveDate>, String)> = sqlx::query_as(
         "UPDATE bank_accounts a SET status = 'dormant', dormant_since = $1, updated_at = now()
          WHERE a.kind = 'deposit' AND a.status = 'active'
+           -- A certificate of deposit is left alone for its term: it isn't idle.
+           AND NOT EXISTS (SELECT 1 FROM certificates c WHERE c.account_ref = a.account_ref)
            AND deposit_last_used(a.account_ref, a.created_at, a.reactivated_on)
                < ($1::date - make_interval(months => $2))::date
          RETURNING a.account_ref, deposit_last_used(a.account_ref, a.created_at, a.reactivated_on),
@@ -74,7 +76,7 @@ pub async fn sweep(s: &AppState, actor: &Actor, today: NaiveDate) -> Result<Vec<
             Some(account_ref),
             None,
             &format!(
-                "{account_ref} is now dormant: it hasn't been used since {since}. It still                  receives money and earns interest, but pays nothing out until you reactivate it."
+                "{account_ref} is now dormant: it hasn't been used since {since}. It still receives money and earns interest, but pays nothing out until you reactivate it."
             ),
         )
         .await?;

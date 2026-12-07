@@ -28,6 +28,10 @@ pub enum NoticeKind {
     PaymentFailed,
     /// A month closed: its statement is ready.
     Statement,
+    /// A certificate of deposit matures in 30 days.
+    Maturing,
+    /// A certificate of deposit matured (renewed or paid out), or was closed early.
+    Matured,
 }
 
 impl NoticeKind {
@@ -39,6 +43,8 @@ impl NoticeKind {
             Self::Owner => "owner",
             Self::PaymentFailed => "payment_failed",
             Self::Statement => "statement",
+            Self::Maturing => "maturing",
+            Self::Matured => "matured",
         }
     }
 
@@ -50,6 +56,8 @@ impl NoticeKind {
             Self::Owner,
             Self::PaymentFailed,
             Self::Statement,
+            Self::Maturing,
+            Self::Matured,
         ]
         .into_iter()
         .find(|k| k.as_str() == s)
@@ -64,6 +72,8 @@ impl NoticeKind {
             Self::Owner => "Account owner changed",
             Self::PaymentFailed => "Payment failed",
             Self::Statement => "Statement ready",
+            Self::Maturing => "Certificate maturing soon",
+            Self::Matured => "Certificate matured",
         }
     }
 }

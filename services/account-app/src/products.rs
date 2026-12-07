@@ -9,7 +9,8 @@
 //! | POST   | `/products/{id}/status`    | `{status}`: retire it or offer it again (admins) |
 //!
 //! Terms come as the form's text: `apy` a percentage ("4.25"), amounts in dollars,
-//! `withdrawals` a count or blank for no limit. The Broker checks them again, and decides
+//! `withdrawals` a count or blank for no limit, and for a certificate of deposit
+//! `term_months` and `penalty_days` (whole numbers; blank for the other kinds). The Broker checks them again, and decides
 //! who may do what; a user sees the active products only.
 
 use axum::{
@@ -18,11 +19,13 @@ use axum::{
     routing::{get, post},
 };
 use common::{
-    accounts::UsAccountType,
     bank_identity::CURRENCY,
     broker::BrokerError,
     money::{format_amount, parse_amount},
-    products::{NewProduct, Product, ProductStatus, ProductTerms, ProductVersion, apy_label},
+    products::{
+        NewProduct, Product, ProductKind, ProductStatus, ProductTerms, ProductVersion, apy_label,
+        term_label,
+    },
     webapi::{ApiError, Done},
     webapp::{AppContext, PageError, capitalize},
 };
@@ -53,9 +56,9 @@ pub struct Products {
 pub struct ProductRow {
     pub id: String,
     pub name: String,
-    /// "checking" or "savings".
+    /// "checking", "savings" or "certificate".
     pub kind: String,
-    /// "Checking" or "Savings".
+    /// "Checking", "Savings" or "Certificate of deposit".
     pub kind_label: String,
     /// "active" or "retired".
     pub status: String,
@@ -83,6 +86,10 @@ pub struct VersionRow {
     pub overdraft: String,
     /// "6", or "" for no limit.
     pub withdrawals: String,
+    /// Certificates: "1 year"; else "".
+    pub term: String,
+    /// Certificates: "90 days' interest" (or "none"); else "".
+    pub penalty: String,
     /// The terms in one line.
     pub summary: String,
     /// "2026-12-05 by alice".
@@ -111,6 +118,12 @@ pub struct TermsForm {
     /// A count, or blank for no limit.
     #[serde(default)]
     pub withdrawals: String,
+    /// Certificates only: the term, in months.
+    #[serde(default)]
+    pub term_months: String,
+    /// Certificates only: the early-close penalty, in days' interest.
+    #[serde(default)]
+    pub penalty_days: String,
 }
 
 fn amount_or_blank(m: i64) -> String {
@@ -142,6 +155,8 @@ impl TermsForm {
                 .monthly_withdrawal_limit
                 .map(|n| n.to_string())
                 .unwrap_or_default(),
+            term_months: t.term_months.map(|n| n.to_string()).unwrap_or_default(),
+            penalty_days: t.penalty_days.map(|n| n.to_string()).unwrap_or_default(),
         }
     }
 
@@ -164,13 +179,16 @@ impl TermsForm {
             i32::try_from(bps).map_err(|_| "APY is out of range".to_string())?
         };
         let waiver = money("fee waiver balance", &self.fee_waiver)?;
-        let withdrawals = match self.withdrawals.trim() {
-            "" => None,
-            n => Some(
-                n.parse::<i32>()
-                    .map_err(|_| "withdrawals a month must be a whole number".to_string())?,
-            ),
+        let count = |what: &str, v: &str| -> Result<Option<i32>, String> {
+            match v.trim() {
+                "" => Ok(None),
+                n => n
+                    .parse::<i32>()
+                    .map(Some)
+                    .map_err(|_| format!("{what} must be a whole number")),
+            }
         };
+        let withdrawals = count("withdrawals a month", &self.withdrawals)?;
         Ok(ProductTerms {
             apy_bps,
             monthly_fee_minor: money("monthly fee", &self.monthly_fee)?,
@@ -178,6 +196,8 @@ impl TermsForm {
             min_opening_minor: money("minimum opening deposit", &self.min_opening)?,
             overdraft_limit_minor: money("overdraft limit", &self.overdraft)?,
             monthly_withdrawal_limit: withdrawals,
+            term_months: count("the term (months)", &self.term_months)?,
+            penalty_days: count("the early-close penalty (days)", &self.penalty_days)?,
         })
     }
 }
@@ -200,6 +220,13 @@ impl From<ProductVersion> for VersionRow {
                 .monthly_withdrawal_limit
                 .map(|n| n.to_string())
                 .unwrap_or_default(),
+            term: t.term_months.map(term_label).unwrap_or_default(),
+            penalty: match t.penalty_days {
+                None => String::new(),
+                Some(0) => "none".into(),
+                Some(1) => "1 day's interest".into(),
+                Some(n) => format!("{n} days' interest"),
+            },
             summary: t.summary(),
             created: format!("{} by {}", v.created_at.format("%Y-%m-%d"), v.created_by),
             open_accounts: v.open_accounts.map(|n| n.to_string()).unwrap_or_default(),
@@ -276,7 +303,7 @@ async fn create(
     State(ctx): State<AppContext>,
     Json(form): Json<NewProductForm>,
 ) -> Result<Json<Done>, ApiError> {
-    let kind: UsAccountType = form.kind.parse().map_err(refused)?;
+    let kind: ProductKind = form.kind.parse().map_err(refused)?;
     let new = NewProduct {
         name: form.name,
         kind,
@@ -338,6 +365,7 @@ mod tests {
             min_opening: "100".into(),
             overdraft: "".into(),
             withdrawals: withdrawals.into(),
+            ..TermsForm::default()
         }
     }
 
@@ -355,6 +383,39 @@ mod tests {
         assert_eq!(form("", "").terms().unwrap().monthly_withdrawal_limit, None);
         assert!(form("abc", "").terms().is_err());
         assert!(form("1", "six").terms().is_err());
+    }
+
+    #[test]
+    fn reads_a_certificate() {
+        let f = TermsForm {
+            apy: "4.50".into(),
+            min_opening: "1000".into(),
+            term_months: " 12 ".into(),
+            penalty_days: "90".into(),
+            ..TermsForm::default()
+        };
+        let t = f.terms().unwrap();
+        assert_eq!((t.term_months, t.penalty_days), (Some(12), Some(90)));
+        assert!(t.validate(ProductKind::Certificate).is_ok());
+        assert_eq!(TermsForm::of(&t).terms().unwrap(), t);
+        let row = VersionRow::from(ProductVersion {
+            id: 1,
+            product_id: 1,
+            version: 1,
+            terms: t,
+            created_by: "alice".into(),
+            created_at: chrono::DateTime::from_timestamp(0, 0).unwrap(),
+            open_accounts: None,
+        });
+        assert_eq!(
+            (row.term.as_str(), row.penalty.as_str()),
+            ("1 year", "90 days' interest")
+        );
+        let bad = TermsForm {
+            term_months: "a year".into(),
+            ..f
+        };
+        assert!(bad.terms().is_err());
     }
 
     #[test]

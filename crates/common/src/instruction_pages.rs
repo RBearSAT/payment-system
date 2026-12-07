@@ -321,7 +321,9 @@ pub(crate) async fn load(
     let choices = |offered: fn(&Account) -> bool| {
         accounts
             .iter()
-            .filter(|a| a.status == AccountStatus::Active && offered(a))
+            // A certificate of deposit is never a payment's source, and once funded (when
+            // it's active) takes nothing more in: it's on neither picker.
+            .filter(|a| a.status == AccountStatus::Active && !a.is_certificate() && offered(a))
             .map(|a| Choice {
                 account_ref: a.account_ref.clone(),
                 label: choice_label(a),

@@ -217,6 +217,8 @@ pub async fn post_lines_at(
     for (account, _, amount) in lines {
         if account.starts_with("ACC-") && *amount > 0 {
             crate::products::activate_if_funded(conn, account).await?;
+            // A certificate of deposit's term begins with its opening deposit.
+            crate::certificates::start_if_funded(conn, account).await?;
         }
     }
     Ok(id)
@@ -425,6 +427,8 @@ async fn cash_deposit(
     let mut tx = s.db.begin().await?;
     let account = bank_account(&mut tx, id, AccountKind::Deposit).await?;
     let r = account.account_ref.as_str();
+    // A certificate of deposit takes only its opening deposit.
+    crate::certificates::refuse_money_in(&mut tx, r).await?;
     post_entry(
         &mut tx,
         "cash_deposit",

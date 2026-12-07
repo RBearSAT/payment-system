@@ -382,6 +382,9 @@ pub struct Account {
     /// Deposits only: the product and version it's on (see `products`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub product: Option<crate::products::AccountProduct>,
+    /// Certificates of deposit only: its term (see `certificates`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certificate: Option<crate::certificates::Certificate>,
 }
 
 impl Account {
@@ -392,6 +395,13 @@ impl Account {
             .as_ref()
             .map_or(0, |p| p.terms.overdraft_limit_minor);
         Some(self.balance_minor? - self.held_minor.unwrap_or(0) + overdraft)
+    }
+
+    /// A certificate of deposit (a deposit on a certificate product).
+    pub fn is_certificate(&self) -> bool {
+        self.product
+            .as_ref()
+            .is_some_and(|p| p.kind == crate::products::ProductKind::Certificate)
     }
 
     /// What's owed on one of the Bank's cards (never negative).
@@ -414,6 +424,12 @@ impl Account {
                 })
         };
         let extra = match self.kind {
+            // A certificate of deposit is a savings account to ACH, but says what it is.
+            AccountKind::Deposit if self.is_certificate() => Some(
+                crate::products::ProductKind::Certificate
+                    .label()
+                    .to_string(),
+            ),
             AccountKind::Deposit | AccountKind::UsBank => {
                 d.account_type.map(|t| t.label().to_string())
             }
@@ -1191,6 +1207,7 @@ mod tests {
             balance_minor: None,
             held_minor: None,
             product: None,
+            certificate: None,
         };
         assert_eq!(a.available_minor(), None);
         assert_eq!(a.kind_label(), "US bank · Checking");

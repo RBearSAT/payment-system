@@ -44,6 +44,7 @@ const row = (over: Partial<BankRow>): BankRow => ({
   terms: "0.00% APY · no monthly fee",
   version_id: "1",
   can_move: true,
+  cd: null,
   ...over,
 });
 
@@ -56,10 +57,12 @@ const version = (over: Partial<VersionRow>): VersionRow => ({
   min_opening: "",
   overdraft: "",
   withdrawals: "",
+  term: "",
+  penalty: "",
   summary: "0.00% APY · no monthly fee",
   created: "2026-12-04 by system",
   open_accounts: "1",
-  form: { apy: "0.00", monthly_fee: "", fee_waiver: "", min_opening: "", overdraft: "", withdrawals: "" },
+  form: { apy: "0.00", monthly_fee: "", fee_waiver: "", min_opening: "", overdraft: "", withdrawals: "", term_months: "", penalty_days: "" },
   ...over,
 });
 
@@ -271,4 +274,64 @@ test("a user sees their accounts but can't open one, and is pointed to External 
   expect(await screen.findByText("ACC-00000012", { selector: "a code" })).toBeTruthy();
   expect(screen.queryByText("+ Open account")).toBeNull();
   expect(screen.getByRole("link", { name: "External accounts" }).getAttribute("href")).toBe("/accounts/external");
+});
+
+test("a certificate of deposit: its term, what happens at maturity, and closing it early", async () => {
+  const cd = row({
+    id: "20",
+    account_ref: "ACC-00000020",
+    name: "Bob CD",
+    kind: "Certificate of deposit",
+    product: "1-Year CD v1",
+    can_move: false,
+    owner: "bob",
+    cd: {
+      started: "2026-12-06",
+      matures: "2027-12-06",
+      principal: "1,000.00",
+      at_maturity: "renew",
+      pay_out_to: "",
+      at_maturity_label: "Renews for another term",
+      grace_through: "",
+      can_change: true,
+    },
+  });
+  const calls = show("/accounts", (c) =>
+    c.path === "/accounts/api/accounts/20/certificate" && c.method === "GET"
+      ? Response.json({ balance: "1,010.00", accrued: "2.00", penalty: "9.00", payout: "1,003.00", penalty_free: "", currency: "USD" })
+      : c.method === "POST"
+        ? Response.json({ message: "Done.", id: "20" })
+        : c.path.startsWith("/accounts/api/accounts")
+          ? Response.json({ ...accounts, rows: [row({}), cd] })
+          : undefined,
+  );
+  expect((await screen.findByTestId("cd-term")).textContent).toBe("matures 2027-12-06 · renews for another term");
+  // No cash deposit into it, and it isn't moved.
+  const cdRow = screen.getByRole("link", { name: "ACC-00000020" }).closest("tr")!;
+  expect(within(cdRow).queryByText("Deposit…")).toBeNull();
+  expect(within(cdRow).queryByText("Move to…")).toBeNull();
+
+  // Pay out to the owner's checking account at maturity.
+  fireEvent.click(within(cdRow).getByText("At maturity…"));
+  fireEvent.change(within(cdRow).getByLabelText(/When it matures/), { target: { value: "ACC-00000012" } });
+  fireEvent.click(within(cdRow).getByRole("button", { name: "Save" }));
+  await screen.findByText("Done.");
+  expect(calls.filter((c) => c.method === "POST")[0]).toMatchObject({
+    path: "/accounts/api/accounts/20/certificate",
+    body: { at_maturity: "pay_out", pay_out_to: "ACC-00000012" },
+  });
+
+  // Closing early says what it pays first.
+  const close = within(cdRow).getByText("Close early…").closest("details")!;
+  close.open = true;
+  fireEvent(close, new Event("toggle"));
+  expect((await within(cdRow).findByTestId("cd-quote")).textContent).toBe(
+    "Pays 1,003.00 USD after a penalty of 9.00 (with 2.00 interest to date).",
+  );
+  fireEvent.click(within(cdRow).getByRole("button", { name: "Yes, close it" }));
+  await screen.findAllByText("Done.");
+  expect(calls.filter((c) => c.method === "POST")[1]).toMatchObject({
+    path: "/accounts/api/accounts/20/certificate/close",
+    body: { pay_to: "ACC-00000012" },
+  });
 });

@@ -18,6 +18,7 @@ mod audit;
 mod auth;
 mod billers;
 mod bindings;
+mod certificates;
 mod database;
 mod deposit_days;
 mod dormancy;
@@ -298,6 +299,7 @@ async fn main() -> anyhow::Result<()> {
         .merge(accounts::routes(state.clone()))
         .merge(ledger::routes(state.clone()))
         .merge(products::routes(state.clone()))
+        .merge(certificates::routes(state.clone()))
         .merge(deposit_days::routes(state.clone()))
         .merge(dormancy::routes(state.clone()))
         .merge(notices::routes(state.clone()))

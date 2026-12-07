@@ -4,6 +4,7 @@
 //! - [`accounts`]: accounts (US, UK and EU bank accounts and cards) and their rules.
 //! - [`account_rules`]: checks for routing numbers, sort codes, IBANs, BICs and cards.
 //! - [`billers`]: the biller directory, and how each biller is paid (check or ACH).
+//! - [`certificates`]: certificates of deposit (term deposits): their terms and penalty.
 //! - [`broker`]: the types the Broker returns and a typed client the web apps use to call it.
 //! - [`dates`]: payment dates, weekdays, and when a payment can no longer change.
 //! - [`instructions`]: payment instructions (payments, transfers, disbursements) and their rules.
@@ -53,6 +54,7 @@ pub mod accounts;
 pub mod bank_identity;
 pub mod billers;
 pub mod broker;
+pub mod certificates;
 pub mod correspondent;
 pub mod dates;
 pub mod deposit_days;

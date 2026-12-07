@@ -100,6 +100,8 @@ pub(crate) struct Row {
     pub(crate) terms: String,
     /// That version's id; else "".
     pub(crate) version_id: String,
+    /// A certificate of deposit's term.
+    pub(crate) certificate: Option<common::certificates::Certificate>,
     /// Admins: the owner's heading, on their first row.
     pub(crate) head: Option<OwnerHead>,
 }
@@ -163,6 +165,7 @@ impl From<Account> for Row {
                 .as_ref()
                 .map(|p| p.version_id.to_string())
                 .unwrap_or_default(),
+            certificate: a.certificate,
             head: None,
         }
     }

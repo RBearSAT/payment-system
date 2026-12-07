@@ -26,6 +26,9 @@
 //!    month isn't paid that month's interest (it had to be emptied to close).
 //!    Both are dated at the very end of D, so they're on that month's statement and
 //!    count toward the next day's balance.
+//! 3. Certificates of deposit (`certificates.rs`): owners of those maturing within 30
+//!    days are told, and those maturing on D + 1 renew or pay out, also dated at the end
+//!    of D.
 
 use std::time::Duration;
 
@@ -197,6 +200,10 @@ async fn close_day(conn: &mut PgConnection, actor: &Actor, day: NaiveDate) -> Re
             m.fees_waived
         ));
     }
+    // 3. Certificates of deposit maturing.
+    let cds = crate::certificates::day_closed(conn, actor, day, ends).await?;
+    detail.push_str("; ");
+    detail.push_str(&cds);
     audit::record(
         conn,
         actor,

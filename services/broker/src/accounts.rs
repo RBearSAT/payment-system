@@ -48,8 +48,9 @@ use common::{
         NewBillingAccount, NewExternalAccount, OpeningDeposit,
     },
     bank_identity::BankIdentity,
+    certificates::{AtMaturity, Certificate},
     notices::NoticeKind,
-    products::{AccountProduct, ProductTerms},
+    products::{AccountProduct, ProductKind, ProductTerms},
     sensitive::Sensitive,
 };
 use serde::Deserialize;
@@ -75,7 +76,8 @@ pub const PUBLIC_COLUMNS: &str = "family, id, account_ref, name, currency, statu
     created_at, updated_at, owner, biller_id, biller_name, paid_by, balance_minor, held_minor, \
     product_id, product_name, product_version_id, product_version, apy_bps, \
     monthly_fee_minor, fee_waiver_balance_minor, min_opening_minor, overdraft_limit_minor, \
-    monthly_withdrawal_limit";
+    monthly_withdrawal_limit, product_kind, term_months, penalty_days, cd_started_on, \
+    cd_matures_on, cd_principal_minor, cd_at_maturity, cd_pay_out_to, cd_grace_ends";
 
 /// Each family's own table (constants, so they're safe to splice into SQL).
 pub fn table(family: AccountFamily) -> &'static str {
@@ -151,6 +153,15 @@ pub struct Row {
     pub min_opening_minor: Option<i64>,
     pub overdraft_limit_minor: Option<i64>,
     pub monthly_withdrawal_limit: Option<i32>,
+    pub product_kind: Option<String>,
+    pub term_months: Option<i32>,
+    pub penalty_days: Option<i32>,
+    pub cd_started_on: Option<chrono::NaiveDate>,
+    pub cd_matures_on: Option<chrono::NaiveDate>,
+    pub cd_principal_minor: Option<i64>,
+    pub cd_at_maturity: Option<String>,
+    pub cd_pay_out_to: Option<String>,
+    pub cd_grace_ends: Option<chrono::NaiveDate>,
 }
 
 /// Parse an optional stored TEXT value into its enum.
@@ -170,6 +181,18 @@ impl Row {
             .map(|n| u16::try_from(n).map_err(|_| bad()))
             .transpose()?;
         let kind: AccountKind = self.kind.parse().map_err(AppError::Internal)?;
+        let product_kind: Option<ProductKind> = parse_opt(self.product_kind)?;
+        let certificate = match parse_opt::<AtMaturity>(self.cd_at_maturity)? {
+            Some(at_maturity) => Some(Certificate {
+                started_on: self.cd_started_on,
+                matures_on: self.cd_matures_on,
+                principal_minor: self.cd_principal_minor,
+                at_maturity,
+                pay_out_to: self.cd_pay_out_to,
+                grace_ends: self.cd_grace_ends,
+            }),
+            None => None,
+        };
         let family: AccountFamily = self.family.parse().map_err(AppError::Internal)?;
         if kind.family() != family {
             return Err(AppError::Internal(format!(
@@ -205,16 +228,19 @@ impl Row {
             updated_at: self.updated_at,
             balance_minor: self.balance_minor,
             held_minor: self.held_minor,
+            certificate,
             product: match (
                 self.product_id,
                 self.product_name,
                 self.product_version_id,
                 self.product_version,
+                product_kind,
             ) {
-                (Some(product_id), Some(name), Some(version_id), Some(version)) => {
+                (Some(product_id), Some(name), Some(version_id), Some(version), Some(kind)) => {
                     Some(AccountProduct {
                         product_id,
                         name,
+                        kind,
                         version_id,
                         version,
                         terms: ProductTerms {
@@ -224,6 +250,8 @@ impl Row {
                             min_opening_minor: self.min_opening_minor.unwrap_or(0),
                             overdraft_limit_minor: self.overdraft_limit_minor.unwrap_or(0),
                             monthly_withdrawal_limit: self.monthly_withdrawal_limit,
+                            term_months: self.term_months,
+                            penalty_days: self.penalty_days,
                         },
                     })
                 }
@@ -342,6 +370,7 @@ async fn create_bank(
 
     let mut tx = s.db.begin().await?;
     let fp = fingerprint_key::active(&mut tx, &s.keys.fingerprints).await?;
+    let mut certificate = false;
     let (account_type, version_id, limit, expiry) = match &new.details {
         NewBankAccountDetails::Deposit {
             account_type,
@@ -357,7 +386,8 @@ async fn create_bank(
                     common::money::format_amount(p.min_opening_minor, "USD")
                 )));
             }
-            (Some(p.kind), Some(p.version_id), None, None)
+            certificate = p.kind == ProductKind::Certificate;
+            (Some(p.kind.account_type()), Some(p.version_id), None, None)
         }
         NewBankAccountDetails::CreditCard { credit_limit_minor } => (
             None,
@@ -437,6 +467,10 @@ async fn create_bank(
             new.kind().label()
         )));
     };
+    if certificate {
+        // Before its opening deposit: that starts its term.
+        crate::certificates::open(&mut tx, &account_ref).await?;
+    }
     let account = load(&mut tx, AccountFamily::Bank, id, &Scope::All).await?;
     crate::bindings::bind_parties(&mut tx, &s.keys.binder, &[account.account_ref.as_str()]).await?;
     opened(&mut tx, &actor, &account).await?;

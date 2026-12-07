@@ -55,8 +55,9 @@ impl StatementLine {
             ("cash_deposit", _) if self.memo.is_empty() => "Cash deposit".into(),
             ("cash_deposit", _) => format!("Cash deposit: {}", self.memo),
             ("card_charge", _) => format!("Purchase: {}", self.memo),
-            // The month's interest or fee: its memo says which month.
-            ("interest" | "fee", _) => self.memo.clone(),
+            // The month's interest or fee (its memo says which month), or a certificate of
+            // deposit paid out (its memo says which, and why).
+            ("interest" | "fee" | "certificate", _) => self.memo.clone(),
             (_, Some(id)) => format!("Instruction #{id}"),
             (k, None) => k.to_string(),
         }

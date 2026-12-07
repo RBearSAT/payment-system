@@ -34,8 +34,8 @@ use chrono::{DateTime, Utc};
 use common::{
     accounts::{Account, AccountFamily, AccountKind, UsAccountType},
     products::{
-        NewProduct, NewProductVersion, Product, ProductMove, ProductStatus, ProductStatusChange,
-        ProductTerms, ProductVersion,
+        NewProduct, NewProductVersion, Product, ProductKind, ProductMove, ProductStatus,
+        ProductStatusChange, ProductTerms, ProductVersion, term_label,
     },
 };
 use serde::Deserialize;
@@ -78,6 +78,8 @@ struct VersionRow {
     min_opening_minor: i64,
     overdraft_limit_minor: i64,
     monthly_withdrawal_limit: Option<i32>,
+    term_months: Option<i32>,
+    penalty_days: Option<i32>,
     created_by: String,
     created_at: DateTime<Utc>,
     open_accounts: i64,
@@ -92,6 +94,8 @@ impl VersionRow {
             min_opening_minor: self.min_opening_minor,
             overdraft_limit_minor: self.overdraft_limit_minor,
             monthly_withdrawal_limit: self.monthly_withdrawal_limit,
+            term_months: self.term_months,
+            penalty_days: self.penalty_days,
         }
     }
 
@@ -110,7 +114,7 @@ impl VersionRow {
 
 const VERSION_COLUMNS: &str = "v.id, v.product_id, v.version, v.apy_bps, v.monthly_fee_minor, \
     v.fee_waiver_balance_minor, v.min_opening_minor, v.overdraft_limit_minor, \
-    v.monthly_withdrawal_limit, v.created_by, v.created_at, \
+    v.monthly_withdrawal_limit, v.term_months, v.penalty_days, v.created_by, v.created_at, \
     (SELECT count(*) FROM bank_accounts a \
      WHERE a.product_version_id = v.id AND a.status <> 'closed') AS open_accounts";
 
@@ -237,8 +241,9 @@ async fn insert_version(
     sqlx::query(
         "INSERT INTO deposit_product_versions (product_id, version, apy_bps,
              monthly_fee_minor, fee_waiver_balance_minor, min_opening_minor,
-             overdraft_limit_minor, monthly_withdrawal_limit, created_by)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+             overdraft_limit_minor, monthly_withdrawal_limit, term_months, penalty_days,
+             created_by)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
     )
     .bind(product_id)
     .bind(version)
@@ -248,6 +253,8 @@ async fn insert_version(
     .bind(t.min_opening_minor)
     .bind(t.overdraft_limit_minor)
     .bind(t.monthly_withdrawal_limit)
+    .bind(t.term_months)
+    .bind(t.penalty_days)
     .bind(actor.user()?)
     .execute(conn)
     .await?;
@@ -257,6 +264,16 @@ async fn insert_version(
 /// What the audit log says about a version's terms (none of them secret).
 fn describe(t: &ProductTerms) -> String {
     let usd = |m: i64| common::money::format_amount(m, "USD");
+    if let Some(term) = t.term_months {
+        return format!(
+            "{} term, APY {}.{:02}%, minimum opening {}, early-close penalty {} days' interest",
+            term_label(term),
+            t.apy_bps / 100,
+            t.apy_bps % 100,
+            usd(t.min_opening_minor),
+            t.penalty_days.unwrap_or(0)
+        );
+    }
     let mut parts = vec![
         format!("APY {}.{:02}%", t.apy_bps / 100, t.apy_bps % 100),
         format!("fee {}", usd(t.monthly_fee_minor)),
@@ -343,7 +360,7 @@ async fn add_version(
     // Locked, so two new versions can't both be numbered the same, and a deposit being
     // opened (which holds it FOR SHARE) gets the version that was current when it began.
     let product = lock_product(&mut tx, id).await?;
-    let kind: UsAccountType = product.kind.parse().map_err(AppError::Internal)?;
+    let kind: ProductKind = product.kind.parse().map_err(AppError::Internal)?;
     if product.status == ProductStatus::Retired.as_str() {
         return Err(AppError::Conflict(format!(
             "{} is retired: offer it again before changing its terms",
@@ -418,7 +435,7 @@ async fn change_status(
 /// The product a new deposit goes on, and its version then.
 pub struct ForNewDeposit {
     pub name: String,
-    pub kind: UsAccountType,
+    pub kind: ProductKind,
     pub version_id: i64,
     pub min_opening_minor: i64,
 }
@@ -464,14 +481,14 @@ pub async fn for_new_deposit(
             (None, None) => AppError::Internal("no product asked for".into()),
         });
     };
-    let kind: UsAccountType = kind.parse().map_err(AppError::Internal)?;
+    let kind: ProductKind = kind.parse().map_err(AppError::Internal)?;
     if status != ProductStatus::Active.as_str() {
         return Err(AppError::Conflict(format!(
             "{name} is retired: it isn't offered for new deposits"
         )));
     }
     if let Some(t) = account_type
-        && t != kind
+        && t != kind.account_type()
     {
         return Err(AppError::BadRequest(format!(
             "{name} is a {kind} product, not {t}"
@@ -664,10 +681,25 @@ async fn move_account(
             "deposit product version {version_id} doesn't exist"
         )));
     };
-    if account_type.as_deref() != Some(product_kind.as_str()) {
+    let before = accounts::load(&mut tx, AccountFamily::Bank, id, &Scope::All).await?;
+    let from_kind = before.product.as_ref().map(|p| p.kind);
+    // A certificate keeps the terms it began its term on until it matures.
+    if from_kind == Some(ProductKind::Certificate) {
+        return Err(AppError::Conflict(format!(
+            "{account_ref} is a certificate of deposit: it keeps its terms until it matures"
+        )));
+    }
+    let same_kind = match from_kind {
+        Some(k) => k.as_str() == product_kind,
+        None => account_type.as_deref() == Some(product_kind.as_str()),
+    };
+    if !same_kind {
         return Err(AppError::BadRequest(format!(
             "{account_ref} is a {} account: {name} is a {product_kind} product",
-            account_type.as_deref().unwrap_or("deposit")
+            from_kind.map_or_else(
+                || account_type.as_deref().unwrap_or("deposit").to_string(),
+                |k| k.as_str().to_string()
+            )
         )));
     }
     if product_status != ProductStatus::Active.as_str() {
@@ -675,7 +707,6 @@ async fn move_account(
             "{name} is retired: deposits can't move to it"
         )));
     }
-    let before = accounts::load(&mut tx, AccountFamily::Bank, id, &Scope::All).await?;
     sqlx::query(
         "UPDATE bank_accounts SET product_version_id = $1, updated_at = now() WHERE id = $2",
     )
