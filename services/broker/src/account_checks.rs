@@ -19,6 +19,8 @@
 //! | EXT ↔ EXT, BIL as debtor   | —    | refused |
 //! | a card (ACC or EXT) as debtor | — | refused: cards are only ever paid |
 //! | anything → EXT card        | —    | refused: a card from elsewhere is a bill (BIL-) under its issuer |
+//! | a certificate of deposit as debtor | — | refused: its money leaves only at maturity or by closing it |
+//! | anything → a funded certificate of deposit | — | refused: it takes money in once, at opening |
 //!
 //! **Cards are bills.** A card is paid, never paid from. The Bank's own cards (ACC- credit
 //! cards) are paid by book from Bill payments; a card issued elsewhere is added as a bill,
@@ -80,6 +82,8 @@ pub struct PartyAccount {
     pub at_this_bank: bool,
     /// For such a payee: the deposit account with its number, if there is one.
     pub book: Option<BookPayee>,
+    /// A certificate of deposit (a deposit on a certificate product).
+    pub certificate: bool,
 }
 
 /// The deposit account a payee at this Bank is paid into.
@@ -88,6 +92,8 @@ pub struct BookPayee {
     pub account_ref: String,
     pub owner: String,
     pub status: AccountStatus,
+    /// A certificate of deposit: never paid this way.
+    pub certificate: bool,
 }
 
 #[derive(sqlx::FromRow)]
@@ -101,6 +107,7 @@ struct AccountRow {
     status: String,
     scheme: Option<String>,
     biller_id: Option<i64>,
+    certificate: bool,
 }
 
 #[derive(sqlx::FromRow)]
@@ -130,7 +137,7 @@ pub async fn load(
     // id within each), so concurrent requests can't deadlock.
     let bills = sqlx::query_as::<_, AccountRow>(
         "SELECT account_ref, owner, NULL::bytea AS fingerprint, 'biller' AS kind, currency, status,
-                NULL::text AS scheme, biller_id
+                NULL::text AS scheme, biller_id, false AS certificate
          FROM billing_accounts
          WHERE account_ref = ANY($1)
          ORDER BY account_ref
@@ -155,7 +162,9 @@ pub async fn load(
     .collect();
     let bank = sqlx::query_as::<_, AccountRow>(
         "SELECT account_ref, owner, fingerprint, kind, currency, status,
-                NULL::text AS scheme, NULL::bigint AS biller_id
+                NULL::text AS scheme, NULL::bigint AS biller_id,
+                EXISTS (SELECT 1 FROM certificates c
+                        WHERE c.account_ref = bank_accounts.account_ref) AS certificate
          FROM bank_accounts
          WHERE account_ref = ANY($1) OR (kind = 'deposit' AND fingerprint = ANY($2))
          ORDER BY account_ref
@@ -177,13 +186,14 @@ pub async fn load(
                     account_ref: r.account_ref.clone(),
                     owner: r.owner.clone(),
                     status,
+                    certificate: r.certificate,
                 },
             ))
         })
         .collect();
     let external = sqlx::query_as::<_, AccountRow>(
         "SELECT account_ref, owner, book_fingerprint AS fingerprint, kind, currency, status,
-                scheme, NULL::bigint AS biller_id
+                scheme, NULL::bigint AS biller_id, false AS certificate
          FROM external_accounts
          WHERE account_ref = ANY($1)
          ORDER BY account_ref
@@ -246,6 +256,7 @@ fn party(r: AccountRow, payee_problem: Option<String>) -> Result<(String, PartyA
             owner: r.owner,
             at_this_bank: false,
             book: None,
+            certificate: r.certificate,
         },
     ))
 }
@@ -334,6 +345,19 @@ pub fn evaluate(p: &Parties<'_>, accounts: &HashMap<String, PartyAccount>) -> Re
         return Err(format!(
             "{} is a payee at this Bank: payees are only paid, never paid from",
             p.debtor
+        ));
+    }
+    if debtor.certificate {
+        return Err(format!(
+            "{} is a certificate of deposit: its money leaves only when it matures, or by \
+             closing it early",
+            p.debtor
+        ));
+    }
+    if creditor.certificate && creditor.status != AccountStatus::PendingFunding {
+        return Err(format!(
+            "{} is a certificate of deposit: it takes money in only once, when it opens",
+            p.creditor
         ));
     }
     if creditor
@@ -438,7 +462,11 @@ fn rail(p: &Parties<'_>, debtor: &PartyAccount, creditor: &PartyAccount) -> Resu
         // closed one reads like none, so the payer learns nothing about it.
         (_, UsBank) if creditor.at_this_bank => match &creditor.book {
             // A dormant deposit still takes money in.
-            Some(b) if matches!(b.status, AccountStatus::Active | AccountStatus::Dormant) => {
+            // A certificate of deposit is never paid this way.
+            Some(b)
+                if matches!(b.status, AccountStatus::Active | AccountStatus::Dormant)
+                    && !b.certificate =>
+            {
                 Ok(Rail::Book)
             }
             _ => Err(format!(
@@ -475,7 +503,7 @@ fn problem(side: &str, account_ref: &str, account: Option<&PartyAccount>) -> Opt
         // A dormant deposit takes money too, but pays none out until its owner reactivates it.
         AccountStatus::Dormant if side == "from" => {
             return Some(format!(
-                "{side} account {account_ref} is dormant (unused for {DORMANT_AFTER_MONTHS} months):                  its owner must reactivate it before it can pay anything out"
+                "{side} account {account_ref} is dormant (unused for {DORMANT_AFTER_MONTHS} months): its owner must reactivate it before it can pay anything out"
             ));
         }
         AccountStatus::PendingFunding | AccountStatus::Active | AccountStatus::Dormant => {}
@@ -503,6 +531,7 @@ mod tests {
             owner: "alice".into(),
             at_this_bank: false,
             book: None,
+            certificate: false,
         }
     }
 
@@ -844,6 +873,7 @@ mod book_payees {
             owner: owner.into(),
             at_this_bank: false,
             book: None,
+            certificate: false,
         }
     }
 
@@ -854,9 +884,33 @@ mod book_payees {
                 account_ref: r.into(),
                 owner: o.into(),
                 status,
+                certificate: false,
             }),
             ..acct(UsBank, owner)
         }
+    }
+
+    #[test]
+    fn a_certificate_pays_nothing_out_and_takes_money_in_once() {
+        let cd = |status| PartyAccount {
+            certificate: true,
+            status,
+            ..acct(Deposit, "bob")
+        };
+        let checking = acct(Deposit, "bob");
+        let out = eval(cd(Active), checking.clone()).unwrap_err();
+        assert!(out.contains("certificate of deposit"), "{out}");
+        // Waiting for its opening deposit: that's taken.
+        assert_eq!(eval(checking.clone(), cd(PendingFunding)), Ok(Rail::Book));
+        // Once funded: nothing more.
+        let more = eval(checking.clone(), cd(Active)).unwrap_err();
+        assert!(more.contains("only once"), "{more}");
+        // Nor through a payee with its number.
+        let mut to_cd = payee("bob", Some(("ACC-00000009", "bob", Active)));
+        if let Some(b) = to_cd.book.as_mut() {
+            b.certificate = true;
+        }
+        assert!(eval(checking, to_cd).is_err());
     }
 
     fn eval(debtor: PartyAccount, creditor: PartyAccount) -> Result<Rail, String> {

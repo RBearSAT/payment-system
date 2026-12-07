@@ -30,6 +30,14 @@ overdraft: string,
  */
 withdrawals: string, 
 /**
+ * Certificates: "1 year"; else "".
+ */
+term: string, 
+/**
+ * Certificates: "90 days' interest" (or "none"); else "".
+ */
+penalty: string, 
+/**
  * The terms in one line.
  */
 summary: string, 

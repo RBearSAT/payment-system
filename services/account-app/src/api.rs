@@ -11,6 +11,9 @@
 //! | POST   | `/accounts/{id}/deposit`  | `{amount, text}`: a cash deposit (admins)          |
 //! | POST   | `/accounts/{id}/charge`   | `{amount, text}`: a card charge (admins)           |
 //! | POST   | `/accounts/{id}/product`  | `{version_id}`: move a deposit to other terms (admins) |
+//! | GET    | `/accounts/{id}/certificate` | A certificate of deposit: what closing it now pays ([`CloseQuoteView`]) |
+//! | POST   | `/accounts/{id}/certificate` | `{at_maturity, pay_out_to}`: what happens at maturity |
+//! | POST   | `/accounts/{id}/certificate/close` | `{pay_to}`: close it early, into one of the owner's deposits |
 //!
 //! Opening a deposit also takes `product_id`, `opening_source` ("cash", ACC- or EXT-) and
 //! `opening_amount`; the products to choose from come with the list. Products themselves
@@ -27,6 +30,7 @@ use common::{
     accounts::{Account, AccountFamily, AccountKind, AccountStatus},
     bank_identity::CURRENCY,
     broker::BrokerError,
+    certificates::{AtMaturity, Certificate, EarlyClose, MaturityChoice},
     ledger::{CardCharge, CashDeposit},
     money::{format_amount, parse_amount},
     webapi::{ApiError, Done},
@@ -48,6 +52,11 @@ pub fn routes() -> Router<AppContext> {
         .route("/accounts/{id}/deposit", post(deposit))
         .route("/accounts/{id}/charge", post(charge))
         .route("/accounts/{id}/product", post(move_product))
+        .route(
+            "/accounts/{id}/certificate",
+            get(certificate_quote).post(choose_at_maturity),
+        )
+        .route("/accounts/{id}/certificate/close", post(close_certificate))
 }
 
 /// `GET /accounts/api/accounts`.
@@ -102,8 +111,56 @@ pub struct BankRow {
     pub terms: String,
     /// That version's id; else "".
     pub version_id: String,
-    /// Admins: a deposit not yet closed may move to other terms.
+    /// Admins: a deposit not yet closed may move to other terms (not a certificate).
     pub can_move: bool,
+    /// A certificate of deposit: its term, and what happens at maturity.
+    pub cd: Option<CdRow>,
+}
+
+/// A certificate of deposit's term, for its row.
+#[derive(Debug, Serialize, TS)]
+#[ts(export)]
+pub struct CdRow {
+    /// "2026-12-06", or "" until its opening deposit arrives.
+    pub started: String,
+    pub matures: String,
+    /// What it held when the term began: "1,000.00", or "".
+    pub principal: String,
+    /// "renew" or "pay_out".
+    pub at_maturity: String,
+    /// The deposit it pays out to; else "".
+    pub pay_out_to: String,
+    /// "Renews for another term" or "Pays out to ACC-00001001".
+    pub at_maturity_label: String,
+    /// After a renewal: the last day it may close without a penalty; else "".
+    pub grace_through: String,
+    /// Still open: its owner (or an admin) may change the choice or close it early.
+    pub can_change: bool,
+}
+
+impl CdRow {
+    fn of(c: &Certificate, status: AccountStatus, currency: &str) -> Self {
+        let date = |d: Option<chrono::NaiveDate>| d.map(|d| d.to_string()).unwrap_or_default();
+        Self {
+            started: date(c.started_on),
+            matures: date(c.matures_on),
+            principal: c
+                .principal_minor
+                .map(|m| format_amount(m, currency))
+                .unwrap_or_default(),
+            at_maturity: c.at_maturity.as_str().into(),
+            pay_out_to: c.pay_out_to.clone().unwrap_or_default(),
+            at_maturity_label: match (c.at_maturity, &c.pay_out_to) {
+                (AtMaturity::PayOut, Some(to)) => format!("Pays out to {to}"),
+                _ => "Renews for another term".into(),
+            },
+            grace_through: date(c.grace_ends.and_then(|g| g.pred_opt())),
+            can_change: matches!(
+                status,
+                AccountStatus::Active | AccountStatus::PendingFunding
+            ),
+        }
+    }
 }
 
 #[derive(Debug, Serialize, TS)]
@@ -117,6 +174,10 @@ pub struct AccountOwnerHeading {
 
 impl From<Row> for BankRow {
     fn from(r: Row) -> Self {
+        let cd = r
+            .certificate
+            .as_ref()
+            .map(|c| CdRow::of(c, r.status, &r.currency));
         Self {
             head: r.head.map(|h| AccountOwnerHeading {
                 owner: h.owner,
@@ -142,7 +203,10 @@ impl From<Row> for BankRow {
             can_unfreeze: r.can_unfreeze,
             can_close: r.can_close,
             can_reactivate: r.status == AccountStatus::Dormant,
-            can_move: !r.version_id.is_empty() && r.status != AccountStatus::Closed,
+            can_move: !r.version_id.is_empty()
+                && r.status != AccountStatus::Closed
+                && r.certificate.is_none(),
+            cd,
             product: r.product,
             terms: r.terms,
             version_id: r.version_id,
@@ -247,6 +311,101 @@ async fn change_status(
             let account = ctx.broker.get_account(AccountFamily::Bank, id).await?;
             Err(PageError::BadRequest(refusal(&account, next)).into())
         }
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// `GET /accounts/api/accounts/{id}/certificate`: what closing it now would pay.
+#[derive(Debug, Serialize, TS)]
+#[ts(export)]
+pub struct CloseQuoteView {
+    pub balance: String,
+    /// Interest since the month end, paid in as it closes.
+    pub accrued: String,
+    pub penalty: String,
+    /// What its owner gets.
+    pub payout: String,
+    /// Why there's no penalty, if there isn't one; else "".
+    pub penalty_free: String,
+    pub currency: String,
+}
+
+async fn certificate_quote(
+    State(ctx): State<AppContext>,
+    Path(id): Path<i64>,
+) -> Result<Json<CloseQuoteView>, ApiError> {
+    match ctx.broker.certificate_quote(id).await {
+        Ok(q) => Ok(Json(CloseQuoteView {
+            balance: format_amount(q.balance_minor, CURRENCY),
+            accrued: format_amount(q.accrued_minor, CURRENCY),
+            penalty: format_amount(q.penalty_minor, CURRENCY),
+            payout: format_amount(q.payout_minor, CURRENCY),
+            penalty_free: q.penalty_free.map(|w| capitalize(&w)).unwrap_or_default(),
+            currency: CURRENCY.into(),
+        })),
+        Err(BrokerError::Rejected(msg)) => Err(refused(msg)),
+        Err(e) => Err(e.into()),
+    }
+}
+
+#[derive(Deserialize)]
+struct ChoiceForm {
+    #[serde(default)]
+    at_maturity: String,
+    #[serde(default)]
+    pay_out_to: String,
+}
+
+async fn choose_at_maturity(
+    State(ctx): State<AppContext>,
+    Path(id): Path<i64>,
+    Json(form): Json<ChoiceForm>,
+) -> Result<Json<Done>, ApiError> {
+    let at_maturity: AtMaturity = form.at_maturity.trim().parse().map_err(refused)?;
+    let to = form.pay_out_to.trim().to_ascii_uppercase();
+    let choice = MaturityChoice {
+        at_maturity,
+        pay_out_to: (at_maturity == AtMaturity::PayOut && !to.is_empty()).then_some(to),
+    };
+    match ctx.broker.choose_at_maturity(id, &choice).await {
+        Ok(a) => Ok(done(
+            &a,
+            match &choice.pay_out_to {
+                Some(to) => format!("{} will pay out to {to} when it matures.", a.account_ref),
+                None => format!("{} will renew when it matures.", a.account_ref),
+            },
+        )),
+        Err(BrokerError::Rejected(msg)) => Err(refused(msg)),
+        Err(e) => Err(e.into()),
+    }
+}
+
+#[derive(Deserialize)]
+struct CloseForm {
+    #[serde(default)]
+    pay_to: String,
+}
+
+async fn close_certificate(
+    State(ctx): State<AppContext>,
+    Path(id): Path<i64>,
+    Json(form): Json<CloseForm>,
+) -> Result<Json<Done>, ApiError> {
+    let close = EarlyClose {
+        pay_to: form.pay_to.trim().to_ascii_uppercase(),
+    };
+    if close.pay_to.is_empty() {
+        return Err(refused("choose the account it's paid into".into()));
+    }
+    match ctx.broker.close_certificate(id, &close).await {
+        Ok(a) => Ok(done(
+            &a,
+            format!(
+                "{} is closed: its money went to {}.",
+                a.account_ref, close.pay_to
+            ),
+        )),
+        Err(BrokerError::Rejected(msg)) => Err(refused(msg)),
         Err(e) => Err(e.into()),
     }
 }

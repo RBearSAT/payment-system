@@ -3,11 +3,11 @@ import type { VersionRow } from "./VersionRow";
 
 export type ProductRow = { id: string, name: string, 
 /**
- * "checking" or "savings".
+ * "checking", "savings" or "certificate".
  */
 kind: string, 
 /**
- * "Checking" or "Savings".
+ * "Checking", "Savings" or "Certificate of deposit".
  */
 kind_label: string, 
 /**

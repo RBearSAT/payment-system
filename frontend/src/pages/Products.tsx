@@ -1,7 +1,8 @@
 // Deposit products (/accounts/products): the catalog a deposit opens on, from
 // /accounts/api/products. Everyone sees what's offered; an admin also sees retired
 // products and every version, adds products and new terms (a new version: deposits
-// already open keep theirs), and retires a product or offers it again.
+// already open keep theirs), and retires a product or offers it again. A certificate of
+// deposit has a term and an early-close penalty instead of a fee and limits.
 import { useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useSearchParams } from "react-router";
@@ -34,7 +35,24 @@ const noTerms: TermsForm = {
   min_opening: "",
   overdraft: "",
   withdrawals: "",
+  term_months: "",
+  penalty_days: "",
 };
+
+/// Which of the terms each kind of product has.
+const FIELDS: Record<string, (keyof TermsForm)[]> = {
+  checking: ["apy", "monthly_fee", "fee_waiver", "min_opening", "overdraft"],
+  savings: ["apy", "monthly_fee", "fee_waiver", "min_opening", "withdrawals"],
+  certificate: ["apy", "min_opening", "term_months", "penalty_days"],
+};
+
+/// The terms a product of `kind` has: the others blank, whatever was typed in them.
+export function termsFor(terms: TermsForm, kind: string): TermsForm {
+  const keep = FIELDS[kind] ?? FIELDS.checking;
+  const out = { ...noTerms };
+  for (const k of keep) out[k] = terms[k];
+  return out;
+}
 
 export function Products() {
   const [params] = useSearchParams();
@@ -92,8 +110,20 @@ export function Products() {
 }
 
 /// The terms' fields, shared by a new product and a new version.
-function TermsFields({ terms, set, currency }: { terms: TermsForm; set: (t: TermsForm) => void; currency: string }) {
-  const field = (name: keyof TermsForm, label: string, hint: string, placeholder: string) => (
+function TermsFields({
+  terms,
+  set,
+  currency,
+  kind,
+}: {
+  terms: TermsForm;
+  set: (t: TermsForm) => void;
+  currency: string;
+  kind: string;
+}) {
+  const shown = FIELDS[kind] ?? FIELDS.checking;
+  const field = (name: keyof TermsForm, label: string, hint: string, placeholder: string) =>
+    shown.includes(name) && (
     <label>
       {label} <span className="hint">{hint}</span>
       <input
@@ -113,6 +143,8 @@ function TermsFields({ terms, set, currency }: { terms: TermsForm; set: (t: Term
       {field("min_opening", "Minimum opening deposit", currency, "blank: none")}
       {field("overdraft", "Overdraft limit", `${currency}, checking`, "blank: none")}
       {field("withdrawals", "Withdrawals a month", "savings", "blank: no limit")}
+      {field("term_months", "Term", "months", "e.g. 12")}
+      {field("penalty_days", "Early-close penalty", "days' interest", "e.g. 90")}
     </>
   );
 }
@@ -125,7 +157,7 @@ function NewProduct({ currency, say }: { currency: string; say: Say }) {
   const [terms, setTerms] = useState<TermsForm>(noTerms);
   const [problem, setProblem] = useState<string | null>(null);
   const add = useMutation({
-    mutationFn: () => api.post<Done>(API, { name, kind, ...terms }),
+    mutationFn: () => api.post<Done>(API, { name, kind, ...termsFor(terms, kind) }),
     onSuccess: (done) => {
       setProblem(null);
       setName("");
@@ -155,9 +187,10 @@ function NewProduct({ currency, say }: { currency: string; say: Say }) {
           <select value={kind} onChange={(e) => setKind(e.target.value)}>
             <option value="checking">Checking</option>
             <option value="savings">Savings</option>
+            <option value="certificate">Certificate of deposit</option>
           </select>
         </label>
-        <TermsFields terms={terms} set={setTerms} currency={currency} />
+        <TermsFields terms={terms} set={setTerms} currency={currency} kind={kind} />
         <div className="wide">
           <button type="submit" disabled={add.isPending}>
             {add.isPending ? "Adding…" : "Add product"}
@@ -185,6 +218,7 @@ function Product({ p, admin, currency, say }: { p: ProductRow; admin: boolean; c
     },
   });
   const retired = p.status === "retired";
+  const cd = p.kind === "certificate";
   return (
     <section className="card product" aria-label={p.name}>
       <h2>
@@ -203,11 +237,21 @@ function Product({ p, admin, currency, say }: { p: ProductRow; admin: boolean; c
                 <tr>
                   <th>Version</th>
                   <th className="num">APY</th>
-                  <th className="num">Monthly fee</th>
-                  <th className="num">Waived from</th>
-                  <th className="num">Opening deposit</th>
-                  <th className="num">Overdraft</th>
-                  <th className="num">Withdrawals</th>
+                  {cd ? (
+                    <>
+                      <th>Term</th>
+                      <th>Early-close penalty</th>
+                      <th className="num">Opening deposit</th>
+                    </>
+                  ) : (
+                    <>
+                      <th className="num">Monthly fee</th>
+                      <th className="num">Waived from</th>
+                      <th className="num">Opening deposit</th>
+                      <th className="num">Overdraft</th>
+                      <th className="num">Withdrawals</th>
+                    </>
+                  )}
                   <th>Added</th>
                   <th className="num">Open accounts</th>
                 </tr>
@@ -217,11 +261,21 @@ function Product({ p, admin, currency, say }: { p: ProductRow; admin: boolean; c
                   <tr key={v.id}>
                     <td>v{v.version}</td>
                     <td className="num">{v.apy}</td>
-                    <td className="num">{v.monthly_fee || "—"}</td>
-                    <td className="num">{v.fee_waiver || "—"}</td>
-                    <td className="num">{v.min_opening || "—"}</td>
-                    <td className="num">{v.overdraft || "—"}</td>
-                    <td className="num">{v.withdrawals || "—"}</td>
+                    {cd ? (
+                      <>
+                        <td>{v.term}</td>
+                        <td>{v.penalty}</td>
+                        <td className="num">{v.min_opening || "—"}</td>
+                      </>
+                    ) : (
+                      <>
+                        <td className="num">{v.monthly_fee || "—"}</td>
+                        <td className="num">{v.fee_waiver || "—"}</td>
+                        <td className="num">{v.min_opening || "—"}</td>
+                        <td className="num">{v.overdraft || "—"}</td>
+                        <td className="num">{v.withdrawals || "—"}</td>
+                      </>
+                    )}
                     <td className="nowrap">{v.created}</td>
                     <td className="num">{v.open_accounts}</td>
                   </tr>
@@ -237,10 +291,10 @@ function Product({ p, admin, currency, say }: { p: ProductRow; admin: boolean; c
                 onSubmit={(e) => {
                   e.preventDefault();
                   say(null);
-                  write.mutate({ path: "versions", body: terms });
+                  write.mutate({ path: "versions", body: termsFor(terms, p.kind) });
                 }}
               >
-                <TermsFields terms={terms} set={setTerms} currency={currency} />
+                <TermsFields terms={terms} set={setTerms} currency={currency} kind={p.kind} />
                 <div className="wide">
                   <button className="small" disabled={write.isPending}>
                     Add v{p.current.version + 1}

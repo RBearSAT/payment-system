@@ -12,6 +12,7 @@ from .areas.base import accounts_tests, instruction_tests
 from .areas.billers import biller_switch_tests
 from .areas.book import book_payee_tests
 from .areas.cancel_change import cancel_change_tests
+from .areas.certificates import certificate_tests
 from .areas.correspondent import correspondent_tests
 from .areas.database import database_tests
 from .areas.deposit_close import deposit_close_tests
@@ -75,6 +76,8 @@ STEPS = [
     # After it: it moves the Broker's today on a year, then wakes every deposit it put to sleep.
     ("dormancy", lambda c: dormancy_tests(c["R"]), ()),
     ("notices", lambda c: notices_tests(c["R"]), ()),
+    # After them: it moves the Broker's today on past a CD's maturity, then wakes what went dormant.
+    ("certificates", lambda c: certificate_tests(c["R"]), ()),
     ("leak", lambda c: leak_tests(c["outbox"]), ("settlement", "migration")),
     ("tokens", lambda c: token_overlap_tests(), ()),
     # Last: afterwards the other Settlement apps, which hold only the old key, can't open
@@ -89,7 +92,7 @@ STEPS = [
 # shard's areas take about 60s on CI (`time:` at the end of a run shows them).
 SHARDS = [
     ("audit", "identity", "tls", "access", "database", "deposit-close", "idempotency", "notices"),
-    ("owners", "settlement", "book", "billers", "migration", "products", "funding", "interest", "dormancy", "tokens",
+    ("owners", "settlement", "book", "billers", "migration", "products", "funding", "interest", "dormancy", "certificates", "tokens",
      "rotation", "fingerprint-recovery"),
     ("fx", "correspondent", "recovery", "stuck-batches", "settlement-api", "ledger", "payment-dates",
      "cancel-change", "request-ids", "web", "web-fx", "bank", "api"),

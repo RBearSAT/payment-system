@@ -1,13 +1,15 @@
 // Account Management (/accounts): the Bank's own accounts (deposits and the credit cards
 // it issues), the status tabs, an admin's open-account form and actions (freeze,
 // close, cash deposit, card charge, give away), from /accounts/api/accounts. The same
-// page as services/account-app/templates/accounts.html.
+// page as services/account-app/templates/accounts.html. A certificate of deposit shows
+// its term, and its owner chooses what happens at maturity or closes it early.
 import { useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useSearchParams } from "react-router";
 import { ApiFailure, api } from "../api/client";
 import type { BankAccounts as Data } from "../api/generated/BankAccounts";
 import type { BankRow } from "../api/generated/BankRow";
+import type { CloseQuoteView } from "../api/generated/CloseQuoteView";
 import type { Done } from "../api/generated/Done";
 import type { ProductRow } from "../api/generated/ProductRow";
 import { ErrorCard, Layout } from "../Layout";
@@ -188,7 +190,7 @@ function OpenForm({ data, initial, say }: { data: Data; initial: Kind | null; sa
               Product
               <select value={form.product_id} onChange={field("product_id")} required>
                 {data.products.length === 0 && <option value="">No products are offered</option>}
-                {["checking", "savings"].map((kind) => {
+                {["checking", "savings", "certificate"].map((kind) => {
                   const of = data.products.filter((p) => p.kind === kind);
                   return (
                     of.length > 0 && (
@@ -306,7 +308,7 @@ function Rows({ data, say }: { data: Data; say: Say }) {
           </thead>
           <tbody>
             {data.rows.map((a) => (
-              <AccountRow key={a.id} a={a} admin={data.admin} products={data.products} say={say} />
+              <AccountRow key={a.id} a={a} admin={data.admin} products={data.products} rows={data.rows} say={say} />
             ))}
           </tbody>
         </table>
@@ -316,7 +318,19 @@ function Rows({ data, say }: { data: Data; say: Say }) {
   );
 }
 
-function AccountRow({ a, admin, products, say }: { a: BankRow; admin: boolean; products: ProductRow[]; say: Say }) {
+function AccountRow({
+  a,
+  admin,
+  products,
+  rows,
+  say,
+}: {
+  a: BankRow;
+  admin: boolean;
+  products: ProductRow[];
+  rows: BankRow[];
+  say: Say;
+}) {
   const queries = useQueryClient();
   const [owner, setOwner] = useState("");
   const [version, setVersion] = useState("");
@@ -382,6 +396,17 @@ function AccountRow({ a, admin, products, say }: { a: BankRow; admin: boolean; p
           ) : (
             a.limit
           )}
+          {a.cd && (
+            <>
+              <br />
+              <span className="muted" data-testid="cd-term">
+                {a.cd.matures
+                  ? `matures ${a.cd.matures} · ${a.cd.at_maturity_label.toLowerCase()}`
+                  : "term starts when its opening deposit arrives"}
+                {a.cd.grace_through && ` · no penalty through ${a.cd.grace_through}`}
+              </span>
+            </>
+          )}
         </td>
         <td className="num nowrap">
           {a.is_card && <span className="muted">owed </span>}
@@ -438,7 +463,8 @@ function AccountRow({ a, admin, products, say }: { a: BankRow; admin: boolean; p
               )}
             </div>
           )}
-          {admin && a.status === "active" && (
+          {a.cd?.can_change && <CdActions a={a} rows={rows} say={say} />}
+          {admin && a.status === "active" && !a.cd && (
             <details className="confirm">
               <summary className="small secondary">{a.is_card ? "Charge…" : "Deposit…"}</summary>
               <form className="confirm-box" onSubmit={post}>
@@ -526,6 +552,111 @@ function AccountRow({ a, admin, products, say }: { a: BankRow; admin: boolean; p
           )}
         </td>
       </tr>
+    </>
+  );
+}
+
+/// A certificate of deposit's own actions: what happens at maturity, and closing it early
+/// (with what that pays, asked for when the box opens). Its money goes only to another
+/// open deposit of the same owner.
+function CdActions({ a, rows, say }: { a: BankRow; rows: BankRow[]; say: Say }) {
+  const queries = useQueryClient();
+  const cd = a.cd!;
+  const deposits = rows.filter(
+    (r) =>
+      r.owner === a.owner &&
+      r.id !== a.id &&
+      !r.cd &&
+      !r.is_card &&
+      (r.status === "active" || r.status === "dormant"),
+  );
+  const [choice, setChoice] = useState(cd.at_maturity === "pay_out" ? cd.pay_out_to : "");
+  const [payTo, setPayTo] = useState(deposits[0]?.account_ref ?? "");
+  const [closing, setClosing] = useState(false);
+  const quote = useQuery({
+    queryKey: ["accounts", a.id, "certificate"],
+    queryFn: () => api.get<CloseQuoteView>(`${API}/${a.id}/certificate`),
+    enabled: closing,
+  });
+  const write = useMutation({
+    mutationFn: (w: { path: string; body: unknown }) => api.post<Done>(`${API}/${a.id}/${w.path}`, w.body),
+    onSuccess: (done) => say({ text: done.message, isError: false }),
+    onError: (e) => say({ text: said(e), isError: true }),
+    onSettled: () => void queries.invalidateQueries({ queryKey: ["accounts"] }),
+  });
+  const q = quote.data;
+  return (
+    <>
+      <details className="confirm">
+        <summary className="small secondary">At maturity…</summary>
+        <form
+          className="confirm-box"
+          onSubmit={(e) => {
+            e.preventDefault();
+            write.mutate({
+              path: "certificate",
+              body: choice ? { at_maturity: "pay_out", pay_out_to: choice } : { at_maturity: "renew" },
+            });
+          }}
+        >
+          <label>
+            When it matures{" "}
+            <select value={choice} onChange={(e) => setChoice(e.target.value)}>
+              <option value="">Renew for another term</option>
+              {deposits.map((r) => (
+                <option key={r.id} value={r.account_ref}>
+                  Pay out to {r.account_ref} ({r.product || r.kind})
+                </option>
+              ))}
+            </select>
+          </label>
+          <button className="small" disabled={write.isPending}>
+            Save
+          </button>
+        </form>
+      </details>
+      <details className="confirm" onToggle={(e) => setClosing(e.currentTarget.open)}>
+        <summary className="small danger">Close early…</summary>
+        <form
+          className="confirm-box"
+          onSubmit={(e) => {
+            e.preventDefault();
+            write.mutate({ path: "certificate/close", body: { pay_to: payTo } });
+          }}
+        >
+          {quote.error ? (
+            <span className="form-error">{said(quote.error)}</span>
+          ) : !q ? (
+            <span className="muted">Working out what it pays…</span>
+          ) : (
+            <span data-testid="cd-quote">
+              Pays {q.payout} {q.currency}
+              {q.penalty !== "0.00" ? ` after a penalty of ${q.penalty}` : ""}
+              {q.accrued !== "0.00" ? ` (with ${q.accrued} interest to date)` : ""}.
+              {q.penalty_free && ` ${q.penalty_free}: no penalty.`}
+            </span>
+          )}
+          {deposits.length === 0 ? (
+            <span className="muted">It needs an open checking or savings account to be paid into.</span>
+          ) : (
+            <>
+              <label>
+                Into{" "}
+                <select value={payTo} onChange={(e) => setPayTo(e.target.value)} required>
+                  {deposits.map((r) => (
+                    <option key={r.id} value={r.account_ref}>
+                      {r.account_ref} ({r.product || r.kind})
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <button className="small danger-solid" disabled={write.isPending || !q}>
+                Yes, close it
+              </button>
+            </>
+          )}
+        </form>
+      </details>
     </>
   );
 }

@@ -406,6 +406,46 @@ impl BrokerClient {
     }
 
     /// Reactivate a dormant deposit (its owner, or an admin; the Broker checks).
+    /// What closing certificate of deposit `id` now would pay (its owner or an admin).
+    pub async fn certificate_quote(
+        &self,
+        id: i64,
+    ) -> Result<crate::certificates::CloseQuote, BrokerError> {
+        self.send(
+            self.http
+                .get(self.url(&format!("/v1/bank-accounts/{id}/certificate"))),
+        )
+        .await
+    }
+
+    /// What happens to certificate of deposit `id` when it matures.
+    pub async fn choose_at_maturity(
+        &self,
+        id: i64,
+        choice: &crate::certificates::MaturityChoice,
+    ) -> Result<Account, BrokerError> {
+        self.send(
+            self.http
+                .put(self.url(&format!("/v1/bank-accounts/{id}/certificate")))
+                .json(choice),
+        )
+        .await
+    }
+
+    /// Close certificate of deposit `id` now, paying it into `pay_to`.
+    pub async fn close_certificate(
+        &self,
+        id: i64,
+        close: &crate::certificates::EarlyClose,
+    ) -> Result<Account, BrokerError> {
+        self.send(
+            self.http
+                .post(self.url(&format!("/v1/bank-accounts/{id}/certificate/close")))
+                .json(close),
+        )
+        .await
+    }
+
     pub async fn reactivate_account(&self, id: i64) -> Result<Account, BrokerError> {
         self.send(
             self.http

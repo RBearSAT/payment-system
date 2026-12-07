@@ -402,9 +402,11 @@ mod tests {
             updated_at: at,
             balance_minor: None,
             held_minor: None,
+            certificate: None,
             product: (kind == AccountKind::Deposit).then(|| AccountProduct {
                 product_id: 1,
                 name: "Basic Checking".into(),
+                kind: common::products::ProductKind::Checking,
                 version_id: 1,
                 version: 1,
                 terms: ProductTerms {
@@ -414,6 +416,8 @@ mod tests {
                     min_opening_minor: 0,
                     overdraft_limit_minor: 0,
                     monthly_withdrawal_limit: None,
+                    term_months: None,
+                    penalty_days: None,
                 },
             }),
         }

@@ -477,7 +477,8 @@ fingerprint keeps them from ever being issued twice.
   to someone else (the old and the new owner are both told, neither who the other is);
   when one of their payments fails, as it's sent or by the bank's result (its submitter
   and the owner of the account it was from); and when a month closes, that its statement
-  is ready (once per account and month). Each notice is written in the same transaction
+  is ready (once per account and month); and when a certificate of deposit matures in
+  30 days, and when it matures or is closed early. Each notice is written in the same transaction
   as the change it tells of, and names accounts by reference, never by number. They're
   personal: everyone, admins too, sees only their own. Every page's header shows
   **Notices** with the unread count, linking to Account Management's **Notices** page
@@ -492,6 +493,22 @@ fingerprint keeps them from ever being issued twice.
   retire and re-offer products; everyone sees the active ones. A deposit opened with just
   an `account_type` goes on the oldest active product of that type. The migration put
   existing deposits on Basic Checking and Basic Savings v1, which have neutral terms.
+- **Certificates of deposit** (`crates/common/src/certificates.rs`,
+  `services/broker/src/certificates.rs`). A product may be a `certificate`: a term in
+  months, a fixed APY, a minimum opening deposit and an early-close penalty of so many
+  days' interest (no fee, overdraft or withdrawal limit). To ACH and the bindings a CD
+  is a savings account. It's **funded once**: its term starts the day its opening
+  deposit arrives, it takes nothing more in, and it's never a payment's source (nor on
+  the payment forms' pickers). Interest compounds monthly like every deposit's, at its
+  version's rate for the whole term; admins can't move it to other terms. Its owner
+  chooses what happens **at maturity** (`PUT /v1/bank-accounts/{id}/certificate`):
+  renew (the default) for another term on the product's terms then, or pay out to one
+  of their own checking or savings accounts, which closes it. They get a notice 30 days
+  ahead and another when it matures; the day close does the rest. **Closing early**
+  (`POST …/certificate/close`, with `GET …/certificate` saying what it would pay) pays
+  the interest to date in, takes the penalty, capped at the interest earned this term so
+  the owner never gets back less than the term began with, and pays the rest out. No
+  penalty in the 10 days after a renewal. A CD never goes dormant.
 - **What the terms do now.** A product with a minimum needs an `opening_deposit` of at
   least that much. Its source is `"cash"`, posted as the deposit opens, or one of the
   owner's own accounts: an ACC- deposit, moved by book, or an EXT- US bank account,
@@ -1465,6 +1482,9 @@ instruction call also needs the person's identity token.
 | GET | `/v1/{family}`, `/v1/{family}/{id}` | app | That family, newest first (`?status=`, `?limit=`); one (ids are per family) |
 | PATCH | `/v1/{family}/{id}` | app | `{"status": "active" \| "frozen" \| "closed"}`; admins only |
 | POST | `/v1/bank-accounts/{id}/reactivate` | app | Wake a dormant deposit: its owner or an admin; 409 if it isn't dormant |
+| GET | `/v1/bank-accounts/{id}/certificate` | app | A CD: what closing it now would pay (balance, interest to date, penalty, payout); its owner or an admin |
+| PUT | `/v1/bank-accounts/{id}/certificate` | app | `{"at_maturity": "renew" \| "pay_out", "pay_out_to"?}`: what happens when it matures |
+| POST | `/v1/bank-accounts/{id}/certificate/close` | app | `{"pay_to"}`: close it early into one of its owner's checking or savings accounts |
 | GET | `/v1/notices` | app | The signed-in person's own notices, newest first, and how many are unread (`?limit=`, at most 100); 403 with no person |
 | GET | `/v1/notices/unread` | app | How many of their notices are unread |
 | POST | `/v1/notices/read` | app | `{"up_to": id}`: theirs up to that one are read; the unread count after |
@@ -1591,6 +1611,9 @@ Kubernetes.
 | POST | `/api/accounts/{id}/status`, `/owner` | Freeze / unfreeze / close; give it to someone else (admins) |
 | POST | `/api/accounts/{id}/deposit`, `/charge` | `{amount, text}`: a cash deposit or a card charge (admins) |
 | POST | `/api/accounts/{id}/product` | `{version_id}`: move a deposit to other terms (admins) |
+| GET | `/api/accounts/{id}/certificate` | A CD: what closing it now would pay |
+| POST | `/api/accounts/{id}/certificate` | `{at_maturity, pay_out_to}`: renew or pay out at maturity |
+| POST | `/api/accounts/{id}/certificate/close` | `{pay_to}`: close it early |
 | GET / POST | `/api/products` | The deposit products (`?status=`; admins: retired ones, every version and its open accounts); add one (`{name, kind, apy, monthly_fee, fee_waiver, min_opening, overdraft, withdrawals}`, as typed: admins) |
 | POST | `/api/products/{id}/versions`, `/status` | New terms (a new version), or `{status}`: retire / offer again (admins) |
 | GET | `/api/days` | The closed days, newest first, with each month end's interest and fees (`?limit=`, default 62; admins) |

@@ -26,10 +26,12 @@ const v1: VersionRow = {
   min_opening: "",
   overdraft: "",
   withdrawals: "6",
+  term: "",
+  penalty: "",
   summary: "0.50% APY · no monthly fee · 6 withdrawals a month",
   created: "2026-12-04 by system",
   open_accounts: "3",
-  form: { apy: "0.50", monthly_fee: "", fee_waiver: "", min_opening: "", overdraft: "", withdrawals: "6" },
+  form: { apy: "0.50", monthly_fee: "", fee_waiver: "", min_opening: "", overdraft: "", withdrawals: "6", term_months: "", penalty_days: "" },
 };
 const v2: VersionRow = {
   ...v1,
@@ -123,19 +125,21 @@ test("new terms start from the current ones; a refusal says why", async () => {
   const calls = show("/accounts/products", (c) =>
     c.method === "POST"
       ? Response.json(
-          { error: "bad_request", title: "Can't do that", message: "A savings product can't have an overdraft." },
+          { error: "bad_request", title: "Can't do that", message: "APY must be between 0.00% and 20.00%." },
           { status: 400 },
         )
       : undefined,
   );
   const card = await screen.findByRole("region", { name: "Basic Savings" });
   expect((within(card).getByLabelText(/^APY/) as HTMLInputElement).value).toBe("4.25");
-  fireEvent.change(within(card).getByLabelText(/^Overdraft limit/), { target: { value: "50" } });
+  // A savings product has no overdraft to set.
+  expect(within(card).queryByLabelText(/^Overdraft limit/)).toBeNull();
+  fireEvent.change(within(card).getByLabelText(/^APY/), { target: { value: "25" } });
   fireEvent.click(within(card).getByRole("button", { name: "Add v3" }));
-  expect(await within(card).findByText("A savings product can't have an overdraft.")).toBeTruthy();
+  expect(await within(card).findByText("APY must be between 0.00% and 20.00%.")).toBeTruthy();
   expect(calls.find((c) => c.method === "POST")).toMatchObject({
     path: "/accounts/api/products/2/versions",
-    body: { apy: "4.25", min_opening: "100.00", overdraft: "50", withdrawals: "6" },
+    body: { apy: "25", min_opening: "100.00", overdraft: "", withdrawals: "6" },
   });
 });
 
@@ -169,4 +173,36 @@ test("a user sees what's offered, without versions or actions", async () => {
   expect(card.querySelector("table")).toBeNull();
   expect(screen.queryByText("+ Add product")).toBeNull();
   expect(within(card).queryByText("Retire…")).toBeNull();
+});
+
+test("a certificate of deposit: a term and a penalty instead of a fee and limits", async () => {
+  const calls = show("/accounts/products", (c) =>
+    c.method === "POST" ? Response.json({ message: "1-Year CD added.", id: "9" }) : undefined,
+  );
+  await screen.findByRole("region", { name: "Basic Savings" });
+  const form = screen.getByText("+ Add product").closest("details")!;
+  fireEvent.change(within(form).getByLabelText("Name"), { target: { value: "1-Year CD" } });
+  // Typed for checking, then the kind changed: not sent.
+  fireEvent.change(within(form).getByLabelText(/^Monthly fee/), { target: { value: "5" } });
+  fireEvent.change(within(form).getByLabelText("Kind"), { target: { value: "certificate" } });
+  expect(within(form).queryByLabelText(/^Monthly fee/)).toBeNull();
+  expect(within(form).queryByLabelText(/^Withdrawals a month/)).toBeNull();
+  fireEvent.change(within(form).getByLabelText(/^APY/), { target: { value: "4.50" } });
+  fireEvent.change(within(form).getByLabelText(/^Minimum opening deposit/), { target: { value: "1000" } });
+  fireEvent.change(within(form).getByLabelText(/^Term/), { target: { value: "12" } });
+  fireEvent.change(within(form).getByLabelText(/^Early-close penalty/), { target: { value: "90" } });
+  fireEvent.click(within(form).getByRole("button", { name: "Add product" }));
+  expect(await screen.findByText("1-Year CD added.")).toBeTruthy();
+  expect(calls.find((c) => c.method === "POST")).toMatchObject({
+    path: "/accounts/api/products",
+    body: {
+      name: "1-Year CD",
+      kind: "certificate",
+      apy: "4.50",
+      min_opening: "1000",
+      term_months: "12",
+      penalty_days: "90",
+      monthly_fee: "",
+    },
+  });
 });

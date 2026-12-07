@@ -11,4 +11,12 @@ apy: string, monthly_fee: string, fee_waiver: string, min_opening: string, overd
 /**
  * A count, or blank for no limit.
  */
-withdrawals: string, };
+withdrawals: string, 
+/**
+ * Certificates only: the term, in months.
+ */
+term_months: string, 
+/**
+ * Certificates only: the early-close penalty, in days' interest.
+ */
+penalty_days: string, };
