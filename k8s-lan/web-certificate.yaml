@@ -1,0 +1,60 @@
+# The browser-facing certificate for bank.home.arpa, from the home network's own CA
+# rather than `certgen`'s: cert-manager asks a ClusterIssuer (default `step-ca`, an ACME
+# server such as smallstep's step-ca) for it, proves the name with an HTTP-01 challenge
+# through Traefik, keeps it in the `bank-home-arpa-tls` Secret and renews it well before
+# it ends. Traefik notices the new Secret by itself: nothing restarts.
+#
+# Needs, on the cluster (not in this repo): cert-manager, the ClusterIssuer, and the name
+# resolvable inside the cluster (step-ca must reach http://bank.home.arpa/.well-known/…),
+# e.g. a CoreDNS `hosts` entry pointing it at this computer.
+#
+# The services' own certificates (Traefik → Bank, apps → Broker, Broker → Postgres) are
+# still `certgen`'s, checked against k8s/certs/ca.crt: only the Ingress changes CA.
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: bank-home-arpa
+  namespace: payment-system
+spec:
+  secretName: bank-home-arpa-tls
+  dnsNames:
+    - bank.home.arpa
+  issuerRef:
+    group: cert-manager.io
+    kind: ClusterIssuer
+    name: step-ca
+  # step-ca issues for at most a day; renew with a third of it left.
+  duration: 24h
+  renewBefore: 8h
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+    rotationPolicy: Always
+  usages:
+    - server auth
+    - digital signature
+---
+# cert-manager answers the challenge from a short-lived pod in this namespace (port 8089),
+# which the default-deny would hide from Traefik. Only Traefik may reach it, and it
+# connects to nothing.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: acme-http01-solver
+  namespace: payment-system
+spec:
+  podSelector:
+    matchLabels:
+      acme.cert-manager.io/http01-solver: "true"
+  policyTypes: ["Ingress", "Egress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: traefik
+      ports:
+        - port: 8089
+  egress: []
