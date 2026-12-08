@@ -1270,9 +1270,12 @@ doesn't remove what's no longer in `k8s/`: delete a retired service by hand.
 
 `k8s-lan/` is the same deployment at **https://bank.home.arpa** (`home.arpa` is reserved
 for home networks), for a cluster on a Linux computer that the others browse to. It's
-`k8s/` plus that name on the Ingress (443, and the redirect from 80) and as the Bank's
-`PUBLIC_URL`; `certgen` puts the name in the Ingress certificate (`web`). The images are
-built elsewhere and shipped in, so the cluster's computer needs only k3s.
+`k8s/` with that name, and only that name, on the Ingress (443, and the redirect from 80)
+and as the Bank's `PUBLIC_URL`. Its browser certificate comes from the home network's own
+CA instead of `certgen`: cert-manager asks a ClusterIssuer named `step-ca` (an ACME server
+such as smallstep's step-ca) for it with an HTTP-01 challenge, and renews it
+(`k8s-lan/web-certificate.yaml`). The services' own certificates are still `certgen`'s.
+The images are built elsewhere and shipped in.
 
 ```bash
 # On the cluster's computer (Ubuntu, say): k3s, at a pinned version
@@ -1280,7 +1283,6 @@ curl -sfL https://get.k3s.io | sudo INSTALL_K3S_VERSION=v1.37.3+k3s1 sh -
 
 # From the computer that builds: the settings, keys and certificates (secrets: scp, never git)
 scp -r k8s k8s-lan server:paysys/              # k8s/*.env and k8s/certs/ included
-cargo run -p settlement-app -- certgen renew k8s/certs web   # if web.crt predates bank.home.arpa
 docker compose build
 docker save $(docker compose config --images | grep '^paysys-' | sort -u) | ssh server sudo k3s ctr images import -
 ssh server sudo k3s kubectl apply -k paysys/k8s-lan
@@ -1288,8 +1290,9 @@ ssh server sudo k3s kubectl apply -k paysys/k8s-lan
 
 On each computer that browses to it: point `bank.home.arpa` at the cluster's computer (a
 hosts-file line such as `192.168.1.50 bank.home.arpa`, or an entry in your router's DNS),
-and trust `k8s/certs/ca.crt`. After a rebuild, ship the images again and
-`rollout restart` as above.
+and trust the home network CA's root certificate. The cluster must resolve the name too, so
+the CA can fetch the challenge: e.g. a CoreDNS `hosts` entry (`coredns-custom`). After a
+rebuild, ship the images again and `rollout restart` as above.
 
 ### With Docker Compose
 
