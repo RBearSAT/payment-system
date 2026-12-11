@@ -9,7 +9,7 @@
 # release (13, trixie), so a binary never needs a newer glibc than the one it runs with.
 
 # ---- Build stage: full Rust toolchain ----
-FROM rust:1.100-trixie@sha256:e84068000361bf3d4a5ba2b7647f62893528b1eb9f847d7a23b493f5ce8ea254 AS build
+FROM rust:1.100-trixie@sha256:df62ac7989cb1de3fe91497ed50fdb5148534baafcb75bdabef0a5f7b965f7a2 AS build
 ARG SERVICE
 WORKDIR /src
 COPY . .
