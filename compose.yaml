@@ -273,7 +273,7 @@ services:
 
   db:
     # Pinned by digest (see k8s/db.yaml for how to upgrade).
-    image: postgres:17-trixie@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9
+    image: postgres:18-trixie@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
     restart: unless-stopped
     # As the image's postgres user, read-only, with no capabilities: start-postgres.sh
     # copies the key to /tmp, and the socket goes to /var/run/postgresql (both in memory).
@@ -289,8 +289,11 @@ services:
       POSTGRES_USER: ${POSTGRES_USER}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
       POSTGRES_DB: ${POSTGRES_DB}
+      # In a subfolder, as in Kubernetes (k8s/db.yaml). pgdata18: a Postgres 17 volume
+      # (the old `pgdata`) can't be opened by 18, so it starts on a fresh one.
+      PGDATA: /var/lib/postgresql/data/pgdata
     volumes:
-      - pgdata:/var/lib/postgresql/data
+      - pgdata18:/var/lib/postgresql/data
       - ./certs/db.crt:/certs/db.crt:ro
       - ./certs/db.key:/certs/db.key:ro
       # start-postgres.sh and pg_hba.conf, shared with Kubernetes.
@@ -310,6 +313,6 @@ networks:
     internal: true
 
 volumes:
-  pgdata:
+  pgdata18:
   outbox:
   mockstate:
