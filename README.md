@@ -1200,28 +1200,32 @@ same rules (`x-hardened` in `compose.yaml`).
 |---|---|---|
 | the services (`Dockerfile`) | `rust:*-trixie` | `debian:trixie-slim` (Debian 13) |
 | the frontend (`frontend/Dockerfile`) | `node:*-trixie-slim` | `nginxinc/nginx-unprivileged:*-alpine` |
-| Postgres | not built here | `postgres:18-trixie` |
+| Postgres (`postgres/Dockerfile`) | — | `postgres:18-trixie` (Debian 13), plus Debian's fixes |
 
-Third-party images are pinned by digest, so a rebuild starts from exactly what was
-tested. The services' own images are built locally (`docker compose build`) and run with
-`imagePullPolicy: Never`: they're never pulled from anywhere.
+Base images are pinned by digest, so a rebuild starts from exactly what was tested.
+Every image the system runs, Postgres included (`paysys-postgres`), is built locally
+(`docker compose build`) and run with `imagePullPolicy: Never`: none is pulled from
+anywhere at run time. The regression builds the same Postgres image.
 
 **Keeping them current:**
 
-- **Weekly, Dependabot** proposes new digests and tags for every base image. Postgres is
-  pinned in four places (`compose.yaml`, `k8s/db.yaml`, and the wait-for-db init
-  containers in `k8s/broker.yaml` and `k8s/identity.yaml`); one pull request updates all
-  four, only within Postgres 18 (a new major version can't open the cluster's data
-  directory without a dump and restore), and `tests/check_image_pins.py` fails CI if they
-  ever disagree. The regression reads its Postgres image from `k8s/db.yaml`. Merge these
-  once CI is green.
+- **Weekly, Dependabot** proposes new digests and tags for every base image. Postgres's
+  (only in `postgres/Dockerfile`) stays within Postgres 18: a new major version can't
+  open the cluster's data directory without a dump and restore (see "Upgrading
+  Postgres"). `tests/check_image_pins.py` fails CI if any base image isn't pinned. Merge
+  these once CI is green.
 - **Each build** applies Debian's and Alpine's security fixes itself (`apt-get upgrade`
-  and `apk upgrade` in the runtime `base` stages), without waiting for a new base image.
-- **Weekly, CI scans** those base stages with Trivy (`.github/workflows/images.yml`). It
-  fails on a HIGH or CRITICAL finding that has a fix, and reports Postgres's without
-  failing (its fixes come as a new digest). A red scan means rebuild and redeploy.
+  and `apk upgrade` in the runtime `base` stages, and in `postgres/Dockerfile`), without
+  waiting for a new base image. Docker caches that step: to pick up fixes released since
+  the last build, clear the layer cache first (`docker builder prune -af --filter
+  type=regular`; the cargo and npm caches are kept).
+- **Weekly, CI scans** those images with Trivy (`.github/workflows/images.yml`). It fails
+  on a HIGH or CRITICAL finding that has a fix. A red scan means rebuild and redeploy.
+  Postgres's `gosu` is skipped: a Go program used only to drop from root at startup,
+  whose Go findings apt can't fix, and Compose and Kubernetes start Postgres as its own
+  user, so it never runs there.
 - **Any time, locally:** `scripts/scan-images.sh` (from WSL or any Linux shell) scans the
-  images the cluster runs (`paysys-*:latest`) and the pinned Postgres with the same Trivy,
+  images the cluster runs (`paysys-*:latest`, Postgres included) with the same Trivy,
   prints a summary, and saves reports under `./trivy-reports/`. `--all` includes unfixed
   findings, `--severity` changes the levels, naming images scans just those. It exits 1
   if one of our images has findings.
@@ -1378,22 +1382,23 @@ directory were closed (they had no address); both keep their history.
 
 ### Upgrading Postgres
 
-A new major version (17 -> 18) can't open the old one's data directory, so Dependabot
-never proposes one: it's a pull request by hand that moves the four pins together and
-gives `PGDATA` in `k8s/db.yaml` a new subfolder (`pgdata18`). Once merged, on the
-cluster's computer, in a checkout of that commit:
+A new major version (18 -> 19) can't open the old one's data directory, so Dependabot
+never proposes one: it's a pull request by hand that changes the `FROM` in
+`postgres/Dockerfile` and gives `PGDATA` in `k8s/db.yaml` a new subfolder (`pgdata19`).
+Once merged, on the cluster's computer, in a checkout of that commit (not
+`paysys-deploy`, which would start the new version on the empty subfolder):
 
 ```bash
 scripts/pg-major-upgrade.sh --check    # first: changes nothing
 scripts/pg-major-upgrade.sh            # the k8s-lan overlay; or name another
 ```
 
-It stops the apps, counts every table's rows, dumps everything with the new version's
+It builds `paysys-postgres`, stops the apps, counts every table's rows, dumps everything with the new version's
 `pg_dumpall` (into `/data/paysys-backups`), starts Postgres on the new version in the
 empty subfolder, restores, and counts again. It starts the apps only if every count and
 role matches. The old data stays beside the new in the same volume: checking out the
-previous commit and `kubectl apply -k` goes back to it. Compose starts the new version
-on a fresh volume (`pgdata18`); the old `pgdata` volume can be removed.
+previous commit, rebuilding Postgres and `kubectl apply -k` goes back to it. Compose
+starts a new major on a fresh volume (rename `pgdata18` in `compose.yaml`).
 
 ## Tests
 

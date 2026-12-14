@@ -57,11 +57,9 @@ DB_CONTAINER = f"paysys-regression-{os.getpid()}"
 DB_URL = ""  # set in boot(): the Broker's own role (broker), TLS verified against our CA
 ADMIN_URL = ""  # set in main(): the database admin (a superuser), for `broker migrate` only
 BROKER_DB_PASSWORD = ""
-# The same Postgres image Compose and Kubernetes run: read from k8s/db.yaml, so it can't
-# drift (tests/check_image_pins.py checks the other copies agree with it).
-PG_IMAGE = re.search(r"image:\s*(postgres:\S+@sha256:[0-9a-f]{64})",
-                     open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "k8s", "db.yaml"),
-                          encoding="utf-8").read()).group(1)
+# The same Postgres image Compose and Kubernetes run: built from postgres/Dockerfile (the
+# official image, pinned there, plus Debian's fixes) by start_db().
+PG_IMAGE = "paysys-postgres:regression"
 CERTS = ""   # certgen output, set in main()
 # Card expiry dates are relative to today (the Broker checks against the UTC date).
 TODAY = datetime.datetime.now(datetime.timezone.utc).date()
@@ -1030,7 +1028,11 @@ def identity_setup(alice_pw):
 
 
 def start_db():
-    # Postgres with TLS, started the way Compose and Kubernetes start it.
+    # Postgres with TLS, from the image Compose and Kubernetes build, started the way they
+    # start it. A rebuild is quick: Docker reuses the cached layers until the pinned base
+    # image or the Dockerfile changes.
+    subprocess.run(["docker", "build", "-q", "-t", PG_IMAGE, os.path.join(REPO, "postgres")],
+                   check=True, stdout=subprocess.DEVNULL)
     pg = os.path.join(REPO, "k8s", "postgres")
     subprocess.run(["docker", "run", "-d", "--rm", "--name", DB_CONTAINER, "-e", "POSTGRES_USER=payments",
                     "-e", "POSTGRES_PASSWORD=regress", "-e", "POSTGRES_DB=payments",

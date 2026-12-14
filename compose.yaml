@@ -272,8 +272,9 @@ services:
     networks: [correspondent]
 
   db:
-    # Pinned by digest (see k8s/db.yaml for how to upgrade).
-    image: postgres:18-trixie@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
+    # The official Postgres plus Debian's fixes (postgres/Dockerfile, where it's pinned).
+    build: { context: ./postgres }
+    image: paysys-postgres:latest
     restart: unless-stopped
     # As the image's postgres user, read-only, with no capabilities: start-postgres.sh
     # copies the key to /tmp, and the socket goes to /var/run/postgresql (both in memory).

@@ -5,15 +5,17 @@
 # holding the images):
 #
 #   paysys-scan                            # in Ubuntu: ~/bin/paysys-scan links here
-#   ./scripts/scan-images.sh               # every paysys-* image, plus Postgres
+#   ./scripts/scan-images.sh               # every paysys-* image (Postgres included)
 #   ./scripts/scan-images.sh --all         # include findings with no fix yet
 #   ./scripts/scan-images.sh --severity CRITICAL,HIGH,MEDIUM
 #   ./scripts/scan-images.sh paysys-bank   # just the images you name
 #
 # What it scans:
 # - the images the cluster runs: paysys-*:latest, built locally (docker compose build)
-#   and run with imagePullPolicy: Never, so these are exactly what's deployed;
-# - Postgres, at the digest pinned in k8s/db.yaml.
+#   and run with imagePullPolicy: Never, so these are exactly what's deployed. Postgres
+#   is one of them (paysys-postgres, from postgres/Dockerfile). Its gosu is skipped, as
+#   in CI: a Go program used only to drop from root at startup, whose Go findings apt
+#   can't fix; Compose and Kubernetes start Postgres as its own user, so it never runs.
 #
 # Trivy runs as a container (pinned by digest, the same one CI uses in
 # .github/workflows/images.yml) against the Docker engine's socket, so nothing is
@@ -24,14 +26,13 @@
 # or --out DIR.
 #
 # Exit status: 1 if one of our images (paysys-*) has a finding at the chosen severity
-# (fixable ones only, unless --all); Postgres is reported but never fails, as in CI,
-# since its fixes come with a new digest from Dependabot. 2 on a usage or setup error.
+# (fixable ones only, unless --all); an image you name that isn't ours is reported but
+# never fails. 2 on a usage or setup error.
 
 set -euo pipefail
 
 TRIVY_IMAGE="aquasec/trivy:0.69.3@sha256:bcc376de8d77cfe086a917230e818dc9f8528e3c852f7b1aff648949b6258d1c"
 RANCHER_DOCKER="/mnt/c/Program Files/Rancher Desktop/resources/resources/linux/bin/docker"
-REPO="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
 
 severity="HIGH,CRITICAL"
 ignore_unfixed="--ignore-unfixed"
@@ -86,10 +87,6 @@ else
     exit 2
   fi
 fi
-if [ ${#named[@]} -eq 0 ]; then
-  pg="$(grep -oE 'postgres:[^ "]+@sha256:[0-9a-f]{64}' "$REPO/k8s/db.yaml" | head -1 || true)"
-  if [ -n "$pg" ]; then theirs+=("$pg"); else echo "warning: no Postgres pin found in k8s/db.yaml" >&2; fi
-fi
 
 stamp="$(date +%Y%m%d-%H%M%S)"
 out="${out:-$PWD/trivy-reports/$stamp}"
@@ -116,7 +113,8 @@ scan() {  # scan IMAGE ROLE(ours|theirs)
   # another WSL distro (Rancher Desktop's) that can't see this one's files.
   if ! d run --rm -v /var/run/docker.sock:/var/run/docker.sock -v trivy-cache:/root/.cache \
       "$TRIVY_IMAGE" image --quiet --skip-db-update --scanners vuln \
-      --severity "$severity" $ignore_unfixed --format json "$image" > "$out/$file.json"; then
+      --severity "$severity" $ignore_unfixed --skip-files usr/local/bin/gosu \
+      --format json "$image" > "$out/$file.json"; then
     echo "  scan failed" >&2
     summary+=("$(printf '%-48s %s' "$image" "SCAN FAILED")")
     [ "$role" = ours ] && failed=1

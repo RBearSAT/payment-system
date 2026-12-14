@@ -42,11 +42,11 @@ spec:
         seccompProfile: { type: RuntimeDefault }
       containers:
         - name: postgres
-          # Pinned by digest: the exact image tested (tests/regression.py reads it from here).
-          # Dependabot proposes new digests weekly, here and in broker.yaml, identity.yaml and
-          # compose.yaml in one pull request; tests/check_image_pins.py fails CI if they differ.
-          # 18-trixie: Postgres 18 on Debian 13, the same release as the services' images.
-          image: postgres:18-trixie@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
+          # The official Postgres plus Debian's fixes, built here (postgres/Dockerfile, where
+          # it's pinned by digest) and loaded into the cluster like the services' images;
+          # the regression builds and tests the same Dockerfile.
+          image: paysys-postgres:latest
+          imagePullPolicy: Never
           command: ["sh", "/etc/postgresql-custom/start-postgres.sh"]
           envFrom:
             - secretRef:
