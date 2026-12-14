@@ -1384,6 +1384,7 @@ gives `PGDATA` in `k8s/db.yaml` a new subfolder (`pgdata18`). Once merged, on th
 cluster's computer, in a checkout of that commit:
 
 ```bash
+scripts/pg-major-upgrade.sh --check    # first: changes nothing
 scripts/pg-major-upgrade.sh            # the k8s-lan overlay; or name another
 ```
 
