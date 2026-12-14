@@ -38,7 +38,7 @@ spec:
         seccompProfile: { type: RuntimeDefault }
       initContainers:
         - name: wait-for-db
-          image: postgres:17-trixie@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9
+          image: postgres:18-trixie@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
           command: ["sh", "-c", "until pg_isready -h db -p 5432; do echo waiting for db; sleep 2; done"]
           securityContext:
             runAsUser: 999

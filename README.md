@@ -1125,9 +1125,9 @@ it serves plain HTTP, and its callers log a warning.
 **Post-quantum key exchange.** The services' TLS (rustls on `aws-lc-rs`, set up by
 `common::server::install_crypto`) offers the hybrid X25519MLKEM768 first and falls back to
 X25519, so a recorded session can't be decrypted later by a quantum computer. Traefik and
-nginx offer it too, so every hop above uses it except **→ Postgres**: PostgreSQL 17 takes
-one classical curve (`ssl_ecdh_curve`, P-256), and ML-KEM needs PostgreSQL 18's
-`ssl_groups`. Certificates stay ECDSA P-256: post-quantum (ML-DSA) certificates aren't
+nginx offer it too, and Postgres 18 does through `ssl_groups`
+(`k8s/postgres/start-postgres.sh`), so every hop above uses it; the regression checks it
+for Postgres and the Broker. Certificates stay ECDSA P-256: post-quantum (ML-DSA) certificates aren't
 supported yet by browsers, Traefik, cert-manager or step-ca. A new `reqwest` client must
 be built after `install_crypto()` (as `internal_http_client` does), or it panics with "No
 provider set".
@@ -1200,7 +1200,7 @@ same rules (`x-hardened` in `compose.yaml`).
 |---|---|---|
 | the services (`Dockerfile`) | `rust:*-trixie` | `debian:trixie-slim` (Debian 13) |
 | the frontend (`frontend/Dockerfile`) | `node:*-trixie-slim` | `nginxinc/nginx-unprivileged:*-alpine` |
-| Postgres | not built here | `postgres:17-trixie` |
+| Postgres | not built here | `postgres:18-trixie` |
 
 Third-party images are pinned by digest, so a rebuild starts from exactly what was
 tested. The services' own images are built locally (`docker compose build`) and run with
@@ -1211,7 +1211,7 @@ tested. The services' own images are built locally (`docker compose build`) and 
 - **Weekly, Dependabot** proposes new digests and tags for every base image. Postgres is
   pinned in four places (`compose.yaml`, `k8s/db.yaml`, and the wait-for-db init
   containers in `k8s/broker.yaml` and `k8s/identity.yaml`); one pull request updates all
-  four, only within Postgres 17 (a new major version can't open the cluster's data
+  four, only within Postgres 18 (a new major version can't open the cluster's data
   directory without a dump and restore), and `tests/check_image_pins.py` fails CI if they
   ever disagree. The regression reads its Postgres image from `k8s/db.yaml`. Merge these
   once CI is green.
@@ -1375,6 +1375,24 @@ Accounts from before the three families became `EXT-` accounts with the same num
 and the Settlement app re-seals their numbers under the new reference by itself at
 start-up. External cards were closed when cards became bills, and bills from before the
 directory were closed (they had no address); both keep their history.
+
+### Upgrading Postgres
+
+A new major version (17 -> 18) can't open the old one's data directory, so Dependabot
+never proposes one: it's a pull request by hand that moves the four pins together and
+gives `PGDATA` in `k8s/db.yaml` a new subfolder (`pgdata18`). Once merged, on the
+cluster's computer, in a checkout of that commit:
+
+```bash
+scripts/pg-major-upgrade.sh            # the k8s-lan overlay; or name another
+```
+
+It stops the apps, counts every table's rows, dumps everything with the new version's
+`pg_dumpall` (into `/data/paysys-backups`), starts Postgres on the new version in the
+empty subfolder, restores, and counts again. It starts the apps only if every count and
+role matches. The old data stays beside the new in the same volume: checking out the
+previous commit and `kubectl apply -k` goes back to it. Compose starts the new version
+on a fresh volume (`pgdata18`); the old `pgdata` volume can be removed.
 
 ## Tests
 

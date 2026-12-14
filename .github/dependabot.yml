@@ -6,7 +6,7 @@ version: 2
 # Postgres is pinned in k8s/ (db.yaml, and the wait-for-db init containers) and in
 # compose.yaml: one pull request updates all of them, so they never disagree
 # (tests/check_image_pins.py fails CI if they do). Only new digests of the same major
-# version: a new major (17 -> 18) can't open the cluster's data directory, so it needs
+# version: a new major (18 -> 19) can't open the cluster's data directory, so it needs
 # a dump and restore or pg_upgrade, done by hand; CI wouldn't catch it, since the
 # regression always starts from an empty database.
 multi-ecosystem-groups:
