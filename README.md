@@ -1122,6 +1122,16 @@ In Kubernetes nothing crosses the cluster network unencrypted. Every service ser
 whenever `TLS_CERT` and `TLS_KEY` are set; without them (only sensible for `cargo run`)
 it serves plain HTTP, and its callers log a warning.
 
+**Post-quantum key exchange.** The services' TLS (rustls on `aws-lc-rs`, set up by
+`common::server::install_crypto`) offers the hybrid X25519MLKEM768 first and falls back to
+X25519, so a recorded session can't be decrypted later by a quantum computer. Traefik and
+nginx offer it too, so every hop above uses it except **→ Postgres**: PostgreSQL 17 takes
+one classical curve (`ssl_ecdh_curve`, P-256), and ML-KEM needs PostgreSQL 18's
+`ssl_groups`. Certificates stay ECDSA P-256: post-quantum (ML-DSA) certificates aren't
+supported yet by browsers, Traefik, cert-manager or step-ca. A new `reqwest` client must
+be built after `install_crypto()` (as `internal_http_client` does), or it panics with "No
+provider set".
+
 **Renewing, or a new service's certificate:** issue them again from the same CA, then
 re-apply (or restart, in Compose). `ca.crt` doesn't change, so nothing needs to trust
 anything new; a service key that leaked is replaced the same way. `renew` refuses a
