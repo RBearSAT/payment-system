@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# Move the cluster's Postgres to the major version k8s/db.yaml now names, by dump and
-# restore. A new major can't open the old one's data directory, so db.yaml gives each
-# major its own PGDATA subfolder in the same volume: the old data stays untouched beside
-# the new, as the fallback.
+# Move the cluster's Postgres to the major version postgres/Dockerfile now names, by
+# dump and restore. A new major can't open the old one's data directory, so k8s/db.yaml
+# gives each major its own PGDATA subfolder in the same volume: the old data stays
+# untouched beside the new, as the fallback.
 #
-# Run it on the cluster's computer, in a checkout of the commit that changes db.yaml
-# (the services' images are unchanged by it, so nothing needs building):
+# Run it on the cluster's computer, in a checkout of the commit that changes the
+# Dockerfile and db.yaml's PGDATA. It builds paysys-postgres itself (the services'
+# images are unchanged by such a commit) and loads it into the cluster at step 4:
 #
 #   scripts/pg-major-upgrade.sh [overlay]     # default: k8s-lan
 #   scripts/pg-major-upgrade.sh --check [overlay]
@@ -33,7 +34,8 @@ cd "$REPO"
 K="sudo k3s kubectl -n payment-system"
 BACKUPS=/data/paysys-backups
 
-NEW_IMAGE=$(grep -oP '^\s*image:\s*\Kpostgres:\S+' k8s/db.yaml | head -1)
+NEW_IMAGE=paysys-postgres:latest
+NEW_MAJOR=$(grep -oP '^FROM\s+postgres:\K[0-9]+' postgres/Dockerfile)
 NEW_PGDATA=$(grep -A1 'name: PGDATA' k8s/db.yaml | grep -oP 'value:\s*\K\S+')
 # The running database's credentials: kustomize's secretGenerator adds a content hash to
 # the name (db-credentials-<hash>), so take the name the StatefulSet uses now.
@@ -74,12 +76,14 @@ snapshot() {
 }
 
 old=$(psql_db -d postgres -c "SHOW server_version")
-echo "== from Postgres $old to $NEW_IMAGE (PGDATA $NEW_PGDATA)"
-current=$($K get sts db -o jsonpath='{.spec.template.spec.containers[0].image}')
-if [ "$current" = "$NEW_IMAGE" ]; then
-  echo "the cluster already runs $NEW_IMAGE: nothing to do" >&2
+echo "== from Postgres $old to $NEW_MAJOR (PGDATA $NEW_PGDATA)"
+if [ "${old%%.*}" = "$NEW_MAJOR" ]; then
+  echo "the cluster already runs Postgres $NEW_MAJOR: nothing to do" >&2
   exit 1
 fi
+# Built here, not yet loaded into the cluster (step 4 does that): until then a restart
+# of db-0 would still use the old version's image.
+sudo docker compose build -q db
 
 if $CHECK; then
   echo "== check: credentials from $SECRET (user $PGUSER)"
@@ -110,6 +114,7 @@ echo "== 3. dumping with $NEW_IMAGE's pg_dumpall"
 echo "   $DUMP ($(du -h "$DUMP" | cut -f1))"
 
 echo "== 4. Postgres on the new version"
+sudo docker save "$NEW_IMAGE" | sudo k3s ctr -n k8s.io images import - >/dev/null
 db_manifests | sudo k3s kubectl apply -f -
 $K rollout status sts/db --timeout=300s
 for _ in $(seq 60); do

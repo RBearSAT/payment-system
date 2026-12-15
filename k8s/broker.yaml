@@ -39,7 +39,8 @@ spec:
       # Wait for Postgres, then migrate it, before the Broker starts.
       initContainers:
         - name: wait-for-db
-          image: postgres:18-trixie@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
+          image: paysys-postgres:latest
+          imagePullPolicy: Never
           command: ["sh", "-c", "until pg_isready -h db -p 5432; do echo waiting for db; sleep 2; done"]
           # The image's postgres user, so pg_isready has a user name to give.
           securityContext:
