@@ -1113,7 +1113,7 @@ service is given it.
 
 | Hop | Protection |
 |---|---|
-| browser → Ingress (Kubernetes) | HTTPS (`web.crt`, HSTS with `includeSubDomains`); `http://` is redirected before reaching an app. Trust `ca.crt` in your browser, or accept the warning once |
+| browser → Ingress (Kubernetes) | HTTPS (`web.crt`, HSTS with `includeSubDomains`), TLS 1.2 or newer with AEAD cipher suites only (`k8s/traefik-tls.yaml`); `http://` is redirected before reaching an app. Trust `ca.crt` in your browser, or accept the warning once |
 | Ingress → Bank, frontend (Kubernetes) | HTTPS with each one's own certificate; Traefik trusts only `ca.crt` and checks the name (`k8s/traefik-backend-tls.yaml`) |
 | Bank → components, Identity, frontend | HTTPS, trusting only `ca.crt` (`BROKER_CA`) and checking the name |
 | components → Broker | HTTPS (`broker.crt`), trusting only `ca.crt`; no plain-HTTP fallback. This hop carries the tokens and sealed numbers, and full numbers while an account is opened |
