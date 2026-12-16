@@ -295,7 +295,7 @@ fn is_write(method: &Method) -> bool {
     !matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
 }
 
-/// A write from another site is refused, as for forms.
+/// A write not shown to come from our own pages is refused, as for forms.
 pub async fn same_origin(request: Request, next: Next) -> Response {
     if is_write(request.method()) && webapp::is_cross_origin(request.headers()) {
         tracing::warn!(path = %request.uri().path(), "cross-site API request refused");

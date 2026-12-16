@@ -13,9 +13,9 @@
 //! Everything but `/health` needs a session: the browser's `__Host-session` cookie,
 //! checked with Identity (see [`crate::session`]). Who signed in goes to the Broker with
 //! each call (their name and Identity's token), for its audit log. A write only works
-//! when sent from the Bank's own pages: one from another site is refused (see
-//! [`is_cross_origin`]), so a page elsewhere can't use a signed-in browser to create
-//! payments or write files.
+//! when sent from the Bank's own pages: one from another site, or that doesn't say where
+//! it's from, is refused (see [`is_cross_origin`]), so a page elsewhere can't use a
+//! signed-in browser to create payments or write files.
 
 use std::{
     env,
@@ -29,7 +29,7 @@ use axum::{
     extract::{ConnectInfo, Request, State},
     http::{
         HeaderMap, HeaderValue, Method, StatusCode,
-        header::{HOST, ORIGIN, RETRY_AFTER},
+        header::{HOST, ORIGIN, REFERER, RETRY_AFTER},
     },
     middleware::{self, Next},
     response::{Html, IntoResponse, Redirect, Response},
@@ -386,8 +386,8 @@ fn to_sign_in(app: &AppInfo, request: &Request) -> Response {
 
 // ---- Cross-site forms ----
 
-/// Refuse any request that changes something (anything but GET, HEAD, OPTIONS) when a
-/// browser says it came from another site.
+/// Refuse any request that changes something (anything but GET, HEAD, OPTIONS) unless
+/// its headers show it came from our own pages.
 async fn same_origin_forms(request: Request, next: Next) -> Response {
     let safe = matches!(
         *request.method(),
@@ -400,30 +400,34 @@ async fn same_origin_forms(request: Request, next: Next) -> Response {
     next.run(request).await
 }
 
-/// Whether a browser sent this request from a page on another origin.
+/// Whether this request can't be shown to come from one of our own pages. Used on writes.
 ///
 /// Browsers add `Sec-Fetch-Site` to every request; only `same-origin` (our own page)
 /// and `none` (typed in, or a bookmark) are ours. `same-site` is refused too: on
 /// `*.localhost` every app is the same site as the others. Older browsers send only
-/// `Origin`, which must then be this host. A request with neither isn't from a browser
-/// (curl, a script), and a cross-site attack needs a browser, so it's let through: the
-/// sign-in still applies.
+/// `Origin`, which must then be this host; some left even that off a form sent to their
+/// own site, and then `Referer` must be this host (our pages' `Referrer-Policy` sends it
+/// to ourselves).
+///
+/// A request with none of the three is refused. Being signed in is no defence where it
+/// matters most: a forged sign-in or sign-out needs no session. A script that posts here
+/// must send `Origin`.
 pub fn is_cross_origin(headers: &HeaderMap) -> bool {
     if let Some(site) = headers.get("sec-fetch-site") {
         return !matches!(site.as_bytes(), b"same-origin" | b"none");
     }
-    let Some(origin) = headers.get(ORIGIN) else {
-        return false;
+    let Some(from) = headers.get(ORIGIN).or_else(|| headers.get(REFERER)) else {
+        return true;
     };
-    // "http://payments.localhost" → "payments.localhost". "null" (sandboxed or
+    // "http://payments.localhost/page?x" → "payments.localhost". "null" (sandboxed or
     // privacy-sensitive pages) has no host, so it never matches.
-    let origin_host = origin
+    let from_host = from
         .to_str()
         .ok()
         .and_then(|o| o.split_once("://"))
-        .map(|(_, host)| host);
+        .and_then(|(_, rest)| rest.split(['/', '?', '#']).next());
     let host = headers.get(HOST).and_then(|h| h.to_str().ok());
-    match (origin_host, host) {
+    match (from_host, host) {
         (Some(o), Some(h)) => !o.eq_ignore_ascii_case(h),
         _ => true,
     }
@@ -860,7 +864,10 @@ mod tests {
                 (status, body["error"].as_str().unwrap().to_string(), cache)
             }
         };
-        let json = [("content-type", "application/json")];
+        let json = [
+            ("content-type", "application/json"),
+            ("sec-fetch-site", "same-origin"),
+        ];
         for path in [
             "/money/payments/api/app",
             "/money/payments/api",
@@ -878,7 +885,10 @@ mod tests {
             api(
                 "POST",
                 "/money/payments/api/x",
-                &[("content-type", "application/x-www-form-urlencoded")]
+                &[
+                    ("content-type", "application/x-www-form-urlencoded"),
+                    ("sec-fetch-site", "same-origin")
+                ]
             )
             .await,
             (415, "json_only".into(), "no-store".into())
@@ -975,7 +985,33 @@ mod tests {
             ("origin", "null"),
             ("host", "localhost")
         ])));
-        // Neither header: not a browser.
-        assert!(!is_cross_origin(&headers(&[("host", "localhost")])));
+        // No Origin either: Referer must be this host.
+        let referer = |url| headers(&[("referer", url), ("host", "bank.home.arpa")]);
+        for ours in [
+            "https://bank.home.arpa/identity/sign-in?return=/",
+            "https://bank.home.arpa",
+        ] {
+            assert!(!is_cross_origin(&referer(ours)), "{ours}");
+        }
+        for theirs in [
+            "https://evil.com/attack.html",
+            "https://evil.com/bank.home.arpa",
+            "https://evil.com?https://bank.home.arpa/",
+            "https://bank.home.arpa.evil.com/",
+            "https://bank.home.arpa@evil.com/",
+            "https://bank.home.arpa:8443/",
+            "about:blank",
+            "",
+        ] {
+            assert!(is_cross_origin(&referer(theirs)), "{theirs}");
+        }
+        // Origin decides when both are there.
+        assert!(is_cross_origin(&headers(&[
+            ("origin", "https://evil.com"),
+            ("referer", "https://bank.home.arpa/"),
+            ("host", "bank.home.arpa"),
+        ])));
+        // None of them: nothing shows it's ours.
+        assert!(is_cross_origin(&headers(&[("host", "localhost")])));
     }
 }

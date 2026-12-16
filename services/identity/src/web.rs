@@ -113,7 +113,8 @@ pub fn safe_return(wanted: Option<&str>, prefixes: &[String]) -> String {
 #[derive(Clone)]
 pub(crate) struct Me(pub(crate) Session);
 
-/// Refuse anything but GET / HEAD that a browser says came from another site.
+/// Refuse anything but GET / HEAD / OPTIONS unless it's shown to come from our own pages:
+/// sign-in and sign-out included, which a forged form could reach without a session.
 async fn same_origin_forms(request: Request, next: Next) -> Response {
     let safe = matches!(
         *request.method(),
