@@ -17,6 +17,8 @@ metadata:
   annotations:
     traefik.ingress.kubernetes.io/router.entrypoints: websecure
     traefik.ingress.kubernetes.io/router.tls: "true"
+    # <namespace>-<name>@kubernetescrd: the TLSOption in traefik-tls.yaml (AEAD ciphers only).
+    traefik.ingress.kubernetes.io/router.tls.options: payment-system-bank-tls@kubernetescrd
 spec:
   ingressClassName: traefik
   tls:
