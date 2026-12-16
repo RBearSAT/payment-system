@@ -129,13 +129,22 @@ def credentials(auth):
     return name, pw
 
 
+def from_our_page(method, h):
+    """Say a write comes from the app's own page, as a browser does (the apps refuse one
+    that doesn't say), unless the test sets one of these headers itself. A header set to
+    None isn't sent: {"sec-fetch-site": None} is a write that says nothing."""
+    if method not in ("GET", "HEAD", "OPTIONS") and not {"sec-fetch-site", "origin", "referer"} & set(h):
+        h["sec-fetch-site"] = "same-origin"
+    return {k: v for k, v in h.items() if v is not None}
+
+
 def req(port, method, path, body=None, headers=None, form=None, raw=None, anon=False, exact=False):
     """One HTTP request. A component's `path` is relative to its base (unless `exact`),
     and it's sent with alice's session unless `anon` or `headers` has its own cookie.
     `headers` may name someone with "authorization: Basic name:password" instead: they
     sign in at Identity first, and the request carries their fresh session (or none, if
     the sign-in was refused)."""
-    h = dict(headers or {})
+    h = from_our_page(method, dict(headers or {}))
     if port in BASE_OF:
         if not exact:
             path = under(port, path)
@@ -923,7 +932,7 @@ R_GLOBAL = {}
 
 def ident(method, path, form=None, cookie=None, headers=None, port=None, body=None):
     """A request to Identity: (status, headers (lower-cased), text). No Basic sign-in."""
-    h = dict(headers or {})
+    h = from_our_page(method, dict(headers or {}))
     if cookie:
         h["cookie"] = f"__Host-session={cookie}"
     data = None

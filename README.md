@@ -822,8 +822,11 @@ origin), `ACH_ODFI_NAME` and `ACH_COMPANY_ID`; at the correspondent, from
 ### Who may do what
 
 - **People** sign in at Identity and get a session (below). Every page and API of every
-  component needs one; only `/health` and the stylesheet are open. A write sent from
-  another site is refused (403), so a page elsewhere can't use a signed-in browser.
+  component needs one; only `/health` and the stylesheet are open. A write, sign-in and
+  sign-out included, must show it came from the Bank's own pages (`Sec-Fetch-Site`, else
+  `Origin`, else `Referer`); one from another site, or with none of the three, is refused
+  (403), so a page elsewhere can't use someone's browser. A script that posts to these
+  pages must send `Origin`; the Broker's API isn't affected.
 - **The Bank** passes requests on, but never the browser's `Authorization`,
   `X-Acting-User`, `X-Identity-Token`, `X-Forwarded-*`, `Forwarded` or `X-Request-Id`
   headers: it sets `X-Forwarded-For` to the address it saw. It refuses paths that aren't

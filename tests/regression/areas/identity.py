@@ -55,6 +55,23 @@ def identity_tests():
     s, _, _ = ident("POST", "/identity/sign-in", form={"name": "alice", "password": alice_pw},
                     headers={"sec-fetch-site": "cross-site"})
     check("a sign-in form sent from another site is refused (403)", s == 403, str(s))
+    # Through the Bank, as a browser's would come: sign-in and sign-out need no session, so
+    # only these headers stop a forged one.
+    for label, where in (("only a Referer of another site", {"referer": "https://evil.example/attack.html"}),
+                         ("nothing that says where it's from", {"sec-fetch-site": None})):
+        s, h, _ = ident("POST", "/identity/sign-in", form={"name": "alice", "password": alice_pw},
+                        headers=where, port=P["bank"])
+        check(f"a sign-in with {label} is refused (403), even with the right password",
+              s == 403 and "set-cookie" not in h, str(s))
+        s, h, _ = ident("POST", "/identity/sign-out", form={}, cookie=alice, headers=where, port=P["bank"])
+        check(f"a sign-out with {label} is refused (403), the cookie kept",
+              s == 403 and "set-cookie" not in h, str(s))
+    s, _, _ = ident("GET", "/identity/api/account", cookie=alice)
+    check("... and the session still works", s == 200, str(s))
+    s, h, _ = ident("POST", "/identity/sign-in", form={"name": "alice", "password": alice_pw},
+                    headers={"referer": f"http://127.0.0.1:{P['bank']}/identity/sign-in"}, port=P["bank"])
+    check("a sign-in with only our own Referer (an older browser) works",
+          s == 303 and session_of(h) is not None, str(s))
     s, _, _ = ident("POST", "/identity/api/account/sign-out-everywhere", cookie=alice, body={},
                     headers={"sec-fetch-site": "same-site"})
     check("... and so is any write from another app on the same site (403)", s == 403, str(s))
