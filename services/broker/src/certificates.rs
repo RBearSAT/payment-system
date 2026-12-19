@@ -175,7 +175,8 @@ async fn term(conn: &mut PgConnection, account_ref: &str) -> Result<Term, AppErr
 }
 
 /// Interest `account_ref` earned since the last month end, to the cent: what the month
-/// end would pay, paid as it closes instead.
+/// end would pay. Paid as it closes instead, or, when it renews, counted in what the new
+/// term begins with.
 async fn accrued_since_month_end(
     conn: &mut PgConnection,
     account_ref: &str,
@@ -691,7 +692,13 @@ async fn mature(
     let grace_ends = started
         .checked_add_days(Days::new(GRACE_DAYS))
         .ok_or_else(|| AppError::Internal("a day out of range".into()))?;
-    let principal = ledger::posted(conn, r).await?;
+    // What it holds as the new term begins: its interest since the last month end too.
+    // That's only posted at the next one, but the old term earned it, so it isn't the
+    // new term's to lose to an early-close penalty.
+    let principal = ledger::posted(conn, r)
+        .await?
+        .checked_add(accrued_since_month_end(conn, r).await?)
+        .ok_or_else(|| AppError::Internal("balance out of range".into()))?;
     if version_id != cd.version_id {
         sqlx::query(
             "UPDATE bank_accounts SET product_version_id = $2, updated_at = now()

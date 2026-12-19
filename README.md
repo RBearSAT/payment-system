@@ -507,7 +507,8 @@ fingerprint keeps them from ever being issued twice.
   ahead and another when it matures; the day close does the rest. **Closing early**
   (`POST …/certificate/close`, with `GET …/certificate` saying what it would pay) pays
   the interest to date in, takes the penalty, capped at the interest earned this term so
-  the owner never gets back less than the term began with, and pays the rest out. No
+  the owner never gets back less than the term began with (after a renewal that includes
+  what the old term earned, posted yet or not), and pays the rest out. No
   penalty in the 10 days after a renewal. A CD never goes dormant.
 - **What the terms do now.** A product with a minimum needs an `opening_deposit` of at
   least that much. Its source is `"cash"`, posted as the deposit opens, or one of the
