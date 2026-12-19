@@ -881,11 +881,38 @@ to 256 characters with no space at either end, have at least 6 different charact
 be one piece repeated, not contain the person's name, and not contain a very common
 password or keyboard run.
 
-**Sign-in limits** (`crates/common/src/throttle.rs`), so passwords can't be guessed
-quickly:
+**Authenticator codes** (`services/identity/src/mfa.rs`, `pending.rs`). Everyone signs in
+with their password and then a 6-digit code from an authenticator app (TOTP, RFC 6238,
+with **HMAC-SHA-256**, every 30 seconds, one step either side, each code usable once).
 
-- **5 wrong passwords in a row** for a name, from one address: then one more try a
-  minute, even with the right password. A right one clears it. It's per address, so
+- **The password alone is never answered.** The first step checks it but always goes on
+  to the code page. Whether it was right is kept only in the `pending_sign_ins` table (by
+  the SHA-256 of a one-time `__Host-signin` cookie, for 5 minutes, used once). The second
+  step says either that you're in or that the name, password and code don't match.
+- **Setting up** takes a one-use **setup code**, good for 7 days: adding someone shows
+  theirs, `add-admin` prints it, and an admin can issue a new one on the Users page (not
+  for themselves), which resets that person's app and ends their sessions. Give it in
+  person. Entered in place of the app's code, it shows a QR code; the app's first code
+  finishes it. Some apps ignore the algorithm and make SHA-1 codes: their first code
+  never matches, so use another app.
+- **Recovery codes.** Setting up shows 10, once. Each signs you in once in place of the
+  app's code; **Your account** makes new ones, with a code from the app.
+- **At rest.** App secrets are sealed (XChaCha20-Poly1305) with `IDENTITY_TOTP_KEY`, tied
+  to their user; setup and recovery codes are kept only as SHA-256.
+
+An admin who can't sign in (or anyone, with access to the cluster) gets a new setup code
+from the command line:
+
+```bash
+kubectl -n payment-system exec deploy/identity -c identity -- service setup-code <name>  # Kubernetes
+docker compose exec identity service setup-code <name>                                  # Compose
+```
+
+**Sign-in limits** (`crates/common/src/throttle.rs`), so passwords and codes can't be
+guessed quickly:
+
+- **5 wrong sign-ins in a row** (a wrong password, code or both) for a name, from one
+  address: then one more try a minute, even with the right ones. Signing in clears it. It's per address, so
   someone guessing elsewhere can't lock a person out.
 - **30 attempts that aren't right a minute** from one address, whatever the names.
 - Either way the page shows **Too many sign-in attempts** (429) with how long to wait.
@@ -904,7 +931,7 @@ new password, and disable or re-enable them. Nobody is deleted, so a name in the
 always means the same person. An admin can't disable or demote themselves, so there's
 always one admin. **Everyone** can change their own password and see and end their
 sessions on **Your account**. **The first admin** comes from the command line, with a
-password typed twice (hidden):
+password typed twice (hidden). It prints their setup code:
 
 ```bash
 kubectl -n payment-system exec -it deploy/identity -c identity -- service add-admin <name>  # Kubernetes
@@ -962,6 +989,7 @@ cargo run -p identity -- keygen            # Identity's own
 | `IDENTITY_PUBLIC_KEY` | Broker | checks them |
 | `SESSION_CHECK_TOKEN` | Identity, the Bank, every component | asking Identity whether a session is good |
 | `IDENTITY_DB_PASSWORD` | Identity | its own database login |
+| `IDENTITY_TOTP_KEY` | **Identity only** | seals the authenticator apps' secrets; if it's lost, everyone sets up their app again |
 
 If the seal keys don't match, the Settlement page says so and won't write files. Losing
 the private key means the stored numbers can't be decrypted again: keep a copy safe.
@@ -1573,15 +1601,19 @@ are sent to `/money/transfers` (308).
 
 | Method | Path | Who | What |
 |---|---|---|---|
-| GET / POST | `/identity/sign-in` | anyone | The form; `?return=<path>` says where to go after. Sets `__Host-session` |
+| GET / POST | `/identity/sign-in` | anyone | Name and password; `?return=<path>` says where to go after. Always goes on to the code |
+| GET / POST | `/identity/sign-in/code` | a waiting sign-in | `code`: the app's, a recovery code or a setup code. Sets `__Host-session` |
+| GET / POST | `/identity/setup` | after a setup code | The QR code; the app's first `code` finishes it and shows the recovery codes |
 | POST | `/identity/sign-out` | anyone | End this browser's session, clear the cookie |
 | GET | `/identity/api/account` | signed in | Who you are, your sessions |
 | POST | `/identity/api/account/password` | signed in | `{current_password, new_password, confirm_password}`: other sessions end |
+| POST | `/identity/api/account/recovery-codes` | signed in | `{code}` from your app: 10 new recovery codes, the old ones gone |
 | POST | `/identity/api/account/sessions/{id}/end` | signed in | End one of your other sessions |
 | POST | `/identity/api/account/sign-out-everywhere` | signed in | End all of yours |
 | GET / POST | `/identity/api/users` | admins | List; add someone (`{name, role, password, confirm_password}`) |
 | POST | `/identity/api/users/{id}` | admins | `{to}`: `admin`, `user`, `disable` or `enable` |
 | POST | `/identity/api/users/{id}/password` | admins | Set their password; their sessions end |
+| POST | `/identity/api/users/{id}/setup-code` | admins | Not for yourself: reset their app, a new setup code; their sessions end |
 | POST | `/internal/sessions/validate` | `SESSION_CHECK_TOKEN` | `{"session"}` → 200 `{user, role, expires_at, token}` or 401 (not routed by the Bank) |
 | GET | `/health`, `/health/db` | none | Process / database |
 
