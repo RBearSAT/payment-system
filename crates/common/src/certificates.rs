@@ -53,7 +53,7 @@ pub struct Certificate {
     /// renewal. None until it's funded.
     pub started_on: Option<NaiveDate>,
     pub matures_on: Option<NaiveDate>,
-    /// What it held when the term began.
+    /// What it held when the term began, interest earned but not yet posted included.
     pub principal_minor: Option<i64>,
     pub at_maturity: AtMaturity,
     /// For [`AtMaturity::PayOut`]: the deposit it's paid into.
