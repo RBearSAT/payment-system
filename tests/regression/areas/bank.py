@@ -54,9 +54,9 @@ def bank_tests():
     check("a deep link without a session goes to sign in",
           loc == "/identity/sign-in?return=/money/transfers%3Fstatus%3Dpending", loc)
     alice_pw = credentials(H.WEB_AUTH)[1]
-    s, _, _, loc = req(b, "POST", "/identity/sign-in", anon=True,
-                       form={"name": "alice", "password": alice_pw, "return": "/money/transfers?status=pending"})
-    check("... and signing in through the Bank goes back to it",
+    _, s, h, _ = sign_in_steps("alice", alice_pw, ret="/money/transfers?status=pending", port=b)
+    loc = h.get("location", "")
+    check("... and signing in through the Bank (password, then code) goes back to it",
           s == 303 and loc == "/money/transfers?status=pending", f"{s} {loc}")
 
     # What the Bank won't pass on.
@@ -81,8 +81,7 @@ def bank_tests():
                      body={"amount": "1.00"})
     check("a cross-site write through the Bank is still refused by the component (403)", s == 403, str(s))
     sessions = ipsql("SELECT count(*) FROM sessions WHERE client_ip = '6.6.6.6'")
-    req(b, "POST", "/identity/sign-in", anon=True, form={"name": "bob", "password": H.BOB_PW},
-        headers={"x-forwarded-for": "6.6.6.6"})
+    sign_in_steps("bob", H.USER_PW["bob"], headers={"x-forwarded-for": "6.6.6.6"}, port=b)
     check("Identity records the address the Bank saw, not one the browser made up",
           ipsql("SELECT count(*) FROM sessions WHERE client_ip = '6.6.6.6'") == sessions
           and ipsql("SELECT client_ip FROM sessions ORDER BY id DESC LIMIT 1") == "127.0.0.1")

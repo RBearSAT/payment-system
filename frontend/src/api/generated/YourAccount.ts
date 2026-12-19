@@ -16,4 +16,12 @@ expires: string, sessions: Array<YourSession>,
 /**
  * The shortest new password allowed.
  */
-min_len: number, };
+min_len: number, 
+/**
+ * When your authenticator app was set up (UTC), or "" if it isn't.
+ */
+authenticator_since: string, 
+/**
+ * How many unused recovery codes you have.
+ */
+recovery_codes_left: number, };

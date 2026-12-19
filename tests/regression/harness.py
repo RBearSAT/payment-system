@@ -108,6 +108,8 @@ WEB_AUTH = None  # "Basic alice:…": alice's name and password; set in boot()
 BOB_AUTH = None  # the same, for bob (role user)
 BOB_PW = None  # bob's password
 USER_PW = {}  # name -> password, for signing the tests' people in at Identity
+USER_TOTP = {}  # name -> their authenticator app's secret (bytes), once they've set one up
+USER_RECOVERY = {}  # name -> their unused recovery codes, as the setup page showed them
 _ID_TOKENS = {}  # name -> (session, identity token, when it was fetched)
 SESSION = None  # alice's session token, from signing in at Identity in boot()
 
@@ -517,10 +519,12 @@ def wait_up(port):
 
 
 def add_user(name, password, role="user"):
-    """Add a user at Identity, as alice (an admin) through its API; True if added."""
+    """Add a user at Identity, as alice (an admin) through its API, and set up their
+    authenticator with the setup code the answer gives; True if both worked."""
     s, _, text = ident("POST", "/identity/api/users", cookie=SESSION,
                        body={"name": name, "role": role, "password": password, "confirm_password": password})
-    if s == 200:
+    code = setup_code_in(json.loads(text).get("message", "")) if s == 200 else None
+    if code and enroll(name, password, code):
         USER_PW[name] = password
         return True
     return False
@@ -618,8 +622,9 @@ def identity_keygen():
 
 
 def session_for(name, password):
-    """Sign in at Identity as `name`: the new session's token, or None if refused."""
-    s, h, _ = ident("POST", "/identity/sign-in", form={"name": name, "password": password})
+    """Sign in at Identity as `name` (password, then their app's code): the new session's
+    token, or None if refused."""
+    _, s, h, _ = sign_in_steps(name, password)
     return session_of(h) if s == 303 else None
 
 
@@ -930,11 +935,14 @@ FINGERPRINTS = ("SELECT fingerprint AS f FROM bank_accounts UNION ALL SELECT fin
 R_GLOBAL = {}
 
 
-def ident(method, path, form=None, cookie=None, headers=None, port=None, body=None):
-    """A request to Identity: (status, headers (lower-cased), text). No Basic sign-in."""
+def ident(method, path, form=None, cookie=None, headers=None, port=None, body=None, signin=None):
+    """A request to Identity: (status, headers (lower-cased), text). No Basic sign-in.
+    `cookie` is a session, `signin` a waiting sign-in. Several Set-Cookies come back as
+    one header, a line each."""
     h = from_our_page(method, dict(headers or {}))
-    if cookie:
-        h["cookie"] = f"__Host-session={cookie}"
+    jar = ([f"__Host-session={cookie}"] if cookie else []) + ([f"__Host-signin={signin}"] if signin else [])
+    if jar:
+        h["cookie"] = "; ".join(jar)
     data = None
     if form is not None:
         data = urllib.parse.urlencode(form, encoding="utf-8").encode()
@@ -945,8 +953,12 @@ def ident(method, path, form=None, cookie=None, headers=None, port=None, body=No
     c = http.client.HTTPConnection("127.0.0.1", port or P["identity"], timeout=30)
     c.request(method, path, body=data, headers=h)
     r = c.getresponse()
+    hdrs = {}
+    for k, v in r.getheaders():
+        k = k.lower()
+        hdrs[k] = hdrs[k] + "\n" + v if k == "set-cookie" and k in hdrs else v
     # Pages are compared as text: undo the HTML escaping (don&#39;t -> don't).
-    out = r.status, {k.lower(): v for k, v in r.getheaders()}, html.unescape(r.read().decode("utf-8", "replace"))
+    out = r.status, hdrs, html.unescape(r.read().decode("utf-8", "replace"))
     c.close()
     bodies.append(out[2])
     return out
@@ -954,7 +966,77 @@ def ident(method, path, form=None, cookie=None, headers=None, port=None, body=No
 
 def session_of(hdrs):
     """The token in a Set-Cookie for the session, or None."""
-    m = re.match(r"__Host-session=([A-Za-z0-9_-]+);", hdrs.get("set-cookie", ""))
+    m = re.search(r"(?:^|\n)__Host-session=([A-Za-z0-9_-]+);", hdrs.get("set-cookie", ""))
+    return m.group(1) if m else None
+
+
+def signin_of(hdrs):
+    """The token in a Set-Cookie for a waiting sign-in (between the two steps), or None."""
+    m = re.search(r"(?:^|\n)__Host-signin=([A-Za-z0-9_-]+);", hdrs.get("set-cookie", ""))
+    return m.group(1) if m else None
+
+
+def cookie_line(hdrs, name):
+    """The Set-Cookie line for cookie `name`, or ""."""
+    for line in hdrs.get("set-cookie", "").split("\n"):
+        if line.startswith(name + "="):
+            return line
+    return ""
+
+
+def totp(secret, at=None):
+    """The 6-digit TOTP code (RFC 6238, HMAC-SHA-256, 30 s) for `secret` at `at` (now)."""
+    step = int((time.time() if at is None else at) // 30)
+    mac = hmac.new(secret, step.to_bytes(8, "big"), hashlib.sha256).digest()
+    off = mac[-1] & 0x0F
+    return f"{(int.from_bytes(mac[off:off + 4], 'big') & 0x7FFFFFFF) % 1_000_000:06d}"
+
+
+def code_for(name):
+    """`name`'s code from their app now, or a wrong one if they haven't set one up."""
+    return totp(USER_TOTP[name]) if name in USER_TOTP else "000000"
+
+
+def sign_in_steps(name, password, code=None, ret=None, headers=None, port=None):
+    """Both steps of signing in: (step 1's status, step 2's status or None, the last
+    answer's headers, its page). `code` is their app's code now unless given."""
+    form = {"name": name, "password": password}
+    if ret is not None:
+        form["return"] = ret
+    s1, h1, p1 = ident("POST", "/identity/sign-in", form=form, headers=headers, port=port)
+    token = signin_of(h1)
+    if s1 != 303 or not token:
+        return s1, None, h1, p1
+    s2, h2, p2 = ident("POST", "/identity/sign-in/code", form={"code": code or code_for(name)},
+                       signin=token, headers=headers, port=port)
+    return s1, s2, h2, p2
+
+
+def enroll(name, password, setup_code, port=None):
+    """Sign in with a setup code and set up an authenticator app, as a person would: the
+    secret is read from the setup page. Their new session, or None (and nothing kept)."""
+    s1, s2, h, _ = sign_in_steps(name, password, code=setup_code, port=port)
+    token = signin_of(h)
+    if s2 != 303 or h.get("location") != "/identity/setup" or not token:
+        return None
+    s, _, page = ident("GET", "/identity/setup", signin=token, port=port)
+    m = re.search(r'<p class="secret">([A-Z2-7 ]+)</p>', page)
+    if s != 200 or not m:
+        return None
+    b32 = m.group(1).replace(" ", "")
+    secret = base64.b32decode(b32 + "=" * (-len(b32) % 8))
+    s, h, page = ident("POST", "/identity/setup", form={"code": totp(secret)}, signin=token, port=port)
+    session = session_of(h)
+    if s != 200 or not session:
+        return None
+    USER_TOTP[name] = secret
+    USER_RECOVERY[name] = re.findall(r"<li>([A-Z2-9]{4}-[A-Z2-9]{4}-[A-Z2-9]{4}-[A-Z2-9]{4})</li>", page)
+    return session
+
+
+def setup_code_in(text):
+    """The setup code in an answer's words, or None."""
+    m = re.search(r"setup code is ([A-Z2-9]{4}-[A-Z2-9]{4}-[A-Z2-9]{4}-[A-Z2-9]{4})", text)
     return m.group(1) if m else None
 
 
@@ -982,9 +1064,9 @@ def identity_setup(alice_pw):
     global IDENT_ENV, IDENT_URL
     start("Identity: database and keys")
     keys = IKEYS
-    check("`identity keygen` prints a signing key, public key, check token and DB password",
+    check("`identity keygen` prints a signing key, public key, check token, DB password and TOTP key",
           set(keys) == {"IDENTITY_SIGNING_KEY", "IDENTITY_PUBLIC_KEY", "SESSION_CHECK_TOKEN",
-                        "IDENTITY_DB_PASSWORD"}, str(sorted(keys)))
+                        "IDENTITY_DB_PASSWORD", "IDENTITY_TOTP_KEY"}, str(sorted(keys)))
     pw = keys["IDENTITY_DB_PASSWORD"]
     out = identity_cmd(["migrate"], dict(DATABASE_URL=ADMIN_URL, IDENTITY_DB_PASSWORD=pw))
     log = out.stdout + out.stderr
@@ -1005,6 +1087,10 @@ def identity_setup(alice_pw):
               .replace("/payments?", "/identity?"))
     env = dict(DATABASE_URL=id_url, PORT=str(P["identity"]), IDENTITY_SIGNING_KEY=keys["IDENTITY_SIGNING_KEY"],
                SESSION_CHECK_TOKEN=keys["SESSION_CHECK_TOKEN"], RETURN_PREFIXES="/identity/,/money,/accounts",
+               IDENTITY_TOTP_KEY=keys["IDENTITY_TOTP_KEY"],
+               # The tests sign in many times a minute: an app's code may be used again
+               # (a debug build only). identity_tests turns this off to check replays.
+               IDENTITY_TOTP_ALLOW_REUSE="1",
                # Behind the Bank, which says who the browser is in X-Forwarded-For.
                BEHIND_PROXY="true")
 
@@ -1021,9 +1107,17 @@ def identity_setup(alice_pw):
     r = as_role("broker", BROKER_DB_PASSWORD, "identity", "SELECT 1")
     check("the broker role can't connect to Identity's", r.returncode != 0, r.stderr[-120:])
     out = identity_cmd(["add-admin", "ida"], dict(DATABASE_URL=id_url), stdin="identity-admin-pass-0123\n")
+    ida_code = out.stdout.strip()
     check("`identity add-admin` creates an admin", out.returncode == 0 and "ida is an admin" in out.stderr,
           (out.stdout + out.stderr)[-200:])
+    check("... and prints (alone on stdout) a setup code for their authenticator app",
+          re.fullmatch(r"[A-Z2-9]{4}(-[A-Z2-9]{4}){3}", ida_code) is not None, ida_code)
+    check("... kept only as a SHA-256, expiring in 7 days",
+          ipsql("SELECT setup_code_hash = sha256(convert_to('paysys-code-v1:' || "
+                f"'{ida_code.replace('-', '')}', 'UTF8')) AND setup_code_expires BETWEEN now() + interval '6 days 23 hours' "
+                "AND now() + interval '7 days' FROM users WHERE name = 'ida'") == "t")
     out = identity_cmd(["add-admin", "alice"], dict(DATABASE_URL=id_url), stdin=alice_pw + "\n")
+    alice_code = out.stdout.strip()
     check("... alice too, the admin the tests sign in as", out.returncode == 0, (out.stdout + out.stderr)[-200:])
     out = identity_cmd(["add-admin", "alice"], dict(DATABASE_URL=id_url), stdin=secrets.token_urlsafe(18) + "\n")
     check("... and won't replace an existing user", out.returncode != 0 and "already" in out.stderr,
@@ -1034,6 +1128,9 @@ def identity_setup(alice_pw):
     launch("identity", "identity", env)
     check("Identity starts as the identity role", wait_up(P["identity"]))
     IDENT_ENV, IDENT_URL = env, id_url
+    check("alice and ida set up their authenticator apps with add-admin's setup codes",
+          enroll("alice", alice_pw, alice_code) is not None
+          and enroll("ida", "identity-admin-pass-0123", ida_code) is not None)
 
 
 def start_db():
