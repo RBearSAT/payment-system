@@ -91,6 +91,9 @@ spec:
             # Signs identity tokens (the Broker gets only the public key).
             - name: IDENTITY_SIGNING_KEY
               valueFrom: { secretKeyRef: { name: identity-keys, key: IDENTITY_SIGNING_KEY } }
+            # Seals each person's authenticator-app secret in the database.
+            - name: IDENTITY_TOTP_KEY
+              valueFrom: { secretKeyRef: { name: identity-keys, key: IDENTITY_TOTP_KEY } }
             # What components send to check a session.
             - name: SESSION_CHECK_TOKEN
               valueFrom: { secretKeyRef: { name: identity-keys, key: SESSION_CHECK_TOKEN } }

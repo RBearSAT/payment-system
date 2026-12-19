@@ -180,6 +180,7 @@ services:
     environment:
       DATABASE_URL: postgres://identity:${IDENTITY_DB_PASSWORD}@db:5432/identity?sslmode=verify-full&sslrootcert=/certs/ca.crt
       IDENTITY_SIGNING_KEY: ${IDENTITY_SIGNING_KEY}
+      IDENTITY_TOTP_KEY: ${IDENTITY_TOTP_KEY}
       SESSION_CHECK_TOKEN: ${SESSION_CHECK_TOKEN}
       # Only while a token is changed (README: Rotating tokens).
       SESSION_CHECK_TOKEN_OLD: ${SESSION_CHECK_TOKEN_OLD:-}

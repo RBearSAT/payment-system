@@ -102,9 +102,16 @@ impl Throttle {
     /// The attempt was right: clear the name's wrong tries and give the address its
     /// attempt back. (A wrong one needs no call: it stays counted.)
     pub fn succeeded(&self, attempt: Attempt) {
+        self.forgive(&attempt.name, &attempt.client);
+    }
+
+    /// The same as [`succeeded`](Self::succeeded), for an attempt that was let through
+    /// in an earlier request: a sign-in whose password came in one request and whose
+    /// code came in the next.
+    pub fn forgive(&self, name: &str, client: &str) {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        inner.names.remove(&(attempt.name, attempt.client.clone()));
-        if let Some(c) = inner.clients.get_mut(&attempt.client) {
+        inner.names.remove(&(name.to_string(), client.to_string()));
+        if let Some(c) = inner.clients.get_mut(client) {
             c.count = c.count.saturating_sub(1);
         }
     }
@@ -157,6 +164,18 @@ mod tests {
         for _ in 0..NAME_TRIES {
             assert!(t.start("carol", "10.0.0.1", now).is_ok());
         }
+    }
+
+    #[test]
+    fn forgiving_later_clears_the_name_as_succeeding_does() {
+        let t = Throttle::default();
+        let now = Instant::now();
+        for _ in 0..NAME_TRIES {
+            t.start("carol", "10.0.0.1", now).unwrap();
+        }
+        assert!(t.start("carol", "10.0.0.1", now).is_err());
+        t.forgive("carol", "10.0.0.1");
+        assert!(t.start("carol", "10.0.0.1", now).is_ok());
     }
 
     #[test]

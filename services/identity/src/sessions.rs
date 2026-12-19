@@ -9,8 +9,9 @@
 //! written at most once per [`TOUCH_EVERY`], so a session can end up to that much
 //! sooner than 20 minutes after the very last click.
 //!
-//! [`sweep`] deletes expired and stale sessions every [`SWEEP_EVERY`]; until then such a
-//! row can't be used anyway, because every lookup checks the same conditions.
+//! [`sweep`] deletes expired and stale sessions (and expired sign-ins waiting for their
+//! code, `pending.rs`) every [`SWEEP_EVERY`]; until then such a row can't be used anyway,
+//! because every lookup checks the same conditions.
 
 use std::time::Duration;
 
@@ -58,7 +59,7 @@ pub fn plausible(token: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-fn hash(token: &str) -> Vec<u8> {
+pub(crate) fn hash(token: &str) -> Vec<u8> {
     Sha256::digest(token.as_bytes()).to_vec()
 }
 
@@ -93,6 +94,7 @@ pub async fn start(
     user: &str,
     client_ip: Option<&str>,
     user_agent: Option<&str>,
+    how: Option<&str>,
 ) -> Result<Zeroizing<String>, sqlx::Error> {
     let token = new_token();
     let mut tx = db.begin().await?;
@@ -113,10 +115,16 @@ pub async fn start(
         user,
         "session.start",
         &format!("session {id}"),
-        &format!(
-            "signed in from {}",
-            client_ip.unwrap_or("an unknown address")
-        ),
+        &match how {
+            Some(how) => format!(
+                "signed in from {} with {how}",
+                client_ip.unwrap_or("an unknown address")
+            ),
+            None => format!(
+                "signed in from {}",
+                client_ip.unwrap_or("an unknown address")
+            ),
+        },
     )
     .await?;
     tx.commit().await?;
@@ -296,6 +304,10 @@ pub async fn sweep(db: &PgPool) -> Result<Option<u64>, sqlx::Error> {
     .execute(&mut *tx)
     .await?
     .rows_affected();
+    // Sign-ins that never got their code, or never finished setting up.
+    sqlx::query("DELETE FROM pending_sign_ins WHERE expires_at <= now()")
+        .execute(&mut *tx)
+        .await?;
     tx.commit().await?;
     Ok(Some(removed))
 }

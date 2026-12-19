@@ -20,8 +20,8 @@ const users: Users = {
   me: "ann",
   min_len: 12,
   users: [
-    { id: "1", name: "ann", role: "admin", active: true, is_me: true, created: "2026-11-01 09:00", password_changed: "2026-11-01 09:00" },
-    { id: "2", name: "bob", role: "user", active: true, is_me: false, created: "2026-11-02 09:00", password_changed: "2026-11-02 09:00" },
+    { id: "1", name: "ann", role: "admin", active: true, is_me: true, created: "2026-11-01 09:00", password_changed: "2026-11-01 09:00", authenticator: "set up 2026-11-01 09:05" },
+    { id: "2", name: "bob", role: "user", active: true, is_me: false, created: "2026-11-02 09:00", password_changed: "2026-11-02 09:00", authenticator: "setup code until 2026-11-09 09:00" },
   ],
 };
 
@@ -109,4 +109,14 @@ test("not an admin: the API's 403, in its words", async () => {
     Response.json({ error: "admins_only", title: "Admins only", message: "Only admins may manage users." }, { status: 403 }),
   );
   expect(await screen.findByText("Only admins may manage users.")).toBeTruthy();
+});
+
+test("a new setup code for bob (not for yourself), its words shown", async () => {
+  const words = "bob's authenticator is reset and their sessions have ended. Their new setup code is ABCD-EFGH-JKLM-NPQR.";
+  const calls = show((c) => (c.method === "POST" ? Response.json({ message: words, id: "" }) : undefined));
+  expect(await screen.findByText("setup code until 2026-11-09 09:00")).toBeTruthy();
+  expect(screen.getAllByText("New setup code…")).toHaveLength(1);
+  fireEvent.click(screen.getByRole("button", { name: "Reset and issue code" }));
+  expect(await screen.findByText(words)).toBeTruthy();
+  expect(calls.find((c) => c.method === "POST")!.path).toBe("/identity/api/users/2/setup-code");
 });

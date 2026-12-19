@@ -16,4 +16,8 @@ is_me: boolean,
 /**
  * "2026-11-29 10:00" (UTC).
  */
-created: string, password_changed: string, };
+created: string, password_changed: string, 
+/**
+ * "set up …", "setup code until …", "setup code expired" or "not set up".
+ */
+authenticator: string, };

@@ -21,3 +21,9 @@ getrandom = "0.4"
 sha2 = "0.11"
 serde_json = "1"
 rpassword = "7"
+# The authenticator app's codes (RFC 6238, HMAC-SHA-256) and its otpauth:// link.
+totp-rs = { version = "6.0.0", default-features = false, features = ["otpauth"] }
+# The setup page's QR code, as SVG (no image crates).
+qrcode = { version = "0.15.0", default-features = false, features = ["svg"] }
+# Seals each authenticator secret in the database (already in the lockfile via hpke).
+chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["alloc"] }

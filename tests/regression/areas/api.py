@@ -497,8 +497,10 @@ def api_tests():
     check(f"GET {ya} without a session: 401 sign_in, not a redirect",
           s == 401 and not loc and (js or {}).get("error") == "sign_in", f"{s} {loc} {js}")
     erin_pw = secrets.token_urlsafe(18)
-    s, _, _ = ident("POST", "/identity/api/users", cookie=H.SESSION,
-                    body={"name": "erin", "role": "user", "password": erin_pw, "confirm_password": erin_pw})
+    s, _, text = ident("POST", "/identity/api/users", cookie=H.SESSION,
+                       body={"name": "erin", "role": "user", "password": erin_pw, "confirm_password": erin_pw})
+    # Setting up her app signs her in: sign that one out, so only the two below are hers.
+    ident("POST", "/identity/sign-out", cookie=enroll("erin", erin_pw, setup_code_in(text)))
     erin, erin2 = session_for("erin", erin_pw), session_for("erin", erin_pw)
     e_h = {"cookie": f"__Host-session={erin}"}
     s, js, _, _ = req(b, "GET", ya, headers=e_h, exact=True)
@@ -571,7 +573,10 @@ def api_tests():
     check("... passwords that don't match: a 400 that says so", s == 400 and "don't match" in js["message"],
           f"{s} {js}")
     s, js, _, _ = req(b, "POST", us, body=new(frida_pw, frida_pw), exact=True)
-    check("... frida added", s == 200 and js["message"] == "frida added.", f"{s} {js}")
+    check("... frida added, with a setup code for her app",
+          s == 200 and js["message"].startswith("frida added. Their setup code is ")
+          and setup_code_in(js["message"]) is not None, f"{s} {js}")
+    enroll("frida", frida_pw, setup_code_in(js["message"]))
     s, js, _, _ = req(b, "POST", us, body=new(frida_pw, frida_pw), exact=True)
     check("... again: a 400, there's already a frida", s == 400 and "already" in js["message"], f"{s} {js}")
     s, js, _, _ = req(b, "GET", us, exact=True)
