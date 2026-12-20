@@ -908,6 +908,21 @@ kubectl -n payment-system exec deploy/identity -c identity -- service setup-code
 docker compose exec identity service setup-code <name>                                  # Compose
 ```
 
+**Test accounts**, strictly for testing, sign in with a password alone: no code page.
+Only the server's command line makes one, with a random 32-character password it prints
+once; a name already in use is refused, so no real user becomes one. A test account is
+always a user, never an admin (the database enforces it), can't be given a setup code,
+and each sign-in is logged as a warning and in the audit log as a test account's. A wrong
+password goes on to the code page like anyone's. Disable it on the Users page when
+testing is done. `scripts/seed-test-account.py <name>` then gives it a checking account
+(2,500.00), a savings account (10,000.00) and a credit card (5,000.00 limit, 125.40
+owed), as an admin: it asks for your name, password and code, and signs out after.
+
+```bash
+kubectl -n payment-system exec deploy/identity -c identity -- service test-account <name>  # Kubernetes
+python3 scripts/seed-test-account.py <name>                                              # on the server
+```
+
 **Sign-in limits** (`crates/common/src/throttle.rs`), so passwords and codes can't be
 guessed quickly:
 
@@ -1613,7 +1628,7 @@ are sent to `/money/transfers` (308).
 | GET / POST | `/identity/api/users` | admins | List; add someone (`{name, role, password, confirm_password}`) |
 | POST | `/identity/api/users/{id}` | admins | `{to}`: `admin`, `user`, `disable` or `enable` |
 | POST | `/identity/api/users/{id}/password` | admins | Set their password; their sessions end |
-| POST | `/identity/api/users/{id}/setup-code` | admins | Not for yourself: reset their app, a new setup code; their sessions end |
+| POST | `/identity/api/users/{id}/setup-code` | admins | Not for yourself or a test account: reset their app, a new setup code; their sessions end |
 | POST | `/internal/sessions/validate` | `SESSION_CHECK_TOKEN` | `{"session"}` → 200 `{user, role, expires_at, token}` or 401 (not routed by the Bank) |
 | GET | `/health`, `/health/db` | none | Process / database |
 

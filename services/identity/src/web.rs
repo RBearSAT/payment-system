@@ -317,6 +317,7 @@ const TIMED_OUT: &str = "That sign-in timed out or was already used. Sign in aga
 async fn sign_in(
     State(s): State<AppState>,
     Extension(Browser(ip)): Extension<Browser>,
+    headers: HeaderMap,
     Form(form): Form<SignInForm>,
 ) -> Result<Response, PageError> {
     let password = Zeroizing::new(form.password);
@@ -360,6 +361,29 @@ async fn sign_in(
     } else {
         (None, false)
     };
+    // A test account (strictly for testing; see `identity test-account`) has no code to
+    // ask for: the right password signs it in now. A wrong one goes on to the code page
+    // like anyone's.
+    if let (Some(user_id), true) = (user_id, password_ok)
+        && users::is_test_account(&s.db, user_id).await?
+    {
+        THROTTLE.forgive(shown, &client);
+        if let Some(old) = cookie_token(&headers) {
+            sessions::end(&s.db, &old).await?;
+        }
+        let agent = headers.get(USER_AGENT).and_then(|v| v.to_str().ok());
+        let session = sessions::start(
+            &s.db,
+            user_id,
+            shown,
+            Some(&client),
+            agent,
+            Some("a password alone (a test account, no code)"),
+        )
+        .await?;
+        tracing::warn!(user = %shown, client, "test account signed in without a code");
+        return Ok(see_other(&back_to, &[set_cookie(&session)]));
+    }
     let token = pending::create(
         &s.db,
         pending::New {
@@ -977,6 +1001,9 @@ pub(crate) struct UserRow {
 
 /// Where someone's authenticator app stands, for the Users page.
 fn authenticator_words(u: &users::User, now: DateTime<Utc>) -> String {
+    if u.test_account {
+        return "none: a test account".into();
+    }
     match (u.totp_since, u.setup_code_expires) {
         (Some(since), _) => format!("set up {}", utc(since)),
         (None, Some(until)) if until > now => format!("setup code until {}", utc(until)),
