@@ -62,6 +62,8 @@ pub struct User {
     pub totp_since: Option<DateTime<Utc>>,
     /// When their setup code stops working, if they have one.
     pub setup_code_expires: Option<DateTime<Utc>>,
+    /// Signs in with a password alone, for testing (never an admin).
+    pub test_account: bool,
 }
 
 #[derive(sqlx::FromRow)]
@@ -74,10 +76,11 @@ struct Row {
     password_changed_at: DateTime<Utc>,
     totp_since: Option<DateTime<Utc>>,
     setup_code_expires: Option<DateTime<Utc>>,
+    test_account: bool,
 }
 
-const COLUMNS: &str =
-    "id, name, role, active, created_at, password_changed_at, totp_since, setup_code_expires";
+const COLUMNS: &str = "id, name, role, active, created_at, password_changed_at, totp_since, \
+                       setup_code_expires, test_account";
 
 impl Row {
     fn into_user(self) -> Result<User, Refused> {
@@ -90,6 +93,7 @@ impl Row {
             password_changed_at: self.password_changed_at,
             totp_since: self.totp_since,
             setup_code_expires: self.setup_code_expires,
+            test_account: self.test_account,
         })
     }
 }
@@ -188,11 +192,17 @@ pub async fn reset_authenticator(
 ) -> Result<(String, SetupCode), Refused> {
     let mut tx = db.begin().await?;
     require_admin(&mut tx, me).await?;
-    let name: String = sqlx::query_scalar("SELECT name FROM users WHERE id = $1 FOR UPDATE")
-        .bind(id)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or(Refused::NotFound)?;
+    let (name, test_account): (String, bool) =
+        sqlx::query_as("SELECT name, test_account FROM users WHERE id = $1 FOR UPDATE")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(Refused::NotFound)?;
+    if test_account {
+        return Err(Refused::Invalid(format!(
+            "{name} is a test account: it signs in without a code, so it has no authenticator to reset"
+        )));
+    }
     if name == me {
         return Err(Refused::Invalid(
             "you can't reset your own authenticator: ask another admin, or run `identity setup-code` on the server".into(),
@@ -211,6 +221,32 @@ pub async fn reset_authenticator(
     tx.commit().await?;
     tracing::info!(user = %name, by = me, "authenticator reset");
     Ok((name, code))
+}
+
+/// Add a test account (role user): it signs in with `password_hash`'s password alone, no
+/// code. Only the `identity test-account` command makes one. Returns its id.
+pub async fn insert_test_account(
+    conn: &mut PgConnection,
+    name: &str,
+    password_hash: &str,
+) -> Result<i64, Refused> {
+    let id = insert(&mut *conn, name, password_hash, Role::User).await?;
+    sqlx::query("UPDATE users SET test_account = true WHERE id = $1")
+        .bind(id)
+        .execute(&mut *conn)
+        .await?;
+    Ok(id)
+}
+
+/// Whether user `id` is a test account (signs in without a code).
+pub async fn is_test_account(db: &PgPool, id: i64) -> Result<bool, sqlx::Error> {
+    Ok(
+        sqlx::query_scalar::<_, bool>("SELECT test_account FROM users WHERE id = $1")
+            .bind(id)
+            .fetch_optional(db)
+            .await?
+            .unwrap_or(false),
+    )
 }
 
 /// The id of the user called `name`, if any.
@@ -246,6 +282,12 @@ pub async fn change(db: &PgPool, me: &str, id: i64, change: Change) -> Result<St
         return Err(Refused::Conflict(
             "you can't disable yourself or take away your own admin role".into(),
         ));
+    }
+    if current.test_account && change == Change::MakeAdmin {
+        return Err(Refused::Conflict(format!(
+            "{} is a test account (it signs in without a code), so it can't be an admin",
+            current.name
+        )));
     }
     let (role, active) = match change {
         Change::MakeAdmin => (Role::Admin, current.active),

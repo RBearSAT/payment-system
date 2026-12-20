@@ -16,6 +16,8 @@
 //!   prints the setup code for their authenticator app.
 //! - `identity setup-code <name>`: reset `name`'s authenticator app (ending their
 //!   sessions) and print a new setup code: for an admin who can't sign in.
+//! - `identity test-account <name>`: add a user who signs in with a password alone, no
+//!   code, strictly for testing; prints its random password. Never an admin.
 //! - no command: serve.
 //!
 //! Settings: `DATABASE_URL` (Identity's role, or the admin's for `migrate`),
@@ -115,9 +117,19 @@ async fn main() -> anyhow::Result<()> {
                 .await?;
             return setup_code(&db, &name).await;
         }
-        Some(other) => {
-            anyhow::bail!("unknown command {other}: keygen, migrate, add-admin or setup-code")
+        Some("test-account") => {
+            let name = env::args()
+                .nth(2)
+                .ok_or_else(|| anyhow::anyhow!("usage: identity test-account <name>"))?;
+            let db = PgPoolOptions::new()
+                .max_connections(1)
+                .connect_with(options)
+                .await?;
+            return test_account(&db, &name).await;
         }
+        Some(other) => anyhow::bail!(
+            "unknown command {other}: keygen, migrate, add-admin, setup-code or test-account"
+        ),
         None => {}
     }
 
@@ -248,6 +260,47 @@ async fn add_admin(db: &PgPool, name: &str) -> anyhow::Result<()> {
     );
     println!("{}", *code);
     Ok(())
+}
+
+/// Add the test account `name`: role user, a random 32-character password (printed, alone,
+/// on stdout), and no authenticator code at sign-in. A name already taken is refused, so
+/// no real user becomes one.
+async fn test_account(db: &PgPool, name: &str) -> anyhow::Result<()> {
+    if !valid_name(name) {
+        anyhow::bail!("a name is 1-64 letters, digits, '.', '_', '-' or '@'");
+    }
+    // 24 random bytes: guessing it isn't a way in, whatever the sign-in limits.
+    let password = random_password()?;
+    user_rules::check_new_password(name, &password).map_err(|e| anyhow::anyhow!(e))?;
+    let to_hash = password.to_string();
+    let hash = tokio::task::spawn_blocking(move || user_rules::hash_password(&to_hash)).await??;
+    let mut tx = db.begin().await?;
+    users::insert_test_account(&mut tx, name, &hash)
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    audit::record(
+        &mut tx,
+        name,
+        "user.create",
+        &format!("user {name}"),
+        "role user, a test account: signs in without a code, by identity test-account",
+    )
+    .await?;
+    tx.commit().await?;
+    eprintln!(
+        "{name} is a test account: it signs in with this password alone, no code. \
+         Keep it safe; disable it on the Users page when testing is done."
+    );
+    println!("{}", *password);
+    Ok(())
+}
+
+/// 24 random bytes from the operating system, as base64url: 32 characters.
+fn random_password() -> anyhow::Result<Zeroizing<String>> {
+    let mut bytes = Zeroizing::new([0u8; 24]);
+    getrandom::fill(&mut *bytes)
+        .map_err(|e| anyhow::anyhow!("no random numbers from the operating system: {e}"))?;
+    Ok(Zeroizing::new(URL_SAFE_NO_PAD.encode(*bytes)))
 }
 
 /// Reset `name`'s authenticator app, end their sessions, and print a new setup code.

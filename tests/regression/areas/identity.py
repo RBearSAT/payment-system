@@ -356,6 +356,76 @@ def identity_tests():
     check("wrong codes count as wrong sign-ins: five, and the next waits, even with the right password (429)",
           s == 429 and "Too many sign-in attempts" in page, str(s))
 
+    start("Identity: test accounts (no code)")
+    out = identity_cmd(["test-account", "tess"], dict(DATABASE_URL=H.IDENT_URL))
+    tess_pw = out.stdout.strip()
+    check("`identity test-account` adds one and prints (alone) its random 32-character password",
+          out.returncode == 0 and re.fullmatch(r"[A-Za-z0-9_-]{32}", tess_pw) is not None
+          and "test account" in out.stderr, (out.stdout[:0] + out.stderr)[-200:])
+    check("... a user, never an admin, marked as a test account",
+          ipsql("SELECT role || ' ' || test_account FROM users WHERE name = 'tess'") == "user true")
+    out = identity_cmd(["test-account", "bob"], dict(DATABASE_URL=H.IDENT_URL))
+    check("... and won't make an existing user one",
+          out.returncode != 0 and "already" in out.stderr
+          and ipsql("SELECT test_account FROM users WHERE name = 'bob'") == "f", out.stderr[-200:])
+    s, h, _ = ident("POST", "/identity/sign-in", form={"name": "tess", "password": tess_pw,
+                                                       "return": "/money/payments"})
+    tess = session_of(h)
+    check("its password alone signs it in: straight back where it was, no code page",
+          s == 303 and h.get("location") == "/money/payments" and tess is not None and good(tess)
+          and signin_of(h) is None, f"{s} {h.get('location')}")
+    check("... in the audit log as a test account's sign-in",
+          ipsql("SELECT detail FROM audit_log WHERE actor = 'tess' AND action = 'session.start' "
+                "ORDER BY id DESC LIMIT 1").endswith("(a test account, no code)"))
+    log = open(os.path.join(H.WORK, "identity.log"), encoding="utf-8", errors="replace").read()
+    check("... and logged as a warning", "test account signed in without a code" in log)
+    _, s, h, page = sign_in_steps("tess", "wrong-" + tess_pw, code="000000", headers=X)
+    check("a wrong password goes to the code page like anyone's, then the same refusal (401)",
+          s == 401 and session_of(h) is None and "don't match" in page, str(s))
+    s, _, text = ident("GET", "/identity/api/users", cookie=alice)
+    rows = {u["name"]: u for u in json.loads(text)["users"]} if s == 200 else {}
+    check("the Users page says it has no code: a test account",
+          rows.get("tess", {}).get("authenticator") == "none: a test account", str(rows.get("tess")))
+    tess_id = rows.get("tess", {}).get("id")
+    s, _, text = ident("POST", f"/identity/api/users/{tess_id}", cookie=alice, body={"to": "admin"})
+    check("it can't be made an admin (400)", s == 400 and "can't be an admin" in text, f"{s} {text[:160]}")
+    s, _, text = ident("POST", f"/identity/api/users/{tess_id}/setup-code", cookie=alice, body={})
+    check("... nor given a setup code (400)", s == 400 and "test account" in text, f"{s} {text[:160]}")
+    try:
+        ipsql("UPDATE users SET role = 'admin' WHERE name = 'tess'")
+        refused = False
+    except RuntimeError as e:
+        refused = "users_test_account_not_admin" in str(e)
+    check("... not even in the database", refused and ipsql("SELECT role FROM users WHERE name = 'tess'") == "user")
+    seed = [sys.executable, os.path.join(H.REPO, "scripts", "seed-test-account.py"), "tess",
+            "--bank", f"http://127.0.0.1:{P['bank']}"]
+    out = subprocess.run(seed, input=f"alice\n{alice_pw}\n{code_for('alice')}\n", capture_output=True,
+                         text=True, encoding="utf-8", timeout=120)
+    s, js, _, _ = req(P["bank"], "GET", "/accounts/api/accounts")
+    mine = {r["name"]: r for r in (js or {}).get("rows", []) if r.get("owner") == "tess"}
+    check("scripts/seed-test-account.py signs in as an admin (password and code) and opens its accounts",
+          out.returncode == 0 and set(mine) == {"Test Checking", "Test Savings", "Test Card"}
+          and "You're signed out" in out.stdout, (out.stdout + out.stderr)[-400:])
+    check("... with their money: 2,500.00, 10,000.00, and 125.40 owed on the card",
+          [psql(f"SELECT ledger_posted('{mine[n]['account_ref']}')") for n in
+           ("Test Checking", "Test Savings", "Test Card")] == ["250000", "1000000", "-12540"]
+          if len(mine) == 3 else False, str({n: r.get("account_ref") for n, r in mine.items()}))
+    out = subprocess.run(seed, input=f"alice\n{alice_pw}\n{code_for('alice')}\n", capture_output=True,
+                         text=True, encoding="utf-8", timeout=120)
+    check("... and run again, does nothing", out.returncode != 0 and "already has 3" in out.stderr,
+          (out.stdout + out.stderr)[-300:])
+    out = subprocess.run(seed, input=f"alice\n{alice_pw}\n000000\n", capture_output=True,
+                         text=True, encoding="utf-8", timeout=120)
+    check("... and with a wrong code, it's refused", out.returncode != 0 and "refused" in out.stderr,
+          (out.stdout + out.stderr)[-300:])
+    out = subprocess.run(seed[:-1] + ["http://bank.example"], input="", capture_output=True, text=True,
+                         encoding="utf-8", timeout=60)
+    check("... nor will it send a password over plain http to anywhere but this computer",
+          out.returncode != 0 and "https://" in out.stderr, (out.stdout + out.stderr)[-300:])
+    s, _, text = ident("POST", f"/identity/api/users/{tess_id}", cookie=alice, body={"to": "disable"})
+    check("disabled, its session ends and it can't sign in",
+          s == 200 and not good(tess) and session_for("tess", tess_pw) is None, f"{s} {text[:160]}")
+
     start("Identity: the sweep")
     live = sign_in("ida", "identity-admin-pass-0123")
     before = int(ipsql("SELECT count(*) FROM sessions"))
