@@ -25,6 +25,15 @@ def idempotency_tests(R):
     s, _, text, _ = broker("POST", "/v1/payments", dict(body, amount_minor=4_322), headers={"idempotency-key": key})
     check("the same key for a different request: refused (409), naming the first",
           s == 409 and first and f"#{first['id']}" in text, f"{s} {text[:160]}")
+    made_for = datetime.date.fromisoformat(first["payment_date"])
+    s, again, text, _ = broker("POST", "/v1/payments", dict(body, payment_date=str(made_for)),
+                               headers={"idempotency-key": key})
+    check("the same key, naming the date it was made for: the same instruction (200)",
+          s == 200 and again and again["id"] == first["id"], f"{s} {text[:160]}")
+    s, _, text, _ = broker("POST", "/v1/payments", dict(body, payment_date=str(add_weekdays(made_for, 1))),
+                           headers={"idempotency-key": key})
+    check("... for another payment date: refused (409), not answered with the first",
+          s == 409 and f"#{first['id']}" in text, f"{s} {text[:160]}")
     s, _, text, _ = broker("POST", "/v1/transfers", body, headers={"idempotency-key": key})
     check("... or at another type's path (409)", s == 409, f"{s} {text[:160]}")
     s, _, text, _ = broker("POST", "/v1/payments", dict(body, debtor_account="ACC-99999999"),

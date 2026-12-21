@@ -435,23 +435,27 @@ pub async fn issue_setup_code(
 
 /// Finish setting up: the sealed secret becomes `user_id`'s, `step` counts as used, the
 /// setup code (`setup_hash`, which must still be theirs and unexpired) is spent, and new
-/// recovery codes are made and returned. `None` if the setup code changed meanwhile.
+/// recovery codes are made and returned. `None` if the setup code or their password (set at
+/// `as_of`) changed meanwhile, or they were disabled.
 pub async fn finish_setup(
     conn: &mut PgConnection,
     user_id: i64,
     sealed: &[u8],
     setup_hash: &[u8],
     step: i64,
+    as_of: chrono::DateTime<chrono::Utc>,
 ) -> Result<Option<Vec<Zeroizing<String>>>, sqlx::Error> {
     let done = sqlx::query(
         "UPDATE users SET totp_secret = $2, totp_since = now(), totp_last_step = $4,
              setup_code_hash = NULL, setup_code_expires = NULL, updated_at = now()
-         WHERE id = $1 AND setup_code_hash = $3 AND setup_code_expires > now()",
+         WHERE id = $1 AND setup_code_hash = $3 AND setup_code_expires > now()
+           AND active AND password_changed_at = $5",
     )
     .bind(user_id)
     .bind(sealed)
     .bind(setup_hash)
     .bind(step)
+    .bind(as_of)
     .execute(&mut *conn)
     .await?
     .rows_affected()

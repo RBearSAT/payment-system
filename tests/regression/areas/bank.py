@@ -80,6 +80,21 @@ def bank_tests():
     s, _, _, _ = req(b, "POST", "/money/transfers/api/transfers", headers={"sec-fetch-site": "cross-site"},
                      body={"amount": "1.00"})
     check("a cross-site write through the Bank is still refused by the component (403)", s == 403, str(s))
+
+    # As Traefik asks: HTTP/2, which has no Host header. An older browser says where a write
+    # is from only with Origin (no Sec-Fetch-Site), which the component compares with Host.
+    def h2_sign_in(origin):
+        r = subprocess.run(
+            ["curl", "-sS", "--max-time", "15", "--http2-prior-knowledge", "-o", os.devnull,
+             "-w", "%{http_version} %{http_code}", "-H", f"Origin: {origin}",
+             "--data", "name=nobody-h2&password=not-a-password", f"http://127.0.0.1:{b}/identity/sign-in"],
+            capture_output=True, text=True)
+        return r.stdout.strip() or r.stderr.strip()
+
+    got = h2_sign_in(f"http://127.0.0.1:{b}")
+    check("over HTTP/2, a sign-in from our own Origin goes on to the code page (303)", got == "2 303", got)
+    got = h2_sign_in("https://evil.example")
+    check("... and from another site's is refused (403)", got == "2 403", got)
     sessions = ipsql("SELECT count(*) FROM sessions WHERE client_ip = '6.6.6.6'")
     sign_in_steps("bob", H.USER_PW["bob"], headers={"x-forwarded-for": "6.6.6.6"}, port=b)
     check("Identity records the address the Bank saw, not one the browser made up",

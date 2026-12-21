@@ -7,7 +7,7 @@
 //! `{base}/api` (see [`crate::webapi`]): its own endpoints, passed as a
 //! [`Router<AppContext>`] to [`run_with_api`], plus the header (`/app`) and the live
 //! connectivity check (`/connectivity`) for free. Besides that it serves `{base}/status`
-//! (the check as JSON, for scripts), anything else an app passes to [`run`] (e.g. its
+//! (the check as JSON, for admins' scripts), anything else an app passes to [`run`] (e.g. its
 //! home card's `summary.json`), the open `/health`, error pages and security headers.
 //!
 //! Everything but `/health` needs a session: the browser's `__Host-session` cookie,
@@ -643,9 +643,15 @@ async fn check(ctx: &AppContext) -> SystemStatus {
     }
 }
 
-/// The same check for the React frontend (`{base}/api/connectivity`).
+/// The same check for the React frontend (`{base}/api/connectivity`): in full for admins,
+/// only which hops are up for anyone else.
 async fn connectivity_json(State(ctx): State<AppContext>) -> Json<webapi::Connectivity> {
-    Json(check(&ctx).await.into())
+    let full: webapi::Connectivity = check(&ctx).await.into();
+    Json(if users::acting_is_admin() {
+        full
+    } else {
+        full.without_details()
+    })
 }
 
 impl From<SystemStatus> for webapi::Connectivity {
@@ -672,11 +678,11 @@ impl From<SystemStatus> for webapi::Connectivity {
         webapi::Connectivity {
             app: webapi::AppHop {
                 name: s.app.into(),
-                hostname: s.hostname,
-                version: s.version.into(),
+                hostname: Some(s.hostname),
+                version: Some(s.version.into()),
             },
             broker: webapi::BrokerHop {
-                url: s.broker.url,
+                url: Some(s.broker.url),
                 reachable: s.broker.reachable,
                 hostname,
                 version,
@@ -689,9 +695,13 @@ impl From<SystemStatus> for webapi::Connectivity {
     }
 }
 
-/// The same check as JSON, for curl and scripts.
-async fn status_json(State(ctx): State<AppContext>) -> Json<SystemStatus> {
-    Json(check(&ctx).await)
+/// The same check as JSON, for curl and scripts. Admins only: it names hosts, versions
+/// and what went wrong.
+async fn status_json(State(ctx): State<AppContext>) -> Result<Json<SystemStatus>, PageError> {
+    if !users::acting_is_admin() {
+        return Err(PageError::AdminsOnly);
+    }
+    Ok(Json(check(&ctx).await))
 }
 
 #[cfg(test)]

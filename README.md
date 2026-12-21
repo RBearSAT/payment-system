@@ -96,7 +96,8 @@ Every account belongs to a person, and you see only your own; admins see everyon
 dates](#payment-dates)). Between two of the Bank's own accounts money moves on that day (a
 book transfer); everything else goes out in a file, sent just before it. Every component also has a
 **Connectivity** page: the full path (component → Broker → database), checked live, hop
-by hop, with pod names, versions and timings (as JSON at `/status`).
+by hop. Admins also see pod names, versions, timings and errors there (and as JSON at
+`/status`, which is for them only); anyone else sees just which hops are up.
 
 **Opening balances are demo money**: see [Balances](#balances-the-ledger).
 
@@ -860,7 +861,8 @@ with **its own database** (`identity`, on the same Postgres) and its own role.
   only their SHA-256. A session ends **20 minutes after it was last used**, and **12 hours
   after it began** however busy it's been; also when its user signs out, is disabled or
   has their password changed, or from their account page ("End" or "Sign out
-  everywhere"). Every 30 minutes a sweep deletes expired rows. The table is `UNLOGGED`, so
+  everywhere"). A sign-in still waiting for its code ends too if the password it began with
+  is changed or reset, or the user disabled. Every 30 minutes a sweep deletes expired rows. The table is `UNLOGGED`, so
   Postgres empties it after a crash: everyone signs in again.
 - **Back where you were.** A page without a session sends the browser to
   `/identity/sign-in?return=<path>`, and back afterwards. Only paths on this host under
@@ -1644,8 +1646,8 @@ Bank's own pages (403 otherwise); a refusal is a 400 whose `message` says why.
 | Method | Path | What |
 |---|---|---|
 | GET | `/api/app` | Its header: name, links, theme |
-| GET | `/api/connectivity` | Component → Broker → database, every hop (its Connectivity page) |
-| GET | `/status` | The same check as JSON |
+| GET | `/api/connectivity` | Component → Broker → database, every hop (its Connectivity page); hosts, versions, timings and errors are null unless you're an admin |
+| GET | `/status` | The same check as JSON, in full (admins; 403 otherwise) |
 | GET | `/health` | Process is up (open; at the root, not under the path) |
 
 **Funds Transfer** (`/money/transfers`), **Disbursements** (`/money/disbursements`) and

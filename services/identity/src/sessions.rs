@@ -88,6 +88,12 @@ struct SessionRow {
 }
 
 /// Start a session for `user_id`; the token goes in the cookie and nowhere else.
+///
+/// `as_of`: when the password they signed in with was set. No session is started (`None`)
+/// if they've been disabled or their password has changed since. Their row is locked while
+/// the session is added, so a reset happening at the same moment either comes first (and
+/// this refuses) or waits, then ends this session with the rest. Without `as_of` (they've
+/// just changed it themselves) that isn't checked.
 pub async fn start(
     db: &PgPool,
     user_id: i64,
@@ -95,12 +101,17 @@ pub async fn start(
     client_ip: Option<&str>,
     user_agent: Option<&str>,
     how: Option<&str>,
-) -> Result<Zeroizing<String>, sqlx::Error> {
+    as_of: Option<DateTime<Utc>>,
+) -> Result<Option<Zeroizing<String>>, sqlx::Error> {
     let token = new_token();
     let mut tx = db.begin().await?;
-    let id: i64 = sqlx::query_scalar(
+    let id: Option<i64> = sqlx::query_scalar(
         "INSERT INTO sessions (token_hash, user_id, expires_at, client_ip, user_agent)
-         VALUES ($1, $2, now() + make_interval(secs => $3), $4, $5)
+         SELECT $1, u.id, now() + make_interval(secs => $3), $4, $5
+         FROM users u
+         WHERE u.id = $2
+           AND ($6::timestamptz IS NULL OR (u.active AND u.password_changed_at = $6))
+         FOR SHARE
          RETURNING id",
     )
     .bind(hash(&token))
@@ -108,8 +119,12 @@ pub async fn start(
     .bind(idle_seconds())
     .bind(client_ip.map(|ip| truncate(ip, 64)))
     .bind(user_agent.map(|ua| truncate(ua, 256)))
-    .fetch_one(&mut *tx)
+    .bind(as_of)
+    .fetch_optional(&mut *tx)
     .await?;
+    let Some(id) = id else {
+        return Ok(None);
+    };
     audit::record(
         &mut tx,
         user,
@@ -128,7 +143,7 @@ pub async fn start(
     )
     .await?;
     tx.commit().await?;
-    Ok(token)
+    Ok(Some(token))
 }
 
 fn truncate(s: &str, max: usize) -> String {

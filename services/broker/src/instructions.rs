@@ -345,6 +345,11 @@ async fn replay(
         && earlier.debtor_account == new.debtor_account
         && earlier.creditor_account == new.creditor_account
         && earlier.reference == new.reference
+        // Without a date it was made for the earliest one, which moves on with the days:
+        // a retry that names none is the same request.
+        && new
+            .payment_date
+            .is_none_or(|date| date == earlier.payment_date)
         && earlier.fx.as_ref().map(|f| f.quote_id.as_str()) == new.fx_quote_id.as_deref();
     if !same {
         return Err(AppError::Conflict(format!(

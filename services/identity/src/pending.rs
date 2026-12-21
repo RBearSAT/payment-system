@@ -7,6 +7,7 @@
 
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 use zeroize::Zeroizing;
 
@@ -47,6 +48,9 @@ pub struct Pending {
     pub client_ip: Option<String>,
     pub new_secret: Option<Vec<u8>>,
     pub setup_hash: Option<Vec<u8>>,
+    /// The user's `password_changed_at` when their password was checked: the sign-in is
+    /// only good while it's still that.
+    pub credentials_as_of: Option<DateTime<Utc>>,
 }
 
 /// What a new waiting sign-in holds.
@@ -59,6 +63,7 @@ pub struct New<'a> {
     pub client_ip: Option<&'a str>,
     pub new_secret: Option<&'a [u8]>,
     pub setup_hash: Option<&'a [u8]>,
+    pub credentials_as_of: Option<DateTime<Utc>>,
 }
 
 /// Keep a waiting sign-in; its token is for the cookie and nowhere else.
@@ -71,8 +76,8 @@ pub async fn create(db: &PgPool, new: New<'_>) -> Result<Zeroizing<String>, sqlx
     sqlx::query(
         "INSERT INTO pending_sign_ins
              (token_hash, stage, user_id, name, password_ok, back_to, client_ip,
-              new_secret, setup_hash, expires_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, now() + make_interval(secs => $10))",
+              new_secret, setup_hash, credentials_as_of, expires_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, now() + make_interval(secs => $11))",
     )
     .bind(hash(&token))
     .bind(new.stage.as_str())
@@ -86,13 +91,15 @@ pub async fn create(db: &PgPool, new: New<'_>) -> Result<Zeroizing<String>, sqlx
     )
     .bind(new.new_secret)
     .bind(new.setup_hash)
+    .bind(new.credentials_as_of)
     .bind(ttl.as_secs_f64())
     .execute(db)
     .await?;
     Ok(token)
 }
 
-const COLUMNS: &str = "id, user_id, name, password_ok, back_to, client_ip, new_secret, setup_hash";
+const COLUMNS: &str = "id, user_id, name, password_ok, back_to, client_ip, new_secret, setup_hash, \
+    credentials_as_of";
 
 /// The waiting sign-in `token` is for, at `stage`, removed as it's read: it can't be
 /// used twice, whatever happens next.
