@@ -5,7 +5,8 @@ import type { DatabaseHop } from "./DatabaseHop";
 
 /**
  * `GET {base}/api/connectivity`: the app's live check of every hop it depends on (app →
- * Broker → database), as its Connectivity page shows it.
+ * Broker → database), as its Connectivity page shows it. Everyone sees which hops are up;
+ * where they run, their versions, timings and errors are for admins (null for others).
  */
 export type Connectivity = { app: AppHop, broker: BrokerHop, database: DatabaseHop, 
 /**

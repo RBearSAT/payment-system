@@ -1,6 +1,7 @@
 // Every component's Connectivity page ({base}/connectivity): its live check of each hop
 // it depends on (the app → the Payment Broker → the database), from
-// {base}/api/connectivity. The same page as crates/common/templates/connectivity.html.
+// {base}/api/connectivity. Hosts, versions, timings and errors are for admins: the API
+// leaves them out (null) for anyone else, who sees which hops are up. The same page as crates/common/templates/connectivity.html.
 // One page for all of them: the component is the path it's under.
 import { useQuery } from "@tanstack/react-query";
 import { useLocation } from "react-router";
@@ -80,14 +81,16 @@ function Hops({ app }: { app: AppHeader }) {
             <h3>{app.name} app</h3>
             <span className="state">Up</span>
           </div>
-          <dl>
-            <dt>Host</dt>
-            <dd>
-              <code>{c.app.hostname}</code>
-            </dd>
-            <dt>Version</dt>
-            <dd>{c.app.version}</dd>
-          </dl>
+          {c.app.hostname != null && (
+            <dl>
+              <dt>Host</dt>
+              <dd>
+                <code>{c.app.hostname}</code>
+              </dd>
+              <dt>Version</dt>
+              <dd>{c.app.version}</dd>
+            </dl>
+          )}
         </li>
 
         {/* Hop 2: the Broker. */}
@@ -97,28 +100,30 @@ function Hops({ app }: { app: AppHeader }) {
             <h3>Payment Broker</h3>
             <span className="state">{broker.reachable ? "Up" : "Unreachable"}</span>
           </div>
-          <dl>
-            <dt>Address</dt>
-            <dd>
-              <code>{broker.url}</code>
-            </dd>
-            {broker.hostname != null && (
-              <>
-                <dt>Host</dt>
-                <dd>
-                  <code>{broker.hostname}</code>
-                </dd>
-                <dt>Version</dt>
-                <dd>{broker.version}</dd>
-              </>
-            )}
-            {broker.latency_ms != null && (
-              <>
-                <dt>Round trip</dt>
-                <dd>{ms(broker.latency_ms)}</dd>
-              </>
-            )}
-          </dl>
+          {broker.url != null && (
+            <dl>
+              <dt>Address</dt>
+              <dd>
+                <code>{broker.url}</code>
+              </dd>
+              {broker.hostname != null && (
+                <>
+                  <dt>Host</dt>
+                  <dd>
+                    <code>{broker.hostname}</code>
+                  </dd>
+                  <dt>Version</dt>
+                  <dd>{broker.version}</dd>
+                </>
+              )}
+              {broker.latency_ms != null && (
+                <>
+                  <dt>Round trip</dt>
+                  <dd>{ms(broker.latency_ms)}</dd>
+                </>
+              )}
+            </dl>
+          )}
           {broker.error && <p className="error">{broker.error}</p>}
         </li>
 
@@ -131,7 +136,7 @@ function Hops({ app }: { app: AppHeader }) {
               {database.state === "ok" ? "Connected" : database.state === "down" ? "Down" : "Unknown"}
             </span>
           </div>
-          {database.target != null ? (
+          {database.target != null && (
             <>
               <dl>
                 <dt>Address</dt>
@@ -153,14 +158,19 @@ function Hops({ app }: { app: AppHeader }) {
               </dl>
               {database.error && <p className="error">{database.error}</p>}
             </>
-          ) : (
-            <p className="muted">Can't check: the Broker didn't answer.</p>
           )}
+          {database.state === "unknown" && <p className="muted">Can't check: the Broker didn't answer.</p>}
         </li>
       </ol>
 
       <p className="muted footnote">
-        Checked {c.checked_at} · JSON at <a href={`${app.base}/status`}>{app.base}/status</a>
+        Checked {c.checked_at}
+        {app.is_admin && (
+          <>
+            {" "}
+            · JSON at <a href={`${app.base}/status`}>{app.base}/status</a>
+          </>
+        )}
       </p>
     </>
   );

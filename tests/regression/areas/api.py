@@ -190,7 +190,23 @@ def api_tests():
               and js["broker"]["hostname"] and js["broker"]["latency_ms"] is not None
               and js["database"]["state"] == "ok" and js["database"]["target"]
               and js["checked_at"].endswith(" UTC"), f"{s} {js}")
-    s, js, _, _ = req(b, "GET", "/money/settlement/api/connectivity", headers={"cookie": f"__Host-session={bob}"})
+    as_bob = {"cookie": f"__Host-session={bob}"}
+    for base in ("/accounts", "/money/transfers", "/money/bill-payments", "/accounts/external"):
+        s, js, _, _ = req(b, "GET", f"{base}/api/connectivity", headers=as_bob)
+        js = js or {}
+        details = [js.get(hop, {}).get(k, "missing") for hop, ks in (
+            ("app", ("hostname", "version")), ("broker", ("url", "hostname", "version", "latency_ms", "error")),
+            ("database", ("target", "server_version", "latency_ms", "error"))) for k in ks]
+        check(f"... as bob (a user), {base}: which hops are up, no hosts, versions, timings or errors",
+              s == 200 and js["broker"]["reachable"] is True and js["database"]["state"] == "ok"
+              and details == [None] * 11, f"{s} {js}")
+        s, _, text, _ = req(b, "GET", f"{base}/status", headers=as_bob)
+        check(f"... and {base}/status is for admins (403)",
+              s == 403 and "database" not in text and "broker" not in text, f"{s} {text[:160]}")
+    s, js, _, _ = req(b, "GET", "/accounts/status")
+    check("... where alice (an admin) sees everything",
+          s == 200 and js["hostname"] and js["broker"]["status"]["database"]["target"], f"{s} {js}")
+    s, js, _, _ = req(b, "GET", "/money/settlement/api/connectivity", headers=as_bob)
     check("... Settlement's only for admins (403 for bob)", s == 403 and js["error"] == "admins_only", f"{s} {js}")
 
     # The Bank's home page, as the frontend reads it: the same cards as the askama page.

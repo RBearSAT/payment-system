@@ -1,7 +1,8 @@
 //! Passing a request to the component that owns its path, and its answer back.
 //!
 //! The path and query go on unchanged, and so does `Host`, so a component's links and its
-//! same-origin check see the Bank's own address. On the way in the Bank:
+//! same-origin check see the Bank's own address. (HTTP/2, which Traefik speaks to the
+//! Bank, has no `Host`: it's set from the request's authority.) On the way in the Bank:
 //! - drops the hop-by-hop headers (`Connection` and those it names, `Keep-Alive`, `TE`, …);
 //! - drops `X-Forwarded-*`, `Forwarded` and `X-Real-IP` from the browser, which could say
 //!   anything, and sets `X-Forwarded-For` to the one address it worked out itself (so a
@@ -19,7 +20,7 @@ use std::{net::IpAddr, time::Duration};
 use axum::{
     body::Body,
     extract::Request,
-    http::{HeaderMap, HeaderName, HeaderValue, header},
+    http::{HeaderMap, HeaderName, HeaderValue, Uri, header},
     response::{IntoResponse, Response},
 };
 
@@ -72,8 +73,23 @@ fn strip_hop_by_hop(headers: &mut HeaderMap) {
     }
 }
 
-/// The headers to send on to a component.
-pub fn forward_headers(incoming: &HeaderMap, client: Option<IpAddr>, https: bool) -> HeaderMap {
+/// The host the browser asked for: the `Host` header or, as HTTP/2 has none, the
+/// request's authority (without any user name, which is never part of a `Host`).
+fn asked_host(headers: &HeaderMap, uri: &Uri) -> Option<HeaderValue> {
+    headers.get(header::HOST).cloned().or_else(|| {
+        let authority = uri.authority()?.as_str();
+        let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+        HeaderValue::from_str(host).ok()
+    })
+}
+
+/// The headers to send on to a component, for a request to `uri`.
+pub fn forward_headers(
+    incoming: &HeaderMap,
+    uri: &Uri,
+    client: Option<IpAddr>,
+    https: bool,
+) -> HeaderMap {
     let mut h = incoming.clone();
     strip_hop_by_hop(&mut h);
     for name in NOT_FROM_BROWSERS {
@@ -88,8 +104,11 @@ pub fn forward_headers(incoming: &HeaderMap, client: Option<IpAddr>, https: bool
         "x-forwarded-proto",
         HeaderValue::from_static(if https { "https" } else { "http" }),
     );
-    if let Some(host) = incoming.get(header::HOST) {
+    // Without it the client would name the component itself (`identity:3000`), and a write
+    // that says where it's from only with `Origin` would look like another site's.
+    if let Some(host) = asked_host(incoming, uri) {
         h.insert("x-forwarded-host", host.clone());
+        h.insert(header::HOST, host);
     }
     h
 }
@@ -126,7 +145,7 @@ pub async fn pass(
     let Ok(body) = axum::body::to_bytes(body, MAX_BODY).await else {
         return PageError::TooLarge.into_response();
     };
-    let headers = forward_headers(&parts.headers, client, https);
+    let headers = forward_headers(&parts.headers, &parts.uri, client, https);
     let sent = http
         .request(parts.method.clone(), &url)
         .headers(headers)
@@ -174,7 +193,8 @@ mod tests {
         ] {
             h.append(k, HeaderValue::from_static(v));
         }
-        let out = forward_headers(&h, Some("203.0.113.9".parse().unwrap()), true);
+        let uri = Uri::from_static("/identity/sign-in");
+        let out = forward_headers(&h, &uri, Some("203.0.113.9".parse().unwrap()), true);
         assert_eq!(out["host"], "bank.localhost");
         assert_eq!(out["cookie"], "__Host-session=abc");
         assert_eq!(out["sec-fetch-site"], "same-origin");
@@ -193,6 +213,33 @@ mod tests {
         ] {
             assert!(!out.contains_key(gone), "{gone}");
         }
+    }
+
+    #[test]
+    fn http2_requests_keep_their_host() {
+        // HTTP/2: no Host header; the URI has the authority.
+        let uri = Uri::from_static("https://bank.home.arpa/identity/sign-in");
+        let mut h = HeaderMap::new();
+        h.insert("x-forwarded-host", HeaderValue::from_static("evil.example"));
+        let out = forward_headers(&h, &uri, None, true);
+        assert_eq!(out["host"], "bank.home.arpa");
+        assert_eq!(out["x-forwarded-host"], "bank.home.arpa");
+        // So a component sees our own Origin as ours, and another site's as not.
+        let refused = |origin: &'static str| {
+            let mut out = out.clone();
+            out.insert("origin", HeaderValue::from_static(origin));
+            common::webapp::is_cross_origin(&out)
+        };
+        assert!(!refused("https://bank.home.arpa"));
+        assert!(refused("https://evil.example"));
+        assert!(refused("https://identity:3000"));
+
+        let named = Uri::from_static("https://bank.home.arpa@evil.example:8443/");
+        let out = forward_headers(&HeaderMap::new(), &named, None, true);
+        assert_eq!(out["host"], "evil.example:8443", "never the user name");
+        // Nothing says: nothing is made up.
+        let out = forward_headers(&HeaderMap::new(), &Uri::from_static("/x"), None, true);
+        assert!(!out.contains_key("host"));
     }
 
     #[test]

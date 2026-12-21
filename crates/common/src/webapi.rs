@@ -173,7 +173,8 @@ pub(crate) async fn app_header(State(ctx): State<AppContext>) -> Json<AppHeader>
 }
 
 /// `GET {base}/api/connectivity`: the app's live check of every hop it depends on (app →
-/// Broker → database), as its Connectivity page shows it.
+/// Broker → database), as its Connectivity page shows it. Everyone sees which hops are up;
+/// where they run, their versions, timings and errors are for admins (null for others).
 #[derive(Debug, Serialize, TS)]
 #[ts(export)]
 pub struct Connectivity {
@@ -184,21 +185,50 @@ pub struct Connectivity {
     pub checked_at: String,
 }
 
+impl Connectivity {
+    /// The check without its details: only which hops are up.
+    pub(crate) fn without_details(self) -> Self {
+        Self {
+            app: AppHop {
+                name: self.app.name,
+                hostname: None,
+                version: None,
+            },
+            broker: BrokerHop {
+                url: None,
+                reachable: self.broker.reachable,
+                hostname: None,
+                version: None,
+                latency_ms: None,
+                error: None,
+            },
+            database: DatabaseHop {
+                state: self.database.state,
+                target: None,
+                server_version: None,
+                latency_ms: None,
+                error: None,
+            },
+            checked_at: self.checked_at,
+        }
+    }
+}
+
 /// This app: if it answered, it's up.
 #[derive(Debug, Serialize, TS)]
 #[ts(export)]
 pub struct AppHop {
     pub name: String,
     /// Its pod name in Kubernetes.
-    pub hostname: String,
-    pub version: String,
+    pub hostname: Option<String>,
+    pub version: Option<String>,
 }
 
 #[derive(Debug, Serialize, TS)]
 #[ts(export)]
 pub struct BrokerHop {
     /// Where this app reaches it.
-    pub url: String,
+    pub url: Option<String>,
     pub reachable: bool,
     /// What it says about itself, when it answered.
     pub hostname: Option<String>,

@@ -7,4 +7,4 @@ export type AppHop = { name: string,
 /**
  * Its pod name in Kubernetes.
  */
-hostname: string, version: string, };
+hostname: string | null, version: string | null, };

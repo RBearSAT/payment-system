@@ -356,6 +356,62 @@ def identity_tests():
     check("wrong codes count as wrong sign-ins: five, and the next waits, even with the right password (429)",
           s == 429 and "Too many sign-in attempts" in page, str(s))
 
+    start("Identity: a sign-in begun with a password that's changed since")
+    ps_pw, ps_new, ps_own = (secrets.token_urlsafe(18) for _ in range(3))
+    check("(someone to try it with)", add_user("stale-tester", ps_pw))
+    ps_id = ipsql("SELECT id FROM users WHERE name = 'stale-tester'")
+
+    def step_1(password):
+        return signin_of(ident("POST", "/identity/sign-in", form={"name": "stale-tester", "password": password},
+                               headers=X)[1])
+
+    def step_2(token, code):
+        s, h, page = ident("POST", "/identity/sign-in/code", form={"code": code}, signin=token, headers=X)
+        return s, session_of(h), page
+
+    def reset(password):
+        return ident("POST", f"/identity/api/users/{ps_id}/password", cookie=alice,
+                     body={"password": password, "confirm_password": password})[0]
+
+    waiting, waiting2 = step_1(ps_pw), step_1(ps_pw)
+    check("an admin resets their password while they're at the code page",
+          waiting and waiting2 and reset(ps_new) == 200)
+    s, got, page = step_2(waiting, code_for("stale-tester"))
+    check("... the right code doesn't sign in: the old password isn't theirs any more (401)",
+          s == 401 and got is None and "don't match" in page, str(s))
+    recovery = H.USER_RECOVERY["stale-tester"][0]
+    s, got, _ = step_2(waiting2, recovery)
+    check("... nor does a recovery code (401)", s == 401 and got is None, str(s))
+    s, got, _ = step_2(step_1(ps_new), recovery)
+    check("... which isn't used up: with the new password it signs in", s == 303 and got is not None, str(s))
+    waiting = step_1(ps_new)
+    s, _, text = ident("POST", "/identity/api/account/password", cookie=got, headers=X,
+                       body={"current_password": ps_new, "new_password": ps_own, "confirm_password": ps_own})
+    check("they change it themselves", s == 200, f"{s} {text[:160]}")
+    s, got, _ = step_2(waiting, code_for("stale-tester"))
+    check("... which ends a waiting sign-in too (401)", s == 401 and got is None, str(s))
+    waiting = step_1(ps_own)
+    ipsql(f"UPDATE users SET active = false WHERE id = {ps_id}")
+    s, got, _ = step_2(waiting, code_for("stale-tester"))
+    check("disabled while waiting: refused (401), no session made", s == 401 and got is None, str(s))
+    ipsql(f"UPDATE users SET active = true WHERE id = {ps_id}")
+    _, _, text = ident("POST", f"/identity/api/users/{ps_id}/setup-code", cookie=alice, body={})
+    setup = setup_code_in(text)
+    s, h, _ = ident("POST", "/identity/sign-in/code", form={"code": setup or ""}, signin=step_1(ps_own), headers=X)
+    waiting = signin_of(h)
+    s, _, page = ident("GET", "/identity/setup", signin=waiting)
+    m = re.search(r'<p class="secret">([A-Z2-7 ]+)</p>', page)
+    check("setting up a new app, at the QR code", s == 200 and m is not None, str(s))
+    b32 = m.group(1).replace(" ", "") if m else ""
+    check("... their password is reset", reset(ps_new) == 200)
+    s, h, page = ident("POST", "/identity/setup", signin=waiting, headers=X,
+                       form={"code": totp(base64.b32decode(b32 + "=" * (-len(b32) % 8)))})
+    check("... so that app isn't set up, and no one is signed in (401)",
+          s == 401 and session_of(h) is None and "your password has changed" in page
+          and ipsql(f"SELECT totp_secret IS NULL FROM users WHERE id = {ps_id}") == "t", str(s))
+    check("... and the setup code still works with the new password",
+          enroll("stale-tester", ps_new, setup) is not None)
+
     start("Identity: test accounts (no code)")
     out = identity_cmd(["test-account", "tess"], dict(DATABASE_URL=H.IDENT_URL))
     tess_pw = out.stdout.strip()

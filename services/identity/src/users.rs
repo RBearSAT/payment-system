@@ -406,15 +406,47 @@ async fn set_password(conn: &mut PgConnection, id: i64, hash: &str) -> Result<()
     }
 }
 
-/// For sign-in: the user called `name`, if any: (id, hash, role, active).
-pub async fn for_sign_in(
+/// What sign-in needs to know about someone.
+pub struct ForSignIn {
+    pub id: i64,
+    pub password_hash: String,
+    /// Active, with a role we know.
+    pub usable: bool,
+    /// When `password_hash` was set: a sign-in begun with it is only good while this
+    /// stays the same.
+    pub password_changed_at: DateTime<Utc>,
+}
+
+/// For sign-in: the user called `name`, if any.
+pub async fn for_sign_in(db: &PgPool, name: &str) -> Result<Option<ForSignIn>, sqlx::Error> {
+    let row: Option<(i64, String, String, bool, DateTime<Utc>)> = sqlx::query_as(
+        "SELECT id, password_hash, role, active, password_changed_at FROM users WHERE name = $1",
+    )
+    .bind(name)
+    .fetch_optional(db)
+    .await?;
+    Ok(row.map(
+        |(id, password_hash, role, active, password_changed_at)| ForSignIn {
+            id,
+            password_hash,
+            usable: active && Role::parse(&role).is_some(),
+            password_changed_at,
+        },
+    ))
+}
+
+/// Whether user `id` is active and their password is still the one set at `as_of`.
+pub async fn password_still(
     db: &PgPool,
-    name: &str,
-) -> Result<Option<(i64, String, Option<Role>, bool)>, sqlx::Error> {
-    let row: Option<(i64, String, String, bool)> =
-        sqlx::query_as("SELECT id, password_hash, role, active FROM users WHERE name = $1")
-            .bind(name)
-            .fetch_optional(db)
-            .await?;
-    Ok(row.map(|(id, h, r, a)| (id, h, Role::parse(&r), a)))
+    id: i64,
+    as_of: DateTime<Utc>,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM users
+                        WHERE id = $1 AND active AND password_changed_at = $2)",
+    )
+    .bind(id)
+    .bind(as_of)
+    .fetch_one(db)
+    .await
 }

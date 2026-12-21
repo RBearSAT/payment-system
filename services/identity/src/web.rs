@@ -308,6 +308,9 @@ struct SignInForm {
 /// What every sign-in that doesn't go through is told, whichever part was wrong: the
 /// name, the password, the code, or all of them.
 const NO_MATCH: &str = "That name, password and code don't match an active user. Sign in again.";
+/// For the log: the password was right at step 1, but isn't theirs any more.
+const PASSWORD_SINCE: &str = "password changed or user disabled since step 1";
+const SETUP_STALE: &str = "That setup code has expired or been replaced, or your password has changed. Sign in again, or ask an admin for a new code.";
 const TIMED_OUT: &str = "That sign-in timed out or was already used. Sign in again.";
 
 /// Step 1: the name and password. They're checked here (the slow check runs whatever
@@ -336,10 +339,13 @@ async fn sign_in(
         let page = sign_in_html(&back_to, shown, Some(notice));
         return Ok((StatusCode::TOO_MANY_REQUESTS, page).into_response());
     }
-    let (user_id, password_ok) = if name_ok && password.chars().count() <= MAX_PASSWORD_LEN {
+    let (user_id, password_ok, as_of) = if name_ok && password.chars().count() <= MAX_PASSWORD_LEN {
         let found = users::for_sign_in(&s.db, &form.name).await?;
         let (hash, user) = match found {
-            Some((id, hash, role, active)) => (Some(hash), Some((id, role.is_some() && active))),
+            Some(u) => (
+                Some(u.password_hash),
+                Some((u.id, u.usable, u.password_changed_at)),
+            ),
             None => (None, None),
         };
         let right = match passwords::verify(hash, password.to_string()).await {
@@ -355,11 +361,11 @@ async fn sign_in(
             }
         };
         match user {
-            Some((id, usable)) => (Some(id), right && usable),
-            None => (None, false),
+            Some((id, usable, as_of)) => (Some(id), right && usable, Some(as_of)),
+            None => (None, false, None),
         }
     } else {
-        (None, false)
+        (None, false, None)
     };
     // A test account (strictly for testing; see `identity test-account`) has no code to
     // ask for: the right password signs it in now. A wrong one goes on to the code page
@@ -379,8 +385,18 @@ async fn sign_in(
             Some(&client),
             agent,
             Some("a password alone (a test account, no code)"),
+            as_of,
         )
         .await?;
+        let Some(session) = session else {
+            tracing::warn!(user = %shown, client, why = PASSWORD_SINCE, "sign-in refused");
+            return Ok(sign_in_again(
+                StatusCode::UNAUTHORIZED,
+                &back_to,
+                shown,
+                NO_MATCH,
+            ));
+        };
         tracing::warn!(user = %shown, client, "test account signed in without a code");
         return Ok(see_other(&back_to, &[set_cookie(&session)]));
     }
@@ -395,6 +411,7 @@ async fn sign_in(
             client_ip: Some(&client),
             new_secret: None,
             setup_hash: None,
+            credentials_as_of: as_of,
         },
     )
     .await?;
@@ -537,9 +554,14 @@ async fn sign_in_code(
             NO_MATCH,
         ))
     };
-    let (Some(user_id), true) = (p.user_id, p.password_ok) else {
+    let (Some(user_id), true, Some(as_of)) = (p.user_id, p.password_ok, p.credentials_as_of) else {
         return refuse("name or password");
     };
+    // The password was right at step 1, but is it still theirs? Asked before the code is
+    // used up, and again, for good, as the session starts.
+    if !users::password_still(&s.db, user_id, as_of).await? {
+        return refuse(PASSWORD_SINCE);
+    }
     let mut conn = s.db.acquire().await?;
     let how = match factor {
         Factor::Wrong => return refuse("code"),
@@ -572,6 +594,7 @@ async fn sign_in_code(
                     client_ip: p.client_ip.as_deref(),
                     new_secret: Some(&sealed),
                     setup_hash: Some(&setup_hash),
+                    credentials_as_of: Some(as_of),
                 },
             )
             .await?;
@@ -590,8 +613,19 @@ async fn sign_in_code(
         sessions::end(&s.db, &old).await?;
     }
     let agent = headers.get(USER_AGENT).and_then(|v| v.to_str().ok());
-    let session =
-        sessions::start(&s.db, user_id, &p.name, Some(&client), agent, Some(&how)).await?;
+    let session = sessions::start(
+        &s.db,
+        user_id,
+        &p.name,
+        Some(&client),
+        agent,
+        Some(&how),
+        Some(as_of),
+    )
+    .await?;
+    let Some(session) = session else {
+        return refuse(PASSWORD_SINCE);
+    };
     tracing::info!(user = %p.name, client, how, "signed in");
     Ok(see_other(
         &p.back_to,
@@ -674,6 +708,11 @@ async fn setup_done(
     else {
         return Err(PageError::Internal);
     };
+    // Which password this began with (none: begun before that was kept).
+    let Some(as_of) = p.credentials_as_of else {
+        pending::remove(&s.db, p.id).await?;
+        return Ok(timed_out());
+    };
     let secret = open_secret(&s, user_id, sealed)?;
     let step = mfa::normalize(&form.code).and_then(|t| mfa::check_now(&secret, &t));
     let Some(step) = step else {
@@ -695,14 +734,15 @@ async fn setup_done(
         ));
     };
     let mut tx = s.db.begin().await?;
-    let Some(codes) = mfa::finish_setup(&mut tx, user_id, sealed, setup_hash, step).await? else {
+    let codes = mfa::finish_setup(&mut tx, user_id, sealed, setup_hash, step, as_of).await?;
+    let Some(codes) = codes else {
         drop(tx);
         pending::remove(&s.db, p.id).await?;
         return Ok(sign_in_again(
             StatusCode::UNAUTHORIZED,
             &p.back_to,
             &p.name,
-            "That setup code has expired or been replaced. Ask an admin for a new one.",
+            SETUP_STALE,
         ));
     };
     sqlx::query("DELETE FROM pending_sign_ins WHERE id = $1")
@@ -729,8 +769,18 @@ async fn setup_done(
         p.client_ip.as_deref(),
         agent,
         Some("a setup code and their new authenticator"),
+        Some(as_of),
     )
     .await?;
+    let Some(session) = session else {
+        tracing::warn!(user = %p.name, why = PASSWORD_SINCE, "sign-in refused");
+        return Ok(sign_in_again(
+            StatusCode::UNAUTHORIZED,
+            &p.back_to,
+            &p.name,
+            SETUP_STALE,
+        ));
+    };
     tracing::info!(user = %p.name, "authenticator set up; signed in");
     let mut response = (StatusCode::OK, recovery_html(&codes, &p.back_to)).into_response();
     response
@@ -938,9 +988,10 @@ pub(crate) async fn change_own(
                 ip.map(|ip| ip.to_string()).as_deref(),
                 agent,
                 None,
+                None,
             )
             .await?;
-            Ok(Ok(token))
+            token.map(Ok).ok_or(PageError::Internal)
         }
         Err(refused) => {
             if matches!(refused, Refused::WrongPassword) {
