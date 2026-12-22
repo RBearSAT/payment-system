@@ -69,6 +69,7 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .nest("/identity/api", crate::api::routes(state.clone()))
         .fallback(|| async { PageError::NotFound })
         .layer(middleware::from_fn(same_origin_forms))
+        .layer(middleware::from_fn(own_errors))
         .layer(middleware::from_fn_with_state(state, browser_address))
 }
 
@@ -141,11 +142,33 @@ async fn same_origin_forms(request: Request, next: Next) -> Response {
 
 // ---- Errors ----
 
+/// [`common::webapi::own_errors`], for these pages: a form with a field missing or sent
+/// twice, say.
+async fn own_errors(request: Request, next: Next) -> Response {
+    let path = request.uri().path().to_string();
+    let response = next.run(request).await;
+    let Some(status) = common::webapi::framework_error(&response) else {
+        return response;
+    };
+    tracing::warn!(%path, status = status.as_u16(), "request not understood");
+    if status == StatusCode::PAYLOAD_TOO_LARGE {
+        PageError::TooLarge
+    } else if status.is_server_error() {
+        PageError::Internal
+    } else {
+        PageError::NotUnderstood
+    }
+    .into_response()
+}
+
 #[derive(Debug)]
 pub(crate) enum PageError {
     NotFound,
     Forbidden,
     AdminsOnly,
+    /// A request the framework couldn't read (a form without its fields).
+    NotUnderstood,
+    TooLarge,
     Unavailable,
     Internal,
 }
@@ -163,6 +186,16 @@ impl IntoResponse for PageError {
                 StatusCode::FORBIDDEN,
                 "Admins only",
                 "Only admins may manage users.",
+            ),
+            Self::NotUnderstood => (
+                StatusCode::BAD_REQUEST,
+                "Can't do that",
+                common::webapp::NOT_UNDERSTOOD,
+            ),
+            Self::TooLarge => (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "Too large",
+                "That's more than can be sent at once.",
             ),
             Self::Unavailable => (
                 StatusCode::SERVICE_UNAVAILABLE,

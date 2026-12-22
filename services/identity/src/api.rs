@@ -30,7 +30,7 @@ use common::{
     session::cookie_token,
     users::{MIN_PASSWORD_LEN, Role},
     webapi::{self, ApiError, AppHeader, Done, HeaderLink},
-    webapp::PageError as Common,
+    webapp::{NOT_UNDERSTOOD, PageError as Common},
 };
 use serde::Serialize;
 use ts_rs::TS;
@@ -59,6 +59,7 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .method_not_allowed_fallback(|| async { ApiError::MethodNotAllowed })
         .layer(middleware::from_fn(webapi::json_writes))
         .layer(middleware::from_fn(webapi::same_origin))
+        .layer(middleware::from_fn(webapi::own_errors))
         .layer(middleware::from_fn(webapi::no_store))
 }
 
@@ -71,6 +72,8 @@ impl From<PageError> for ApiError {
             PageError::Unavailable => {
                 Common::Unavailable("Identity can't reach its database just now.".into())
             }
+            PageError::NotUnderstood => Common::BadRequest(NOT_UNDERSTOOD.into()),
+            PageError::TooLarge => Common::TooLarge,
             PageError::Internal => Common::Internal,
         })
     }
@@ -247,9 +250,13 @@ async fn end_session(
             "That's this browser's session: sign out instead.".into(),
         )));
     }
-    sessions::end_one(&s.db, me.user_id, &me.user, id)
+    // Someone else's is as missing as one that doesn't exist, or is already over.
+    if !sessions::end_one(&s.db, me.user_id, &me.user, id)
         .await
-        .map_err(PageError::from)?;
+        .map_err(PageError::from)?
+    {
+        return Err(ApiError::Page(Common::NotFound));
+    }
     Ok(done(web::SESSION_ENDED))
 }
 

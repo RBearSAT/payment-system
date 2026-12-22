@@ -183,7 +183,7 @@ async fn list(
     Extension(actor): Extension<Actor>,
     params: Result<Query<ListParams>, QueryRejection>,
 ) -> Result<Json<Vec<Biller>>, AppError> {
-    let Query(p) = params.map_err(|e| AppError::BadRequest(e.body_text()))?;
+    let Query(p) = params.map_err(AppError::bad_query)?;
     let me = Viewer::of(&actor)?;
     if [p.q.is_some(), p.mine, p.review]
         .iter()

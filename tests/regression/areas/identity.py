@@ -221,9 +221,16 @@ def identity_tests():
     s, _, _ = ident("POST", f"/identity/api/account/sessions/{other[0]}/end", cookie=fresh, body={}) \
         if other else (0, 0, 0)
     check("... and ends one", s == 200 and others(fresh)[1] == [], str(s))
-    s, _, _ = ident("POST", f"/identity/api/account/sessions/{sid}/end", cookie=fresh, body={})
-    check("ending someone else's session does nothing", ipsql(f"SELECT revoked_at IS NULL FROM sessions WHERE id = {sid}")
-          in ("t", ""), str(s))
+    # Someone else's live session (the tests' own, alice's), one that's over, one there never was.
+    live = ipsql(f"SELECT id FROM sessions WHERE token_hash = sha256(convert_to('{H.SESSION}', 'UTF8')) "
+                 "AND revoked_at IS NULL")
+    answers = [ident("POST", f"/identity/api/account/sessions/{i}/end", cookie=fresh, body={})
+               for i in (live, other[0] if other else 0, 2**62)]
+    check("ending someone else's session, one that's over or one there never was: 404, all alike",
+          live and [a[0] for a in answers] == [404] * 3 and len({a[2] for a in answers}) == 1,
+          str([(a[0], a[2][:120]) for a in answers]))
+    check("... and hers goes on", good(H.SESSION)
+          and ipsql(f"SELECT revoked_at IS NULL FROM sessions WHERE id = {live}") == "t")
     s, h, _ = ident("POST", "/identity/api/account/sign-out-everywhere", cookie=fresh, body={})
     check("sign out everywhere", s == 200 and not good(fresh) and "Max-Age=0" in h.get("set-cookie", ""), str(s))
 

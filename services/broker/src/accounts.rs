@@ -832,7 +832,7 @@ async fn list_family(
     params: Result<Query<ListParams>, QueryRejection>,
 ) -> Result<Json<Vec<Account>>, AppError> {
     let scope = actor.scope()?;
-    let Query(p) = params.map_err(|e| AppError::BadRequest(e.body_text()))?;
+    let Query(p) = params.map_err(AppError::bad_query)?;
     query_list(&s, &scope, Some(vec![family.as_str()]), p.status, p.limit).await
 }
 
@@ -842,7 +842,7 @@ async fn list_all(
     params: Result<Query<ListAllParams>, QueryRejection>,
 ) -> Result<Json<Vec<Account>>, AppError> {
     let scope = actor.scope()?;
-    let Query(p) = params.map_err(|e| AppError::BadRequest(e.body_text()))?;
+    let Query(p) = params.map_err(AppError::bad_query)?;
     let families = match p.family.as_deref() {
         None | Some("") => None,
         Some(list) => Some(
@@ -889,7 +889,7 @@ async fn change_status(
     payload: Result<Json<AccountStatusChange>, JsonRejection>,
 ) -> Result<Json<Account>, AppError> {
     actor.require_admin("freeze, unfreeze or close accounts")?;
-    let Json(change) = payload.map_err(|e| AppError::BadRequest(e.body_text()))?;
+    let Json(change) = payload.map_err(AppError::bad_body)?;
     let next = change.status;
     let from: Vec<&str> = AccountStatus::allowed_from(next)
         .into_iter()
@@ -1077,7 +1077,7 @@ async fn change_owner(
     payload: Result<Json<AccountOwnerChange>, JsonRejection>,
 ) -> Result<Json<Account>, AppError> {
     actor.require_admin("give an account to someone else")?;
-    let Json(change) = payload.map_err(|e| AppError::BadRequest(e.body_text()))?;
+    let Json(change) = payload.map_err(AppError::bad_body)?;
     let owner = change.owner.trim();
     if !common::users::valid_name(owner) {
         return Err(AppError::BadRequest(format!(

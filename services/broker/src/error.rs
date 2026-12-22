@@ -1,5 +1,6 @@
 use axum::{
     Json,
+    extract::rejection::{JsonRejection, QueryRejection},
     http::StatusCode,
     response::{IntoResponse, Response},
 };
@@ -22,6 +23,20 @@ pub enum AppError {
     Internal(String),
     /// Can't be done right now (no correspondent bank to quote from): 503.
     Busy(String),
+}
+
+impl AppError {
+    /// For a JSON body that isn't what the handler takes. Not the framework's text: web
+    /// apps show our messages to people, and it names Rust types and can quote the value
+    /// it choked on (an account number).
+    pub fn bad_body(_: JsonRejection) -> Self {
+        Self::BadRequest("the request couldn't be read: check its fields and their types".into())
+    }
+
+    /// The same, for a query string.
+    pub fn bad_query(_: QueryRejection) -> Self {
+        Self::BadRequest("the query couldn't be read: check its parameters and their types".into())
+    }
 }
 
 impl From<sqlx::Error> for AppError {

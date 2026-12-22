@@ -295,9 +295,7 @@ pub async fn swap(
     Extension(caller): Extension<auth::Caller>,
     payload: Result<Json<RotationDone>, JsonRejection>,
 ) -> Result<Json<Rotated>, AppError> {
-    let done = payload
-        .map(|Json(v)| v)
-        .map_err(|e| AppError::BadRequest(e.body_text()))?;
+    let done = payload.map(|Json(v)| v).map_err(AppError::bad_body)?;
     let actor = Actor::service(caller, "settlement-app");
     let mut tx = s.db.begin().await?;
     let now = waiting(&mut tx, &s, true).await?;

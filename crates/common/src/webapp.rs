@@ -261,11 +261,13 @@ fn app_routes(s: Served, ctx: AppContext) -> Router {
         ))
         .layer(middleware::from_fn(webapi::json_writes))
         .layer(middleware::from_fn(webapi::same_origin))
+        .layer(middleware::from_fn(webapi::own_errors))
         .layer(middleware::from_fn(webapi::no_store));
     let signed_in = pages
         .route("/status", get(status_json))
         .fallback(|| async { PageError::NotFound })
         .layer(middleware::from_fn(same_origin_forms))
+        .layer(middleware::from_fn(own_errors))
         .layer(middleware::from_fn_with_state(ctx.clone(), require_session));
     let base = app.base;
     Router::new()
@@ -435,12 +437,27 @@ pub fn is_cross_origin(headers: &HeaderMap) -> bool {
 
 // ---- Error pages ----
 
+/// [`webapi::own_errors`], for pages.
+async fn own_errors(request: Request, next: Next) -> Response {
+    let path = request.uri().path().to_string();
+    let response = next.run(request).await;
+    match webapi::framework_error(&response) {
+        Some(status) => {
+            tracing::warn!(%path, status = status.as_u16(), "request not understood");
+            PageError::from_framework(status).into_response()
+        }
+        None => response,
+    }
+}
+
 /// Returned by page handlers; becomes an HTML error page in the shared layout.
 #[derive(Debug)]
 pub enum PageError {
     NotFound,
     /// Bad input; the message is shown to the user.
     BadRequest(String),
+    /// More than the server takes in one request.
+    TooLarge,
     /// A form sent from another site.
     Forbidden,
     /// Signed in, but this app is for admins only.
@@ -465,6 +482,10 @@ impl From<BrokerError> for PageError {
     }
 }
 
+/// All that's said about a request that couldn't be read.
+pub const NOT_UNDERSTOOD: &str =
+    "That request couldn't be read: something in it is missing, repeated or of the wrong kind.";
+
 /// What a [`PageError`] says, as a page or as JSON ([`crate::webapi::ApiError`]).
 pub(crate) struct Described {
     pub status: StatusCode,
@@ -475,6 +496,18 @@ pub(crate) struct Described {
 }
 
 impl PageError {
+    /// What to say in place of an error the framework wrote ([`webapi::framework_error`]).
+    /// A 422 (JSON, but not the right fields) is a 400 like any other bad input.
+    pub(crate) fn from_framework(status: StatusCode) -> Self {
+        if status == StatusCode::PAYLOAD_TOO_LARGE {
+            Self::TooLarge
+        } else if status.is_server_error() {
+            Self::Internal
+        } else {
+            Self::BadRequest(NOT_UNDERSTOOD.into())
+        }
+    }
+
     /// Its status, code, title and message. Details meant only for the log are logged
     /// here, so call it once per answer.
     pub(crate) fn describe(self) -> Described {
@@ -488,6 +521,12 @@ impl PageError {
             PageError::BadRequest(msg) => {
                 (StatusCode::BAD_REQUEST, "bad_request", "Can't do that", msg)
             }
+            PageError::TooLarge => (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "too_large",
+                "Too large",
+                "That's more than can be sent at once.".to_string(),
+            ),
             PageError::AdminsOnly => (
                 StatusCode::FORBIDDEN,
                 "admins_only",
@@ -918,6 +957,86 @@ mod tests {
         );
         // A page called "api…" is still a page.
         assert_eq!(location("/money/payments/apiary").await.0, 303);
+    }
+
+    /// What a handler can't take is refused in our words, not the framework's (which name
+    /// Rust types and quote what was sent).
+    #[tokio::test]
+    async fn unreadable_requests_get_our_own_errors() {
+        use axum::{
+            Form, Json,
+            body::{Body, to_bytes},
+            extract::{Path, Query},
+            http::header::CONTENT_TYPE,
+            routing::post,
+        };
+        use tower::ServiceExt;
+
+        #[derive(serde::Deserialize)]
+        struct Wanted {
+            #[allow(dead_code)]
+            limit: u8,
+        }
+        let routes = || {
+            Router::new()
+                .route("/json", post(|_: Json<Wanted>| async { "ok" }))
+                .route("/form", post(|_: Form<Wanted>| async { "ok" }))
+                .route("/query", get(|_: Query<Wanted>| async { "ok" }))
+                .route("/id/{id}", get(|_: Path<i64>| async { "ok" }))
+        };
+        let api = routes().layer(middleware::from_fn(webapi::own_errors));
+        let pages = routes().layer(middleware::from_fn(own_errors));
+        let (json, form) = ("application/json", "application/x-www-form-urlencoded");
+        let big = format!("{{\"limit\": \"{}\"}}", "9".repeat(3 << 20));
+        let cases = [
+            ("POST", "/json", json, r#"{"limit": "secret-4111"}"#, 400),
+            ("POST", "/json", json, "{}", 400),
+            ("POST", "/json", json, "{nonsense", 400),
+            ("POST", "/json", json, big.as_str(), 413),
+            ("POST", "/form", form, "limit=1&limit=2", 400),
+            ("POST", "/form", form, "limit=secret-4111", 400),
+            ("GET", "/query?limit=secret-4111", json, "", 400),
+            ("GET", "/id/secret-4111", json, "", 400),
+        ];
+        for (method, path, content_type, body, want) in cases {
+            for (router, is_api) in [(&api, true), (&pages, false)] {
+                let request = Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header(CONTENT_TYPE, content_type)
+                    .body(Body::from(body.to_string()))
+                    .unwrap();
+                let r = router.clone().oneshot(request).await.unwrap();
+                assert_eq!(r.status().as_u16(), want, "{method} {path}");
+                let bytes = to_bytes(r.into_body(), 1 << 20).await.unwrap();
+                let text = String::from_utf8(bytes.to_vec()).unwrap();
+                for leak in [
+                    "deserialize",
+                    "secret-4111",
+                    "u8",
+                    "i64",
+                    "line 1",
+                    "duplicate",
+                ] {
+                    assert!(!text.contains(leak), "{method} {path}: {text}");
+                }
+                if is_api {
+                    let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+                    let code = if want == 413 {
+                        "too_large"
+                    } else {
+                        "bad_request"
+                    };
+                    assert_eq!(v["error"], code, "{method} {path}");
+                }
+            }
+        }
+        // What a handler takes, and its own errors, pass through.
+        let fine = Request::builder()
+            .uri("/query?limit=3")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(api.oneshot(fine).await.unwrap().status(), 200);
     }
 
     fn headers(pairs: &[(&'static str, &'static str)]) -> HeaderMap {

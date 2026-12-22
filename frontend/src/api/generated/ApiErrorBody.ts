@@ -7,7 +7,7 @@ export type ApiErrorBody = {
 /**
  * What went wrong, for code: `sign_in`, `not_found`, `bad_request`, `forbidden`,
  * `admins_only`, `identity_unavailable`, `unavailable`, `too_many_attempts`,
- * `json_only`, `method_not_allowed` or `internal`.
+ * `json_only`, `method_not_allowed`, `too_large` or `internal`.
  */
 error: string, 
 /**

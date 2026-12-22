@@ -75,9 +75,7 @@ pub fn routes(state: AppState) -> Router<AppState> {
 }
 
 fn body<T>(payload: Result<Json<T>, JsonRejection>) -> Result<T, AppError> {
-    payload
-        .map(|Json(v)| v)
-        .map_err(|e| AppError::BadRequest(e.body_text()))
+    payload.map(|Json(v)| v).map_err(AppError::bad_body)
 }
 
 // ---- Batches ----
@@ -1019,7 +1017,7 @@ async fn nostro(
     params: Result<axum::extract::Query<NostroParams>, axum::extract::rejection::QueryRejection>,
 ) -> Result<Json<common::settlement::NostroLedger>, AppError> {
     use common::settlement::{MAX_NOSTRO_LINES, NostroLedger, NostroLine};
-    let axum::extract::Query(p) = params.map_err(|e| AppError::BadRequest(e.body_text()))?;
+    let axum::extract::Query(p) = params.map_err(AppError::bad_query)?;
     let mut conn = s.db.acquire().await?;
     let rows = sqlx::query_as::<_, (DateTime<Utc>, i64, String, i64)>(
         "SELECT e.at, e.instruction_id, l.currency, -l.amount_minor

@@ -40,7 +40,7 @@ from .areas.tls import tls_tests
 from .areas.tokens import token_overlap_tests
 from .areas.web import web_tests
 from .areas.web_fx import web_fx_tests
-from .areas.wrong_user import injection_tests, wrong_user_tests
+from .areas.wrong_user import injection_tests, malformed_tests, tampering_tests, wrong_user_tests
 
 # The areas after the accounts and instructions every one needs: (name, run, what it
 # needs first). In this order; a full run runs them all.
@@ -63,7 +63,8 @@ STEPS = [
     ("payment-dates", lambda c: payment_date_tests(c["R"]), ("fx", "settlement", "billers")),
     ("cancel-change", lambda c: cancel_change_tests(c["R"]), ("fx", "settlement", "billers")),
     ("access", lambda c: access_tests(c["R"]), ()),
-    ("wrong-user", lambda c: (wrong_user_tests(c["R"]), injection_tests(c["R"])), ()),
+    ("wrong-user", lambda c: (wrong_user_tests(c["R"]), injection_tests(c["R"]),
+                             malformed_tests(c["R"]), tampering_tests(c["R"])), ()),
     ("tls", lambda c: tls_tests(), ()),
     ("database", lambda c: database_tests(c["keys"]), ()),
     ("audit", lambda c: audit_tests(c["R"]), ("settlement",)),
