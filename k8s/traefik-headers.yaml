@@ -1,0 +1,22 @@
+# The security headers, set by Traefik on everything it answers for the Bank's host names.
+# The services and nginx already send them, but some answers never reach that code: a
+# malformed request the Bank's HTTP library refuses, or Traefik's own error when a backend
+# is down. These replace the backend's, so they must be the same everywhere:
+# crates/common/src/server.rs, frontend/nginx/security-headers.conf and here
+# (tests/check_security_headers.py compares the three).
+#
+# The Bank's Ingress picks this (ingress.yaml, router.middlewares).
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: security-headers
+spec:
+  headers:
+    customResponseHeaders:
+      X-Content-Type-Options: "nosniff"
+      Strict-Transport-Security: "max-age=31536000; includeSubDomains"
+      X-Frame-Options: "DENY"
+      Referrer-Policy: "same-origin"
+      Content-Security-Policy: "default-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+      # Empty removes it: nginx names itself here, and can't be told not to.
+      Server: ""
