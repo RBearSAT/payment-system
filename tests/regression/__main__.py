@@ -40,6 +40,7 @@ from .areas.tls import tls_tests
 from .areas.tokens import token_overlap_tests
 from .areas.web import web_tests
 from .areas.web_fx import web_fx_tests
+from .areas.wrong_user import injection_tests, wrong_user_tests
 
 # The areas after the accounts and instructions every one needs: (name, run, what it
 # needs first). In this order; a full run runs them all.
@@ -62,6 +63,7 @@ STEPS = [
     ("payment-dates", lambda c: payment_date_tests(c["R"]), ("fx", "settlement", "billers")),
     ("cancel-change", lambda c: cancel_change_tests(c["R"]), ("fx", "settlement", "billers")),
     ("access", lambda c: access_tests(c["R"]), ()),
+    ("wrong-user", lambda c: (wrong_user_tests(c["R"]), injection_tests(c["R"])), ()),
     ("tls", lambda c: tls_tests(), ()),
     ("database", lambda c: database_tests(c["keys"]), ()),
     ("audit", lambda c: audit_tests(c["R"]), ("settlement",)),
@@ -95,7 +97,7 @@ SHARDS = [
     ("owners", "settlement", "book", "billers", "migration", "products", "funding", "interest", "dormancy", "certificates", "tokens",
      "rotation", "fingerprint-recovery"),
     ("fx", "correspondent", "recovery", "stuck-batches", "settlement-api", "ledger", "payment-dates",
-     "cancel-change", "request-ids", "web", "web-fx", "bank", "api"),
+     "cancel-change", "request-ids", "web", "web-fx", "bank", "api", "wrong-user"),
 ]
 EVERY_SHARD = ("leak",)
 

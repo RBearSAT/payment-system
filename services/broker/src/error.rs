@@ -32,6 +32,11 @@ impl From<sqlx::Error> for AppError {
             sqlx::Error::Database(ref db) if db.is_check_violation() => {
                 AppError::BadRequest("the request breaks a data rule".into())
             }
+            // Text Postgres can't store (a null character) that validation missed: SQLSTATE
+            // 22021, character_not_in_repertoire.
+            sqlx::Error::Database(ref db) if db.code().as_deref() == Some("22021") => {
+                AppError::BadRequest("the request has a character that isn't allowed".into())
+            }
             // The database's foreign keys caught a reference to an account that doesn't exist.
             sqlx::Error::Database(ref db) if db.is_foreign_key_violation() => {
                 AppError::BadRequest("an account in the request doesn't exist".into())

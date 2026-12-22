@@ -216,6 +216,12 @@ async fn list(
                 "that's longer than any biller's name".into(),
             ));
         }
+        // No name has one, and Postgres refuses a null character outright.
+        if q.chars().any(char::is_control) {
+            return Err(AppError::BadRequest(
+                "a biller's name has no control characters".into(),
+            ));
+        }
         let like = like_escaped(q);
         // Names that start with it first, then the others, each by name.
         sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(format!(
