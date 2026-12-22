@@ -852,7 +852,7 @@ origin), `ACH_ODFI_NAME` and `ACH_COMPANY_ID`; at the correspondent, from
   ID that isn't one) gets a 400 in our own words, as JSON or a page. The framework's text
   names Rust types and can quote what was sent, so a middleware in every web app
   (`own_errors` in `crates/common/src/webapi.rs`) replaces it. The Broker
-  does the same for bodies and queries.
+  does the same (`services/broker/src/error.rs`).
 - Anything else that can reach the Broker gets 401; only `/health` and `/health/db`
   answer without a token. Rules: `services/broker/src/auth.rs`.
 
