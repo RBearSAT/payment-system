@@ -281,9 +281,7 @@ async fn payee_deposit(
 }
 
 fn body<T>(payload: Result<Json<T>, JsonRejection>) -> Result<T, AppError> {
-    payload
-        .map(|Json(v)| v)
-        .map_err(|e| AppError::BadRequest(e.body_text()))
+    payload.map(|Json(v)| v).map_err(AppError::bad_body)
 }
 
 /// `GET /v1/bank-accounts/{id}/certificate`.

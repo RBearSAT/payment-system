@@ -408,9 +408,7 @@ fn clean_text(text: &str, what: &str) -> Result<String, AppError> {
 }
 
 fn body<T>(payload: Result<Json<T>, JsonRejection>) -> Result<T, AppError> {
-    payload
-        .map(|Json(v)| v)
-        .map_err(|e| AppError::BadRequest(e.body_text()))
+    payload.map(|Json(v)| v).map_err(AppError::bad_body)
 }
 
 /// Cash paid into a deposit at the Bank.
@@ -539,7 +537,7 @@ async fn statement(
     params: Result<Query<StatementParams>, axum::extract::rejection::QueryRejection>,
 ) -> Result<Json<Vec<StatementLine>>, AppError> {
     let scope = actor.scope()?;
-    let Query(p) = params.map_err(|e| AppError::BadRequest(e.body_text()))?;
+    let Query(p) = params.map_err(AppError::bad_query)?;
     let limit = p.limit.unwrap_or(DEFAULT_LIMIT);
     if !(1..=MAX_LIMIT).contains(&limit) {
         return Err(AppError::BadRequest(format!(

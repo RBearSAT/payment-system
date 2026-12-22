@@ -251,9 +251,7 @@ impl Row {
 /// Use the same JSON error format for malformed bodies and query strings as for
 /// everything else (axum's default is a plain-text response).
 fn body<T>(payload: Result<Json<T>, JsonRejection>) -> Result<T, AppError> {
-    payload
-        .map(|Json(v)| v)
-        .map_err(|e| AppError::BadRequest(e.body_text()))
+    payload.map(|Json(v)| v).map_err(AppError::bad_body)
 }
 
 /// The unique index that keeps one instruction per idempotency key per person.
@@ -578,7 +576,7 @@ async fn list_kind(
     params: Result<Query<KindListParams>, QueryRejection>,
 ) -> Result<Json<Vec<Instruction>>, AppError> {
     let scope = actor.scope()?;
-    let Query(p) = params.map_err(|e| AppError::BadRequest(e.body_text()))?;
+    let Query(p) = params.map_err(AppError::bad_query)?;
     list(&s, &scope, Some(collection.kinds()), p.status, p.limit).await
 }
 
@@ -588,7 +586,7 @@ async fn list_all(
     params: Result<Query<ListParams>, QueryRejection>,
 ) -> Result<Json<Vec<Instruction>>, AppError> {
     let scope = actor.scope()?;
-    let Query(p) = params.map_err(|e| AppError::BadRequest(e.body_text()))?;
+    let Query(p) = params.map_err(AppError::bad_query)?;
     let kind = p.kind.map(|k| Collection::Of(k).kinds());
     list(&s, &scope, kind, p.status, p.limit).await
 }

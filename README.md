@@ -848,6 +848,11 @@ origin), `ACH_ODFI_NAME` and `ACH_COMPANY_ID`; at the correspondent, from
   only an admin opens the Bank's own accounts, freezes, closes or reassigns accounts, adds
   an external account for someone else, sees other people's accounts, instructions and
   audit entries, makes disbursements, or uses Money and Settlement.
+- **A request that can't be read** (a field missing, sent twice or of the wrong kind, an
+  ID that isn't one) gets a 400 in our own words, as JSON or a page. The framework's text
+  names Rust types and can quote what was sent, so a middleware in every web app
+  (`own_errors` in `crates/common/src/webapi.rs`) replaces it. The Broker
+  does the same for bodies and queries.
 - Anything else that can reach the Broker gets 401; only `/health` and `/health/db`
   answer without a token. Rules: `services/broker/src/auth.rs`.
 
@@ -1643,7 +1648,7 @@ are sent to `/money/transfers` (308).
 | GET | `/identity/api/account` | signed in | Who you are, your sessions |
 | POST | `/identity/api/account/password` | signed in | `{current_password, new_password, confirm_password}`: other sessions end |
 | POST | `/identity/api/account/recovery-codes` | signed in | `{code}` from your app: 10 new recovery codes, the old ones gone |
-| POST | `/identity/api/account/sessions/{id}/end` | signed in | End one of your other sessions |
+| POST | `/identity/api/account/sessions/{id}/end` | signed in | End one of your other sessions (404 if it isn't yours, or is over) |
 | POST | `/identity/api/account/sign-out-everywhere` | signed in | End all of yours |
 | GET / POST | `/identity/api/users` | admins | List; add someone (`{name, role, password, confirm_password}`) |
 | POST | `/identity/api/users/{id}` | admins | `{to}`: `admin`, `user`, `disable` or `enable` |
