@@ -353,6 +353,17 @@ def malformed_tests(R):
     for path in ("/v1/transfers", "/v1/deposit-products", "/v1/fx/quotes"):
         s, _, text, _ = broker("POST", path, {"amount_minor": "x" + marker, "name": 1}, user="alice")
         ours(f"the Broker, POST {path} with wrong types", s, text)
+    # Every path that takes an ID, with one that isn't (or is too long for one).
+    for path in sorted(p for p in broker_id_routes() if p.startswith("/v1/")):
+        for bad in ("x" + marker, marker * 2):
+            url = path.replace("{id}", bad).replace("{month}", eastern_today().strftime("%Y-%m"))
+            answers = [(m, *broker(m, url, {} if m != "GET" else None, user="alice")[:3])
+                       for m in ("GET", "POST", "PUT", "PATCH")]
+            answers = [a for a in answers if a[1] != 405]
+            leaks = [a for a in answers if a[1] != 400 or not (a[2] or {}).get("error")
+                     or any(w in a[3] for w in FRAMEWORK_WORDS + (marker,))]
+            check(f"the Broker, {path} with {'a long number' if bad.isdigit() else 'text'} for an ID: "
+                  "refused in our words", answers and not leaks, str(leaks or answers)[:300])
 
 
 def tampering_tests(R):

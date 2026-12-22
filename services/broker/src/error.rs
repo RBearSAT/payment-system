@@ -1,7 +1,11 @@
 use axum::{
     Json,
-    extract::rejection::{JsonRejection, QueryRejection},
+    extract::{
+        Request,
+        rejection::{JsonRejection, QueryRejection},
+    },
     http::StatusCode,
+    middleware::Next,
     response::{IntoResponse, Response},
 };
 use serde::Serialize;
@@ -75,6 +79,27 @@ impl std::fmt::Display for AppError {
             AppError::Database(e) => write!(f, "database error: {e}"),
         }
     }
+}
+
+/// Every error is one of ours: what the framework refuses itself (an ID in the path that
+/// isn't one, a body a handler didn't look at) is answered in our words instead. Only the
+/// status and path are logged, as its text can quote what was sent.
+pub async fn own_errors(request: Request, next: Next) -> Response {
+    let path = request.uri().path().to_string();
+    let response = next.run(request).await;
+    let Some(status) = common::webapi::framework_error(&response) else {
+        return response;
+    };
+    tracing::warn!(%path, status = status.as_u16(), "request not understood");
+    let message = if status.is_server_error() {
+        "internal error"
+    } else {
+        "the request couldn't be read: check its path and fields"
+    };
+    let body = ErrorBody {
+        error: message.into(),
+    };
+    (status, Json(body)).into_response()
 }
 
 #[derive(Serialize)]
