@@ -940,8 +940,11 @@ guessed quickly:
 - At most two password checks run at once; one that can't start within 2 seconds gets 503.
 
 The address is the browser's as the Bank sees it (`BEHIND_PROXY=true`: the last
-`X-Forwarded-For` entry, the one Traefik added). The limits are kept in memory: a restart
-clears them.
+`X-Forwarded-For` entry, the one Traefik added). Traefik only knows it if its Service has
+`externalTrafficPolicy: Local`: with Kubernetes' default, everyone comes from one address
+inside the cluster (`10.42.0.1` on k3s) and shares one set of limits, so anyone's wrong
+tries hold up everyone. The k3s steps below set it. The limits are kept in memory: a
+restart clears them.
 
 **Admins** add people at `/identity/users`, choose their role (`admin` or `user`), set a
 new password, and disable or re-enable them. Nobody is deleted, so a name in the audit log
@@ -1343,6 +1346,20 @@ The images are built elsewhere and shipped in.
 ```bash
 # On the cluster's computer (Ubuntu, say): k3s, at a pinned version
 curl -sfL https://get.k3s.io | sudo INSTALL_K3S_VERSION=v1.37.3+k3s1 sh -
+# Its Traefik must see each browser's own address (the sign-in limits and the audit log
+# use it): k3s reads this file by itself, and applies it to every site behind Traefik
+sudo tee /var/lib/rancher/k3s/server/manifests/traefik-config.yaml >/dev/null <<'YAML'
+apiVersion: helm.cattle.io/v1
+kind: HelmChartConfig
+metadata:
+  name: traefik
+  namespace: kube-system
+spec:
+  valuesContent: |-
+    service:
+      spec:
+        externalTrafficPolicy: Local
+YAML
 
 # From the computer that builds: the settings, keys and certificates (secrets: scp, never git)
 scp -r k8s k8s-lan server:paysys/              # k8s/*.env and k8s/certs/ included
@@ -1453,7 +1470,7 @@ starts a new major on a fresh volume (rename `pgdata18` in `compose.yaml`).
 
 ```bash
 cargo test --workspace         # unit tests (CI runs these, plus fmt and clippy)
-python tests/regression.py     # end-to-end: about 1,540 checks, a few minutes (CI runs it too)
+python tests/regression.py     # end-to-end: about 1,900 checks, a few minutes (CI runs it too)
 python tests/regression.py --only billers,web   # some areas, with what they need first
 python tests/regression.py --today 2027-03-13 --only payment-dates   # as if today were that day
 python tests/check_image_pins.py                # every third-party image pinned, the same everywhere
