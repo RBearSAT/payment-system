@@ -9,6 +9,10 @@ metadata:
   name: bank
 spec:
   serverName: bank.payment-system.svc
+  # HTTP/1.1, not 2. A URL with a raw < or " in it is refused by the Bank's HTTP library
+  # before any of our code runs: over HTTP/2 by resetting the stream, which Traefik turns
+  # into a 500, but over HTTP/1.1 with a 400, which Traefik passes on.
+  disableHTTP2: true
   rootCAs:
     - configMap: traefik-internal-ca
 ---

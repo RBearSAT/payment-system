@@ -27,6 +27,7 @@ resources:
   - https-redirect.yaml
   - traefik-backend-tls.yaml
   - traefik-tls.yaml
+  - traefik-headers.yaml
   - network-policy.yaml
 
 # Secrets come from git-ignored files next to this one (copy each *.example):

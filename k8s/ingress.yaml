@@ -19,6 +19,8 @@ metadata:
     traefik.ingress.kubernetes.io/router.tls: "true"
     # <namespace>-<name>@kubernetescrd: the TLSOption in traefik-tls.yaml (AEAD ciphers only).
     traefik.ingress.kubernetes.io/router.tls.options: payment-system-bank-tls@kubernetescrd
+    # The security headers on every answer, Traefik's own errors too (traefik-headers.yaml).
+    traefik.ingress.kubernetes.io/router.middlewares: payment-system-security-headers@kubernetescrd
 spec:
   ingressClassName: traefik
   tls:
