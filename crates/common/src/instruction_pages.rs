@@ -79,28 +79,6 @@ pub fn note_is_plain(note: &str) -> bool {
         })
 }
 
-#[cfg(test)]
-mod note_tests {
-    use super::note_is_plain;
-
-    #[test]
-    fn plain_notes() {
-        assert!(note_is_plain(
-            "Pay bills under [My bills](/money/bill-payments/bills)."
-        ));
-        assert!(note_is_plain("No links at all."));
-        for bad in [
-            "<a href=\"/x\">x</a>",
-            "[x](https://evil.example)",
-            "[x](//evil.example)",
-            "[x](javascript:alert(1))",
-            "[x](/unclosed",
-        ] {
-            assert!(!note_is_plain(bad), "{bad}");
-        }
-    }
-}
-
 /// Both pickers of Funds Transfer and Disbursements: deposit accounts only, the Bank's own
 /// (ACC-) and other banks' (EXT-, in the US or abroad). A card never pays, and is only
 /// paid as a bill, in Bill Payment; bills (BIL-) are paid there too.
@@ -785,5 +763,27 @@ pub(crate) async fn cancel_step(
             }))
         }
         Err(e) => Err(e.into()),
+    }
+}
+
+#[cfg(test)]
+mod note_tests {
+    use super::note_is_plain;
+
+    #[test]
+    fn plain_notes() {
+        assert!(note_is_plain(
+            "Pay bills under [My bills](/money/bill-payments/bills)."
+        ));
+        assert!(note_is_plain("No links at all."));
+        for bad in [
+            "<a href=\"/x\">x</a>",
+            "[x](https://evil.example)",
+            "[x](//evil.example)",
+            "[x](javascript:alert(1))",
+            "[x](/unclosed",
+        ] {
+            assert!(!note_is_plain(bad), "{bad}");
+        }
     }
 }
