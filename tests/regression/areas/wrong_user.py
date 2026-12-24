@@ -371,7 +371,9 @@ def tampering_tests(R):
     start("Tampering: amounts and dates")
     today = eastern_today()
     amounts = ("-5.00", "-0.01", "0", "0.00", "", " ", "1e3", "NaN", "Infinity", "0x10", "5.001", "5.00 USD",
-               "99999999999999999999.00", "92233720368547758.08", "\u0665.00", "1.00;2.00")
+               "99999999999999999999.00", "92233720368547758.08", "\u0665.00", "1.00;2.00",
+               # Commas that don't separate thousands: "1,50" was once booked as 150.00.
+               "1,50", "1,5", "10,00", ",50", "0,50", "1.234,50", "1,234,50", "1234,567", "1,,000")
     dates = ((today - datetime.timedelta(days=1)).isoformat(), "0001-01-01", "9999-12-31", "2026-02-30",
              "tomorrow", "01/02/2027", "2026-12-22T00:00:00Z")
     count = "SELECT count(*) FROM payment_instructions"
@@ -391,3 +393,32 @@ def tampering_tests(R):
                 bad.append(f"{change}: {s} {text[:120]}")
         check(f"POST {path}: all {len(changes)} refused (400), each saying why", not bad, " | ".join(bad))
     check("... and none was made", psql(count) == before)
+    # The other ways an amount is typed: a change, a quote abroad, a deposit, a card's limit.
+    transfers = "/money/transfers/api/transfers"
+    later = add_weekdays(today, 20).isoformat()
+    s, js, text, _ = req(P["bank"], "POST", transfers, body={
+        "amount": "1,234.50", "currency": "USD", "debtor_account": R["Jane Doe"], "creditor_account": R["Sam Saver"],
+        "reference": "thousands", "payment_date": later})
+    tid = int(js["id"]) if s == 200 and js.get("id") else 0
+    amount = f"SELECT amount_minor FROM payment_instructions WHERE id = {tid}"
+    check("1,234.50 is 1234.50, and the answer says so", tid and psql(amount) == "123450"
+          and "1,234.50 USD" in js["message"], f"{s} {text[:200]}")
+    jane = R["Jane Doe"]
+    aid = psql(f"SELECT id FROM bank_accounts WHERE account_ref = '{jane}'")
+    lines = f"SELECT count(*) FROM ledger_lines WHERE account = '{jane}'"
+    had = psql(lines)
+    abroad = psql("SELECT account_ref FROM external_accounts WHERE currency = 'EUR' AND status = 'active' "
+                  "AND owner = 'regress-bot' ORDER BY id LIMIT 1")
+    check("(an account abroad to try)", abroad.startswith("EXT-"), abroad)
+    for what, url, body in (
+            ("a change", f"{transfers}/{tid}/change", {"amount": "1,50", "payment_date": later}),
+            ("a quote abroad", transfers, {"amount": "1,50", "currency": "USD", "debtor_account": jane,
+                                           "creditor_account": abroad, "reference": "comma"}),
+            ("a cash deposit", f"/accounts/api/accounts/{aid}/deposit", {"amount": "1,50", "text": "x"}),
+            ("a card's limit", "/accounts/api/accounts", {"kind": "credit_card", "name": "Comma Card",
+                                                          "credit_limit": "1,50"})):
+        s, js, text, _ = req(P["bank"], "POST", url, body=body)
+        check(f"{what} of 1,50: refused, saying how to write it",
+              s == 400 and "1,234.50" in (js or {}).get("message", ""), f"{s} {text[:200]}")
+    check("... and nothing changed", psql(amount) == "123450" and psql(lines) == had)
+    broker("POST", f"/v1/transfers/{tid}/cancel", user="alice")

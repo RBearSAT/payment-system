@@ -667,7 +667,16 @@ pub(crate) async fn confirm_step(
 
 /// What to say once `made` #`id` is created (the list after a redirect, and the API).
 pub(crate) fn created_message(made: &str, i: &Instruction) -> String {
-    let (id, date) = (i.id, i.payment_date.format("%a %-d %b %Y"));
+    // With the amount as it was understood, so a slip shows while it can be cancelled.
+    let (id, date) = (
+        i.id,
+        format!(
+            "{}: {} {}",
+            i.payment_date.format("%a %-d %b %Y"),
+            money::format_amount(i.amount_minor, &i.currency),
+            i.currency
+        ),
+    );
     let until = if i.sends_on > crate::dates::today() {
         format!(
             " It can be changed or cancelled until {}.",
@@ -678,7 +687,7 @@ pub(crate) fn created_message(made: &str, i: &Instruction) -> String {
     };
     if !i.rail.is_filed() {
         format!(
-            "{made} #{id} scheduled for {date}: the money stays at this Bank, so it's booked that day.{until}"
+            "{made} #{id} scheduled for {date}. The money stays at this Bank, so it's booked that day.{until}"
         )
     } else if i.sends_on > crate::dates::today() {
         format!("{made} #{id} scheduled for {date}.{until}")
