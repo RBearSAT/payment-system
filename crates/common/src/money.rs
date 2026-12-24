@@ -13,21 +13,38 @@ pub fn decimals(currency: &str) -> u32 {
 }
 
 /// Parse a typed amount like "125.5", "1,234.50" or "1000" into minor units.
+///
+/// A comma may only separate thousands, in groups of exactly three digits. Much of the
+/// world writes 1.50 as "1,50": ignoring that comma would make it 150.00, so it's refused
+/// rather than guessed at.
+///
 /// `currency` must already be uppercase (e.g. "USD").
 pub fn parse_amount(input: &str, currency: &str) -> Result<i64, String> {
     let places = decimals(currency);
-    // Allow thousands separators; nothing else besides digits and one dot.
-    let cleaned: String = input.trim().chars().filter(|&c| c != ',').collect();
-    if cleaned.is_empty() {
+    let typed = input.trim();
+    if typed.is_empty() {
         return Err("enter an amount".into());
     }
-    if cleaned.starts_with('-') {
+    if typed.starts_with('-') {
         return Err("amount must be greater than zero".into());
     }
 
-    let (whole, fraction) = cleaned.split_once('.').unwrap_or((&cleaned, ""));
+    let (whole, fraction) = typed.split_once('.').unwrap_or((typed, ""));
+    // With three decimals, "1,234" is as likely 1.234 as 1234: it needs its point.
+    let unclear = places == 3 && !typed.contains('.');
+    if typed.contains(',') && (unclear || fraction.contains(',') || !grouped(whole)) {
+        let how = match places {
+            0 => "(example: 1,234)",
+            3 => "and a point for decimals (example: 1,234.500)",
+            _ => "and a point for decimals (example: 1,234.50)",
+        };
+        return Err(format!(
+            "{input:?} isn't a clear amount: use commas only between thousands {how}"
+        ));
+    }
+    let whole = whole.replace(',', "");
     let all_digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
-    if (whole.is_empty() && fraction.is_empty()) || !all_digits(whole) || !all_digits(fraction) {
+    if (whole.is_empty() && fraction.is_empty()) || !all_digits(&whole) || !all_digits(fraction) {
         return Err(format!("{input:?} isn't a valid amount (example: 125.50)"));
     }
     if fraction.len() > places as usize {
@@ -51,6 +68,17 @@ pub fn parse_amount(input: &str, currency: &str) -> Result<i64, String> {
         .checked_mul(10_i64.pow(places))
         .and_then(|w| w.checked_add(fraction))
         .ok_or_else(too_big)
+}
+
+/// Whether `whole` is digits with a comma before every three, as "1,234,567" is. A first
+/// group starting with 0 isn't: "0,150" is somebody's 0.150.
+fn grouped(whole: &str) -> bool {
+    let digits = |g: &str| g.bytes().all(|b| b.is_ascii_digit());
+    let mut groups = whole.split(',');
+    groups
+        .next()
+        .is_some_and(|g| (1..=3).contains(&g.len()) && digits(g) && !g.starts_with('0'))
+        && groups.all(|g| g.len() == 3 && digits(g))
 }
 
 /// Format minor units for display: 123450 USD → "1,234.50", 5000 JPY → "5,000".
@@ -100,6 +128,35 @@ mod tests {
         assert!(parse_amount("1.2345", "KWD").is_err());
     }
 
+    /// "1,50" was once taken for 150.00.
+    #[test]
+    fn commas_only_between_thousands() {
+        for (typed, minor) in [
+            ("1,234", 123_400),
+            ("10,000.00", 1_000_000),
+            ("1,234,567.8", 123_456_780),
+            ("999,999", 99_999_900),
+        ] {
+            assert_eq!(parse_amount(typed, "USD"), Ok(minor), "{typed}");
+        }
+        for typed in [
+            "1,50", "1,5", "10,00", "1,2345", "1234,567", "1,,000", "1,234,5", "1,234,50", ",50",
+            ",500", "1,", "1.234,50", "1.2,3", "1.,5", "0,150", "0,50", "000,100", "1, 234",
+            "-1,50", ",", "1,23a",
+        ] {
+            for currency in ["USD", "JPY", "KWD"] {
+                assert!(parse_amount(typed, currency).is_err(), "{typed} {currency}");
+            }
+        }
+        assert_eq!(parse_amount("5,000", "JPY"), Ok(5_000));
+        assert_eq!(parse_amount("1,234.500", "KWD"), Ok(1_234_500));
+        assert!(parse_amount("1,234", "KWD").is_err());
+        let said = parse_amount("1,50", "USD").unwrap_err();
+        assert!(said.contains("1,234.50"), "{said}");
+        let said = parse_amount("1,50", "JPY").unwrap_err();
+        assert!(!said.contains("decimals"), "{said}");
+    }
+
     #[test]
     fn rejects_junk() {
         for bad in [
@@ -130,6 +187,8 @@ mod tests {
             (100_000, "EUR"),
             (999_999_999_999, "USD"),
             (7, "JPY"),
+            (1_234_567, "JPY"),
+            (1_234_567, "KWD"),
         ] {
             assert_eq!(parse_amount(&format_amount(minor, cur), cur), Ok(minor));
         }

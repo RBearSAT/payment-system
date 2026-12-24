@@ -861,36 +861,6 @@ pub async fn batch_written(conn: &mut PgConnection, batch_id: i64) -> Result<boo
     Ok(status == "written")
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn file_details() {
-        let ok = BatchWritten {
-            file_name: "ach-000001-20261126T101500.ach".into(),
-            file_sha256: "a".repeat(64),
-            correspondent_file_id: None,
-            outbox: None,
-        };
-        assert!(check_file(&ok).is_ok());
-        for (name, hash) in [
-            ("../etc/passwd", "a".repeat(64)),
-            ("x.ach", "A".repeat(64)),
-            ("x.ach", "a".repeat(63)),
-            ("", "a".repeat(64)),
-        ] {
-            let w = BatchWritten {
-                file_name: name.into(),
-                file_sha256: hash,
-                correspondent_file_id: None,
-                outbox: None,
-            };
-            assert!(check_file(&w).is_err(), "{name}");
-        }
-    }
-}
-
 // ---- Re-sealing ----
 //
 // Accounts carried over from before the account families became EXT-, but their numbers
@@ -1048,4 +1018,34 @@ async fn nostro(
         truncated,
         fx_gain_loss_minor,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_details() {
+        let ok = BatchWritten {
+            file_name: "ach-000001-20261126T101500.ach".into(),
+            file_sha256: "a".repeat(64),
+            correspondent_file_id: None,
+            outbox: None,
+        };
+        assert!(check_file(&ok).is_ok());
+        for (name, hash) in [
+            ("../etc/passwd", "a".repeat(64)),
+            ("x.ach", "A".repeat(64)),
+            ("x.ach", "a".repeat(63)),
+            ("", "a".repeat(64)),
+        ] {
+            let w = BatchWritten {
+                file_name: name.into(),
+                file_sha256: hash,
+                correspondent_file_id: None,
+                outbox: None,
+            };
+            assert!(check_file(&w).is_err(), "{name}");
+        }
+    }
 }
