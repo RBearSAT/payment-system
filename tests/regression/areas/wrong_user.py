@@ -332,6 +332,17 @@ def malformed_tests(R):
         s, _, text, _ = req(b, "GET", path)
         ours(f"GET {path}", s, text, (200, 400))
 
+    # Admins' only: a user gets the same 403 whatever they send, readable or not.
+    bob_h = {"cookie": f"__Host-session={session_for('bob', H.BOB_PW)}"}
+    users = "/identity/api/users"
+    for path in (users, f"{users}/1", f"{users}/x", f"{users}/1/password", f"{users}/1/setup-code",
+                 f"{users}/x/setup-code"):
+        answers = [req(b, "POST", path, raw=raw, headers=bob_h)
+                   for raw in (b"", b"{", b"[]", b"{}", b'{"to": "admin"}', b'{"name": 1, "role": 2}')]
+        check(f"POST {path} as a user: 403, whatever's sent",
+              all(s == 403 and (js or {}).get("error") == "admins_only" for s, js, _, _ in answers)
+              and len({text for _, _, text, _ in answers}) == 1, str([(a[0], a[2][:80]) for a in answers]))
+
     # The forms: a field sent twice is refused, not one of the two picked.
     twice = [("/identity/sign-in", "name=alice&name=bob&password=x"),
              ("/identity/sign-in", "name=alice&password=x&password=y"),

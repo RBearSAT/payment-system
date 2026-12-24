@@ -43,17 +43,20 @@ use crate::{
 };
 
 pub fn routes(state: AppState) -> Router<AppState> {
+    let admins = Router::new()
+        .route("/users", get(users).post(add_user))
+        .route("/users/{id}", post(change_user))
+        .route("/users/{id}/password", post(reset_password))
+        .route("/users/{id}/setup-code", post(setup_code))
+        .route_layer(middleware::from_fn(require_admin));
     Router::new()
         .route("/app", get(app))
         .route("/account", get(account))
         .route("/account/password", post(change_password))
         .route("/account/sessions/{id}/end", post(end_session))
         .route("/account/sign-out-everywhere", post(sign_out_everywhere))
-        .route("/users", get(users).post(add_user))
-        .route("/users/{id}", post(change_user))
-        .route("/users/{id}/password", post(reset_password))
-        .route("/users/{id}/setup-code", post(setup_code))
         .route("/account/recovery-codes", post(recovery_codes))
+        .merge(admins)
         .route_layer(middleware::from_fn_with_state(state, require_session))
         .fallback(|| async { ApiError::Page(Common::NotFound) })
         .method_not_allowed_fallback(|| async { ApiError::MethodNotAllowed })
@@ -98,6 +101,17 @@ async fn require_session(State(s): State<AppState>, mut request: Request, next: 
             ApiError::from(PageError::Unavailable).into_response()
         }
     }
+}
+
+/// Only admins, checked before the request is read: anyone else gets the same 403 whatever
+/// they sent. The handlers check again, so one can't be opened up by a routing mistake.
+async fn require_admin(
+    Extension(Me(me)): Extension<Me>,
+    request: Request,
+    next: Next,
+) -> Result<Response, ApiError> {
+    admin(&me)?;
+    Ok(next.run(request).await)
 }
 
 async fn app(Extension(Me(me)): Extension<Me>) -> Json<AppHeader> {
