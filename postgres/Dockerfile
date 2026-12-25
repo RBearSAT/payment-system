@@ -9,7 +9,7 @@
 # cluster's data directory: see the README's "Upgrading Postgres".
 #
 # 18-trixie: Postgres 18 on Debian 13, the same release as the services' images.
-FROM postgres:18-trixie@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
+FROM postgres:18-trixie@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579
 
 # The image's gosu (a Go program, used only to drop from root at startup) carries Go
 # standard-library findings that apt can't fix. Compose and Kubernetes start Postgres as
