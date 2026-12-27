@@ -395,3 +395,9 @@ tfoot tr.total th, tfoot tr.total td { font-weight: 700; border-top: 2px solid v
 .badge { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 0.75rem; font-weight: 600; }
 .badge.ok { color: var(--ok); border: 1px solid var(--ok); }
 .badge.bad { color: var(--down); border: 1px solid var(--down); }
+
+/* Identity: setting up an authenticator app, and recovery codes. */
+.qr-box { margin: 0 0 1rem; }
+.qr { width: 220px; height: 220px; background: #fff; padding: 8px; border-radius: 6px; }
+.secret { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 1.05rem; letter-spacing: 0.05em; word-break: break-all; }
+.codes { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; columns: 2; column-gap: 2rem; padding-left: 1.5rem; }

@@ -94,9 +94,15 @@ pub fn bearer_token(headers: &axum::http::HeaderMap) -> &str {
         .unwrap_or("")
 }
 
-/// Choose rustls' crypto (ring) for the whole process. Safe to call more than once.
+/// Choose rustls' crypto (aws-lc-rs) for the whole process. Safe to call more than once.
+///
+/// With the `prefer-post-quantum` feature, every TLS connection (as client or server)
+/// offers the hybrid post-quantum key exchange X25519MLKEM768 first, so a recorded
+/// session can't be decrypted later by a quantum computer. A peer without it falls back
+/// to X25519. Certificates are unchanged (ECDSA): this protects the session keys, not
+/// the signatures.
 pub fn install_crypto() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
 
 /// Serve `router` on 0.0.0.0:`port` (all interfaces, so it's reachable from outside the
@@ -216,6 +222,22 @@ mod tests {
     use axum::http::{HeaderMap, HeaderValue, header::AUTHORIZATION};
 
     use super::*;
+
+    #[test]
+    fn tls_offers_post_quantum_key_exchange_first() {
+        install_crypto();
+        let provider = rustls::crypto::CryptoProvider::get_default().expect("installed");
+        let groups: Vec<_> = provider.kx_groups.iter().map(|g| g.name()).collect();
+        assert_eq!(
+            groups.first(),
+            Some(&rustls::NamedGroup::X25519MLKEM768),
+            "{groups:?}"
+        );
+        assert!(
+            groups.contains(&rustls::NamedGroup::X25519),
+            "classical fallback: {groups:?}"
+        );
+    }
 
     #[test]
     fn secrets_match_only_when_equal() {

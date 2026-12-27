@@ -251,9 +251,7 @@ impl Row {
 /// Use the same JSON error format for malformed bodies and query strings as for
 /// everything else (axum's default is a plain-text response).
 fn body<T>(payload: Result<Json<T>, JsonRejection>) -> Result<T, AppError> {
-    payload
-        .map(|Json(v)| v)
-        .map_err(|e| AppError::BadRequest(e.body_text()))
+    payload.map(|Json(v)| v).map_err(AppError::bad_body)
 }
 
 /// The unique index that keeps one instruction per idempotency key per person.
@@ -345,6 +343,11 @@ async fn replay(
         && earlier.debtor_account == new.debtor_account
         && earlier.creditor_account == new.creditor_account
         && earlier.reference == new.reference
+        // Without a date it was made for the earliest one, which moves on with the days:
+        // a retry that names none is the same request.
+        && new
+            .payment_date
+            .is_none_or(|date| date == earlier.payment_date)
         && earlier.fx.as_ref().map(|f| f.quote_id.as_str()) == new.fx_quote_id.as_deref();
     if !same {
         return Err(AppError::Conflict(format!(
@@ -573,7 +576,7 @@ async fn list_kind(
     params: Result<Query<KindListParams>, QueryRejection>,
 ) -> Result<Json<Vec<Instruction>>, AppError> {
     let scope = actor.scope()?;
-    let Query(p) = params.map_err(|e| AppError::BadRequest(e.body_text()))?;
+    let Query(p) = params.map_err(AppError::bad_query)?;
     list(&s, &scope, Some(collection.kinds()), p.status, p.limit).await
 }
 
@@ -583,7 +586,7 @@ async fn list_all(
     params: Result<Query<ListParams>, QueryRejection>,
 ) -> Result<Json<Vec<Instruction>>, AppError> {
     let scope = actor.scope()?;
-    let Query(p) = params.map_err(|e| AppError::BadRequest(e.body_text()))?;
+    let Query(p) = params.map_err(AppError::bad_query)?;
     let kind = p.kind.map(|k| Collection::Of(k).kinds());
     list(&s, &scope, kind, p.status, p.limit).await
 }

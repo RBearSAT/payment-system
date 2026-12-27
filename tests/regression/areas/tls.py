@@ -5,6 +5,18 @@ from ..harness import *  # noqa: F401,F403
 from .. import harness as H  # noqa: F401
 
 
+def mlkem_group(args):
+    """(ok, detail): whether a TLS client offering only X25519MLKEM768 connects with it.
+    The client is the Postgres image's OpenSSL (3.5: ML-KEM), on the host's network, so the
+    check doesn't depend on the host's own OpenSSL being new enough."""
+    out = subprocess.run(["docker", "run", "--rm", "--network", "host", "--entrypoint", "openssl", PG_IMAGE,
+                          "s_client", *args, "-groups", "X25519MLKEM768"],
+                         input="", capture_output=True, text=True, encoding="utf-8", timeout=60)
+    text = out.stdout + out.stderr
+    line = next((l.strip() for l in text.splitlines() if "group:" in l), text.strip()[-160:])
+    return "Negotiated TLS1.3 group: X25519MLKEM768" in text, line
+
+
 def tls_tests():
     start("TLS")
     # The mock correspondent bank too: HTTPS only, under its own certificate.
@@ -70,6 +82,11 @@ def tls_tests():
                          capture_output=True, text=True, encoding="utf-8")
     check("and takes one with TLS 1.2 or newer", out.returncode == 0 and out.stdout.strip() in ("TLSv1.2", "TLSv1.3"),
           out.stdout.strip() or out.stderr.strip()[:160])
+    # Post-quantum key exchange: a client offering only the hybrid X25519MLKEM768 still gets
+    # in, to Postgres (ssl_groups, PostgreSQL 18) and to the Broker (rustls on aws-lc-rs).
+    check("Postgres negotiates the post-quantum key exchange X25519MLKEM768",
+          *mlkem_group(["-starttls", "postgres", "-connect", f"127.0.0.1:{DB_PORT}"]))
+    check("and so does the Broker", *mlkem_group(["-connect", f"127.0.0.1:{P['broker']}"]))
     # The web apps' own HTTPS (Kubernetes: Traefik and the Money hub connect to them).
     try:
         c = http.client.HTTPConnection("127.0.0.1", P["tlsapp"], timeout=10)

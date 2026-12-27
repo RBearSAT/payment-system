@@ -190,7 +190,23 @@ def api_tests():
               and js["broker"]["hostname"] and js["broker"]["latency_ms"] is not None
               and js["database"]["state"] == "ok" and js["database"]["target"]
               and js["checked_at"].endswith(" UTC"), f"{s} {js}")
-    s, js, _, _ = req(b, "GET", "/money/settlement/api/connectivity", headers={"cookie": f"__Host-session={bob}"})
+    as_bob = {"cookie": f"__Host-session={bob}"}
+    for base in ("/accounts", "/money/transfers", "/money/bill-payments", "/accounts/external"):
+        s, js, _, _ = req(b, "GET", f"{base}/api/connectivity", headers=as_bob)
+        js = js or {}
+        details = [js.get(hop, {}).get(k, "missing") for hop, ks in (
+            ("app", ("hostname", "version")), ("broker", ("url", "hostname", "version", "latency_ms", "error")),
+            ("database", ("target", "server_version", "latency_ms", "error"))) for k in ks]
+        check(f"... as bob (a user), {base}: which hops are up, no hosts, versions, timings or errors",
+              s == 200 and js["broker"]["reachable"] is True and js["database"]["state"] == "ok"
+              and details == [None] * 11, f"{s} {js}")
+        s, _, text, _ = req(b, "GET", f"{base}/status", headers=as_bob)
+        check(f"... and {base}/status is for admins (403)",
+              s == 403 and "database" not in text and "broker" not in text, f"{s} {text[:160]}")
+    s, js, _, _ = req(b, "GET", "/accounts/status")
+    check("... where alice (an admin) sees everything",
+          s == 200 and js["hostname"] and js["broker"]["status"]["database"]["target"], f"{s} {js}")
+    s, js, _, _ = req(b, "GET", "/money/settlement/api/connectivity", headers=as_bob)
     check("... Settlement's only for admins (403 for bob)", s == 403 and js["error"] == "admins_only", f"{s} {js}")
 
     # The Bank's home page, as the frontend reads it: the same cards as the askama page.
@@ -497,8 +513,10 @@ def api_tests():
     check(f"GET {ya} without a session: 401 sign_in, not a redirect",
           s == 401 and not loc and (js or {}).get("error") == "sign_in", f"{s} {loc} {js}")
     erin_pw = secrets.token_urlsafe(18)
-    s, _, _ = ident("POST", "/identity/api/users", cookie=H.SESSION,
-                    body={"name": "erin", "role": "user", "password": erin_pw, "confirm_password": erin_pw})
+    s, _, text = ident("POST", "/identity/api/users", cookie=H.SESSION,
+                       body={"name": "erin", "role": "user", "password": erin_pw, "confirm_password": erin_pw})
+    # Setting up her app signs her in: sign that one out, so only the two below are hers.
+    ident("POST", "/identity/sign-out", cookie=enroll("erin", erin_pw, setup_code_in(text)))
     erin, erin2 = session_for("erin", erin_pw), session_for("erin", erin_pw)
     e_h = {"cookie": f"__Host-session={erin}"}
     s, js, _, _ = req(b, "GET", ya, headers=e_h, exact=True)
@@ -571,7 +589,10 @@ def api_tests():
     check("... passwords that don't match: a 400 that says so", s == 400 and "don't match" in js["message"],
           f"{s} {js}")
     s, js, _, _ = req(b, "POST", us, body=new(frida_pw, frida_pw), exact=True)
-    check("... frida added", s == 200 and js["message"] == "frida added.", f"{s} {js}")
+    check("... frida added, with a setup code for her app",
+          s == 200 and js["message"].startswith("frida added. Their setup code is ")
+          and setup_code_in(js["message"]) is not None, f"{s} {js}")
+    enroll("frida", frida_pw, setup_code_in(js["message"]))
     s, js, _, _ = req(b, "POST", us, body=new(frida_pw, frida_pw), exact=True)
     check("... again: a 400, there's already a frida", s == 400 and "already" in js["message"], f"{s} {js}")
     s, js, _, _ = req(b, "GET", us, exact=True)

@@ -21,10 +21,10 @@ zeroize.workspace = true
 deunicode = "1"
 getrandom = "0.4"
 # x509-parser: renew reads the kept CA (already in the tree, through rcgen).
-rcgen = { version = "0.14", features = ["x509-parser"] }
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "aws_lc_rs", "x509-parser"] }
 x509-parser = { version = "0.18", default-features = false }
 sha2 = "0.11"
 
 [dev-dependencies]
 # The certgen tests check signatures.
-x509-parser = { version = "0.18", default-features = false, features = ["verify"] }
+x509-parser = { version = "0.18", default-features = false, features = ["verify-aws"] }

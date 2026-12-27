@@ -1,5 +1,6 @@
 #!/bin/sh
-# Starts Postgres with TLS. The certificate and key (from `settlement-app certgen`) are
+# Starts Postgres with TLS. ssl_groups (PostgreSQL 18) offers the hybrid post-quantum key
+# exchange X25519MLKEM768 first, then the classical X25519 and P-256. The certificate and key (from `settlement-app certgen`) are
 # mounted read-only at /certs. Postgres refuses a key anyone but its owner can read,
 # and a mounted file's permissions can't be relied on (Windows bind mounts, Kubernetes
 # Secrets), so copy both into a private folder of our own first, then hand over to the
@@ -21,4 +22,5 @@ exec docker-entrypoint.sh postgres \
   -c ssl_cert_file="$tls/server.crt" \
   -c ssl_key_file="$tls/server.key" \
   -c ssl_min_protocol_version=TLSv1.2 \
+  -c ssl_groups=X25519MLKEM768:X25519:prime256v1 \
   -c hba_file="$tls/pg_hba.conf"

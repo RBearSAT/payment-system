@@ -29,6 +29,9 @@ jobs:
       # Reuse compiled dependencies between runs so checks stay fast.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
+      - name: Security headers agree
+        run: python3 tests/check_security_headers.py
+
       - name: Formatting
         run: cargo fmt --all --check
 

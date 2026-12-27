@@ -187,6 +187,7 @@ mod tests {
 
     #[tokio::test]
     async fn calls_carry_the_current_id() {
+        crate::server::install_crypto();
         let client = reqwest::Client::new();
         let plain = with_request_id(client.get("http://example.invalid/"))
             .build()

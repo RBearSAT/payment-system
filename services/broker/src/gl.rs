@@ -43,8 +43,7 @@ pub fn routes(state: AppState) -> Router<AppState> {
 const DEFAULT_LINES: i64 = 50;
 
 fn query<T>(q: Result<Query<T>, QueryRejection>) -> Result<T, AppError> {
-    q.map(|Query(t)| t)
-        .map_err(|e| AppError::BadRequest(e.body_text()))
+    q.map(|Query(t)| t).map_err(AppError::bad_query)
 }
 
 /// A day whose end has passed (US Eastern): only those can be read "as of".

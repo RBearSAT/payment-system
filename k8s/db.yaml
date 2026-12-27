@@ -42,19 +42,21 @@ spec:
         seccompProfile: { type: RuntimeDefault }
       containers:
         - name: postgres
-          # Pinned by digest: the exact image tested (tests/regression.py reads it from here).
-          # Dependabot proposes new digests weekly, here and in broker.yaml, identity.yaml and
-          # compose.yaml in one pull request; tests/check_image_pins.py fails CI if they differ.
-          # 17-trixie: Postgres 17 on Debian 13, the same release as the services' images.
-          image: postgres:17-trixie@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9
+          # The official Postgres plus Debian's fixes, built here (postgres/Dockerfile, where
+          # it's pinned by digest) and loaded into the cluster like the services' images;
+          # the regression builds and tests the same Dockerfile.
+          image: paysys-postgres:latest
+          imagePullPolicy: Never
           command: ["sh", "/etc/postgresql-custom/start-postgres.sh"]
           envFrom:
             - secretRef:
                 name: db-credentials
           env:
             # Keep data in a subfolder so Postgres never trips over files in the volume root.
+            # One per major version: Postgres 17's data stays in `pgdata` beside it, as the
+            # fallback from the 17 -> 18 upgrade (README: "Upgrading Postgres").
             - name: PGDATA
-              value: /var/lib/postgresql/data/pgdata
+              value: /var/lib/postgresql/data/pgdata18
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

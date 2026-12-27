@@ -37,9 +37,9 @@ const up: Connectivity = {
   checked_at: "2026-11-29 14:03:12 UTC",
 };
 
-function answer(check: Connectivity) {
+function answer(check: Connectivity, app: AppHeader = header) {
   const fetchMock = vi.fn(async (path: string) =>
-    path === "/money/transfers/api/app" ? Response.json(header) : Response.json(check),
+    path === "/money/transfers/api/app" ? Response.json(app) : Response.json(check),
   );
   vi.stubGlobal("fetch", fetchMock);
   const queries = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -91,6 +91,24 @@ test("the Broker unreachable: it says why, and the database can't be checked", a
   expect(hops.map((h) => h.className)).toEqual(["hop ok", "hop down", "hop unknown"]);
   expect(hops[1].querySelector(".state")!.textContent).toBe("Unreachable");
   expect(screen.getByText("Can't check: the Broker didn't answer.")).toBeTruthy();
+});
+
+test("a user (not an admin) sees which hops are up, and nothing about them", async () => {
+  answer(
+    {
+      app: { name: "Funds Transfer", hostname: null, version: null },
+      broker: { url: null, reachable: true, hostname: null, version: null, latency_ms: null, error: null },
+      database: { state: "ok", target: null, server_version: null, latency_ms: null, error: null },
+      checked_at: up.checked_at,
+    },
+    { ...header, is_admin: false },
+  );
+  expect(await screen.findByText("Connected")).toBeTruthy();
+  const hops = [...document.querySelectorAll("li.hop")];
+  expect(hops.map((h) => h.className)).toEqual(["hop ok", "hop ok", "hop ok"]);
+  expect(document.querySelectorAll("li.hop dl")).toHaveLength(0);
+  expect(screen.queryByText("Can't check: the Broker didn't answer.")).toBeNull();
+  expect(screen.queryByRole("link", { name: "/money/transfers/status" })).toBeNull();
 });
 
 test("Check again checks again, without leaving the page", async () => {

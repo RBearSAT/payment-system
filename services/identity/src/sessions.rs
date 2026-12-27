@@ -9,8 +9,9 @@
 //! written at most once per [`TOUCH_EVERY`], so a session can end up to that much
 //! sooner than 20 minutes after the very last click.
 //!
-//! [`sweep`] deletes expired and stale sessions every [`SWEEP_EVERY`]; until then such a
-//! row can't be used anyway, because every lookup checks the same conditions.
+//! [`sweep`] deletes expired and stale sessions (and expired sign-ins waiting for their
+//! code, `pending.rs`) every [`SWEEP_EVERY`]; until then such a row can't be used anyway,
+//! because every lookup checks the same conditions.
 
 use std::time::Duration;
 
@@ -58,7 +59,7 @@ pub fn plausible(token: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-fn hash(token: &str) -> Vec<u8> {
+pub(crate) fn hash(token: &str) -> Vec<u8> {
     Sha256::digest(token.as_bytes()).to_vec()
 }
 
@@ -87,18 +88,30 @@ struct SessionRow {
 }
 
 /// Start a session for `user_id`; the token goes in the cookie and nowhere else.
+///
+/// `as_of`: when the password they signed in with was set. No session is started (`None`)
+/// if they've been disabled or their password has changed since. Their row is locked while
+/// the session is added, so a reset happening at the same moment either comes first (and
+/// this refuses) or waits, then ends this session with the rest. Without `as_of` (they've
+/// just changed it themselves) that isn't checked.
 pub async fn start(
     db: &PgPool,
     user_id: i64,
     user: &str,
     client_ip: Option<&str>,
     user_agent: Option<&str>,
-) -> Result<Zeroizing<String>, sqlx::Error> {
+    how: Option<&str>,
+    as_of: Option<DateTime<Utc>>,
+) -> Result<Option<Zeroizing<String>>, sqlx::Error> {
     let token = new_token();
     let mut tx = db.begin().await?;
-    let id: i64 = sqlx::query_scalar(
+    let id: Option<i64> = sqlx::query_scalar(
         "INSERT INTO sessions (token_hash, user_id, expires_at, client_ip, user_agent)
-         VALUES ($1, $2, now() + make_interval(secs => $3), $4, $5)
+         SELECT $1, u.id, now() + make_interval(secs => $3), $4, $5
+         FROM users u
+         WHERE u.id = $2
+           AND ($6::timestamptz IS NULL OR (u.active AND u.password_changed_at = $6))
+         FOR SHARE
          RETURNING id",
     )
     .bind(hash(&token))
@@ -106,21 +119,31 @@ pub async fn start(
     .bind(idle_seconds())
     .bind(client_ip.map(|ip| truncate(ip, 64)))
     .bind(user_agent.map(|ua| truncate(ua, 256)))
-    .fetch_one(&mut *tx)
+    .bind(as_of)
+    .fetch_optional(&mut *tx)
     .await?;
+    let Some(id) = id else {
+        return Ok(None);
+    };
     audit::record(
         &mut tx,
         user,
         "session.start",
         &format!("session {id}"),
-        &format!(
-            "signed in from {}",
-            client_ip.unwrap_or("an unknown address")
-        ),
+        &match how {
+            Some(how) => format!(
+                "signed in from {} with {how}",
+                client_ip.unwrap_or("an unknown address")
+            ),
+            None => format!(
+                "signed in from {}",
+                client_ip.unwrap_or("an unknown address")
+            ),
+        },
     )
     .await?;
     tx.commit().await?;
-    Ok(token)
+    Ok(Some(token))
 }
 
 fn truncate(s: &str, max: usize) -> String {
@@ -296,6 +319,10 @@ pub async fn sweep(db: &PgPool) -> Result<Option<u64>, sqlx::Error> {
     .execute(&mut *tx)
     .await?
     .rows_affected();
+    // Sign-ins that never got their code, or never finished setting up.
+    sqlx::query("DELETE FROM pending_sign_ins WHERE expires_at <= now()")
+        .execute(&mut *tx)
+        .await?;
     tx.commit().await?;
     Ok(Some(removed))
 }

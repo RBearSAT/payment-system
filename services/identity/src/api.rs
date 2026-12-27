@@ -12,6 +12,8 @@
 //! | POST   | `/users`                            | Admins: `{name, role, password, confirm_password}` → `Done` |
 //! | POST   | `/users/{id}`                       | Admins: `{to}`: `admin`, `user`, `disable` or `enable` → `Done` |
 //! | POST   | `/users/{id}/password`              | Admins: `{password, confirm_password}`; their sessions end → `Done` |
+//! | POST   | `/users/{id}/setup-code`            | Admins, not for themselves: reset their authenticator; their sessions end → `Done` with the new setup code |
+//! | POST   | `/account/recovery-codes`           | `{code}` from your app → [`RecoveryCodes`], the old ones gone |
 //!
 //! Like every app's API: without a session it's a 401 (not a redirect to sign-in), a
 //! write must be JSON from this site, and no answer is kept by the browser.
@@ -28,31 +30,39 @@ use common::{
     session::cookie_token,
     users::{MIN_PASSWORD_LEN, Role},
     webapi::{self, ApiError, AppHeader, Done, HeaderLink},
-    webapp::PageError as Common,
+    webapp::{NOT_UNDERSTOOD, PageError as Common},
 };
 use serde::Serialize;
 use ts_rs::TS;
 
 use crate::{
-    AppState, sessions,
-    web::{self, Browser, ChangeForm, Me, NewUserForm, PageError, PasswordForm, ResetForm},
+    AppState, mfa, sessions,
+    web::{
+        self, Browser, ChangeForm, CodeForm, Me, NewUserForm, PageError, PasswordForm, ResetForm,
+    },
 };
 
 pub fn routes(state: AppState) -> Router<AppState> {
+    let admins = Router::new()
+        .route("/users", get(users).post(add_user))
+        .route("/users/{id}", post(change_user))
+        .route("/users/{id}/password", post(reset_password))
+        .route("/users/{id}/setup-code", post(setup_code))
+        .route_layer(middleware::from_fn(require_admin));
     Router::new()
         .route("/app", get(app))
         .route("/account", get(account))
         .route("/account/password", post(change_password))
         .route("/account/sessions/{id}/end", post(end_session))
         .route("/account/sign-out-everywhere", post(sign_out_everywhere))
-        .route("/users", get(users).post(add_user))
-        .route("/users/{id}", post(change_user))
-        .route("/users/{id}/password", post(reset_password))
+        .route("/account/recovery-codes", post(recovery_codes))
+        .merge(admins)
         .route_layer(middleware::from_fn_with_state(state, require_session))
         .fallback(|| async { ApiError::Page(Common::NotFound) })
         .method_not_allowed_fallback(|| async { ApiError::MethodNotAllowed })
         .layer(middleware::from_fn(webapi::json_writes))
         .layer(middleware::from_fn(webapi::same_origin))
+        .layer(middleware::from_fn(webapi::own_errors))
         .layer(middleware::from_fn(webapi::no_store))
 }
 
@@ -65,6 +75,8 @@ impl From<PageError> for ApiError {
             PageError::Unavailable => {
                 Common::Unavailable("Identity can't reach its database just now.".into())
             }
+            PageError::NotUnderstood => Common::BadRequest(NOT_UNDERSTOOD.into()),
+            PageError::TooLarge => Common::TooLarge,
             PageError::Internal => Common::Internal,
         })
     }
@@ -89,6 +101,17 @@ async fn require_session(State(s): State<AppState>, mut request: Request, next: 
             ApiError::from(PageError::Unavailable).into_response()
         }
     }
+}
+
+/// Only admins, checked before the request is read: anyone else gets the same 403 whatever
+/// they sent. The handlers check again, so one can't be opened up by a routing mistake.
+async fn require_admin(
+    Extension(Me(me)): Extension<Me>,
+    request: Request,
+    next: Next,
+) -> Result<Response, ApiError> {
+    admin(&me)?;
+    Ok(next.run(request).await)
 }
 
 async fn app(Extension(Me(me)): Extension<Me>) -> Json<AppHeader> {
@@ -123,6 +146,18 @@ pub struct YourAccount {
     pub sessions: Vec<YourSession>,
     /// The shortest new password allowed.
     pub min_len: i32,
+    /// When your authenticator app was set up (UTC), or "" if it isn't.
+    pub authenticator_since: String,
+    /// How many unused recovery codes you have.
+    pub recovery_codes_left: i32,
+}
+
+/// `POST /identity/api/account/recovery-codes`: shown this once.
+#[derive(Debug, Serialize, TS)]
+#[ts(export)]
+pub struct RecoveryCodes {
+    pub message: String,
+    pub codes: Vec<String>,
 }
 
 #[derive(Debug, Serialize, TS)]
@@ -154,13 +189,44 @@ async fn account(
             browser: r.browser,
         })
         .collect();
+    let (since, left) = {
+        let mut conn = s.db.acquire().await.map_err(PageError::from)?;
+        let since: Option<chrono::DateTime<chrono::Utc>> =
+            sqlx::query_scalar("SELECT totp_since FROM users WHERE id = $1")
+                .bind(me.user_id)
+                .fetch_optional(&mut *conn)
+                .await
+                .map_err(PageError::from)?
+                .flatten();
+        let left = mfa::recovery_left(&mut conn, me.user_id)
+            .await
+            .map_err(PageError::from)?;
+        (since, left)
+    };
     Ok(Json(YourAccount {
         user: me.user.clone(),
         role: me.role.to_string(),
         expires: web::utc(me.expires_at),
         sessions,
         min_len: MIN_PASSWORD_LEN as i32,
+        authenticator_since: since.map(web::utc).unwrap_or_default(),
+        recovery_codes_left: i32::try_from(left).unwrap_or(i32::MAX),
     }))
+}
+
+async fn recovery_codes(
+    State(s): State<AppState>,
+    Extension(Me(me)): Extension<Me>,
+    Extension(Browser(ip)): Extension<Browser>,
+    Json(form): Json<CodeForm>,
+) -> Result<Json<RecoveryCodes>, ApiError> {
+    match web::new_recovery_step(&s, &me, ip, form).await? {
+        Ok(codes) => Ok(Json(RecoveryCodes {
+            message: "New recovery codes: keep them somewhere safe. They won't be shown again, and your old ones no longer work.".into(),
+            codes: codes.iter().map(|c| c.to_string()).collect(),
+        })),
+        Err(why) => Err(ApiError::Page(Common::BadRequest(why))),
+    }
 }
 
 fn done(message: &str) -> Json<Done> {
@@ -198,9 +264,13 @@ async fn end_session(
             "That's this browser's session: sign out instead.".into(),
         )));
     }
-    sessions::end_one(&s.db, me.user_id, &me.user, id)
+    // Someone else's is as missing as one that doesn't exist, or is already over.
+    if !sessions::end_one(&s.db, me.user_id, &me.user, id)
         .await
-        .map_err(PageError::from)?;
+        .map_err(PageError::from)?
+    {
+        return Err(ApiError::Page(Common::NotFound));
+    }
     Ok(done(web::SESSION_ENDED))
 }
 
@@ -253,6 +323,8 @@ pub struct UserRow {
     /// "2026-11-29 10:00" (UTC).
     pub created: String,
     pub password_changed: String,
+    /// "set up …", "setup code until …", "setup code expired" or "not set up".
+    pub authenticator: String,
 }
 
 async fn users(
@@ -271,6 +343,7 @@ async fn users(
             is_me: u.is_me,
             created: u.created,
             password_changed: u.password_changed,
+            authenticator: u.authenticator,
         })
         .collect();
     Ok(Json(Users {
@@ -297,7 +370,7 @@ async fn add_user(
     Json(form): Json<NewUserForm>,
 ) -> Result<Json<Done>, ApiError> {
     admin(&me)?;
-    answered(web::add_step(&s, &me, form).await?, web::added)
+    answered(web::add_step(&s, &me, form).await?, str::to_string)
 }
 
 async fn change_user(
@@ -318,4 +391,13 @@ async fn reset_password(
 ) -> Result<Json<Done>, ApiError> {
     admin(&me)?;
     answered(web::reset_step(&s, &me, id, form).await?, web::password_set)
+}
+
+async fn setup_code(
+    State(s): State<AppState>,
+    Extension(Me(me)): Extension<Me>,
+    Path(id): Path<i64>,
+) -> Result<Json<Done>, ApiError> {
+    admin(&me)?;
+    answered(web::setup_code_step(&s, &me, id).await?, str::to_string)
 }

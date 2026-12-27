@@ -210,6 +210,12 @@ def certificate_tests(R):
               and principal2 > 200_000
               and psql(f"SELECT status FROM bank_accounts WHERE id = {cd2['id']}") == "active",
               f"{renewed} {principal2}")
+        # What the first term earned: each month's interest to the cent, as it's posted.
+        first_term = int(psql("SELECT coalesce(sum(m), 0) FROM (SELECT round(sum(accrued))::bigint AS m "
+                              f"FROM deposit_accruals WHERE account_ref = '{cd2['account_ref']}' "
+                              f"AND day < '{maturity}' GROUP BY date_trunc('month', day)) x"))
+        check("... the new term begins with all the first one earned, posted yet or not",
+              first_term > 0 and principal2 == 200_000 + first_term, f"{principal2} {first_term}")
         check("... and its owner was told so",
               f"renewed for another 1 month at 3.65% APY, until {add_months(maturity, 1)}" in told(cd2["account_ref"], "matured"),
               told(cd2["account_ref"], "matured"))
@@ -227,6 +233,8 @@ def certificate_tests(R):
         check("closing early now: a penalty (30 days' interest) capped at what it earned this term",
               s == 200 and q["penalty_free"] is None and 0 < q["penalty_minor"] == q["earned_minor"]
               and q["payout_minor"] == principal2, f"{s} {text[:300]} principal {principal2}")
+        check("... which is 13 days' interest (about 0.20 a day), none of the first term's",
+              240 <= q["earned_minor"] <= 280, str(q))
         s, _, text, _ = broker("POST", f"/v1/bank-accounts/{cd2['id']}/certificate/close",
                                {"pay_to": chk["account_ref"]}, user="bob")
         check("someone else can't close it (404)", s == 404, f"{s} {text[:200]}")

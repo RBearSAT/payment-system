@@ -51,6 +51,7 @@ export function Users() {
                     <th>Status</th>
                     <th>Added (UTC)</th>
                     <th>Password set (UTC)</th>
+                    <th>Authenticator (UTC)</th>
                     <th>
                       <span className="sr-only">Actions</span>
                     </th>
@@ -184,6 +185,7 @@ function Row({ u, minLen, say }: { u: UserRow; minLen: number; say: Say }) {
       <td>{u.active ? "active" : <span className="muted">disabled</span>}</td>
       <td className="nowrap">{u.created}</td>
       <td className="nowrap">{u.password_changed}</td>
+      <td className="nowrap">{u.authenticator}</td>
       <td>
         {!u.is_me && (
           <div className="inline-form">
@@ -206,6 +208,26 @@ function Row({ u, minLen, say }: { u: UserRow; minLen: number; say: Say }) {
               </button>
             )}
           </div>
+        )}
+        {!u.is_me && (
+          <details className="confirm">
+            <summary className="small secondary">New setup code…</summary>
+            <div className="confirm-box">
+              <p className="hint">
+                Resets {u.name}'s authenticator app and ends their sessions. Give them the code in person.
+              </p>
+              <button
+                className="small danger"
+                disabled={write.isPending}
+                onClick={() => {
+                  say(null);
+                  write.mutate({ path: "/setup-code", body: {} });
+                }}
+              >
+                Reset and issue code
+              </button>
+            </div>
+          </details>
         )}
         <details className="confirm">
           <summary className="small secondary">Set password…</summary>

@@ -46,7 +46,7 @@ use crate::{
 pub struct ApiErrorBody {
     /// What went wrong, for code: `sign_in`, `not_found`, `bad_request`, `forbidden`,
     /// `admins_only`, `identity_unavailable`, `unavailable`, `too_many_attempts`,
-    /// `json_only`, `method_not_allowed` or `internal`.
+    /// `json_only`, `method_not_allowed`, `too_large` or `internal`.
     pub error: String,
     /// A heading for people ("Can't do that").
     pub title: String,
@@ -173,7 +173,8 @@ pub(crate) async fn app_header(State(ctx): State<AppContext>) -> Json<AppHeader>
 }
 
 /// `GET {base}/api/connectivity`: the app's live check of every hop it depends on (app →
-/// Broker → database), as its Connectivity page shows it.
+/// Broker → database), as its Connectivity page shows it. Everyone sees which hops are up;
+/// where they run, their versions, timings and errors are for admins (null for others).
 #[derive(Debug, Serialize, TS)]
 #[ts(export)]
 pub struct Connectivity {
@@ -184,21 +185,50 @@ pub struct Connectivity {
     pub checked_at: String,
 }
 
+impl Connectivity {
+    /// The check without its details: only which hops are up.
+    pub(crate) fn without_details(self) -> Self {
+        Self {
+            app: AppHop {
+                name: self.app.name,
+                hostname: None,
+                version: None,
+            },
+            broker: BrokerHop {
+                url: None,
+                reachable: self.broker.reachable,
+                hostname: None,
+                version: None,
+                latency_ms: None,
+                error: None,
+            },
+            database: DatabaseHop {
+                state: self.database.state,
+                target: None,
+                server_version: None,
+                latency_ms: None,
+                error: None,
+            },
+            checked_at: self.checked_at,
+        }
+    }
+}
+
 /// This app: if it answered, it's up.
 #[derive(Debug, Serialize, TS)]
 #[ts(export)]
 pub struct AppHop {
     pub name: String,
     /// Its pod name in Kubernetes.
-    pub hostname: String,
-    pub version: String,
+    pub hostname: Option<String>,
+    pub version: Option<String>,
 }
 
 #[derive(Debug, Serialize, TS)]
 #[ts(export)]
 pub struct BrokerHop {
     /// Where this app reaches it.
-    pub url: String,
+    pub url: Option<String>,
     pub reachable: bool,
     /// What it says about itself, when it answered.
     pub hostname: Option<String>,
@@ -291,11 +321,39 @@ pub async fn no_store(request: Request, next: Next) -> Response {
     response
 }
 
+/// The status of an answer the framework wrote itself, if that's what this is: an error in
+/// plain text, which none of our handlers send. That's what a body, path or query a
+/// handler couldn't take gets, and its text names Rust types and parser positions, and
+/// can quote what was sent.
+pub fn framework_error(response: &Response) -> Option<StatusCode> {
+    let status = response.status();
+    let plain = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .is_some_and(|v| v.as_bytes().starts_with(b"text/plain"));
+    ((status.is_client_error() || status.is_server_error()) && plain).then_some(status)
+}
+
+/// Every error is one of ours: the framework's own are answered in our words instead
+/// (see [`framework_error`]). Only the status and path are logged, as the text can quote
+/// what was sent.
+pub async fn own_errors(request: Request, next: Next) -> Response {
+    let path = request.uri().path().to_string();
+    let response = next.run(request).await;
+    match framework_error(&response) {
+        Some(status) => {
+            tracing::warn!(%path, status = status.as_u16(), "request not understood");
+            ApiError::from(PageError::from_framework(status)).into_response()
+        }
+        None => response,
+    }
+}
+
 fn is_write(method: &Method) -> bool {
     !matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
 }
 
-/// A write from another site is refused, as for forms.
+/// A write not shown to come from our own pages is refused, as for forms.
 pub async fn same_origin(request: Request, next: Next) -> Response {
     if is_write(request.method()) && webapp::is_cross_origin(request.headers()) {
         tracing::warn!(path = %request.uri().path(), "cross-site API request refused");
