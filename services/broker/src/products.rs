@@ -187,9 +187,7 @@ async fn load_one(conn: &mut PgConnection, id: i64, admin: bool) -> Result<Produ
 }
 
 fn body<T>(payload: Result<Json<T>, JsonRejection>) -> Result<T, AppError> {
-    payload
-        .map(|Json(v)| v)
-        .map_err(|e| AppError::BadRequest(e.body_text()))
+    payload.map(|Json(v)| v).map_err(AppError::bad_body)
 }
 
 // ---- Reading ----
@@ -206,7 +204,7 @@ async fn list(
     params: Result<Query<ListParams>, QueryRejection>,
 ) -> Result<Json<Vec<Product>>, AppError> {
     actor.scope()?;
-    let Query(p) = params.map_err(|e| AppError::BadRequest(e.body_text()))?;
+    let Query(p) = params.map_err(AppError::bad_query)?;
     let admin = actor.is_admin();
     let statuses: Vec<&str> = match (p.status, admin) {
         (Some(s), true) => vec![s.as_str()],

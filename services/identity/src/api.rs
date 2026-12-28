@@ -30,7 +30,7 @@ use common::{
     session::cookie_token,
     users::{MIN_PASSWORD_LEN, Role},
     webapi::{self, ApiError, AppHeader, Done, HeaderLink},
-    webapp::PageError as Common,
+    webapp::{NOT_UNDERSTOOD, PageError as Common},
 };
 use serde::Serialize;
 use ts_rs::TS;
@@ -43,22 +43,26 @@ use crate::{
 };
 
 pub fn routes(state: AppState) -> Router<AppState> {
+    let admins = Router::new()
+        .route("/users", get(users).post(add_user))
+        .route("/users/{id}", post(change_user))
+        .route("/users/{id}/password", post(reset_password))
+        .route("/users/{id}/setup-code", post(setup_code))
+        .route_layer(middleware::from_fn(require_admin));
     Router::new()
         .route("/app", get(app))
         .route("/account", get(account))
         .route("/account/password", post(change_password))
         .route("/account/sessions/{id}/end", post(end_session))
         .route("/account/sign-out-everywhere", post(sign_out_everywhere))
-        .route("/users", get(users).post(add_user))
-        .route("/users/{id}", post(change_user))
-        .route("/users/{id}/password", post(reset_password))
-        .route("/users/{id}/setup-code", post(setup_code))
         .route("/account/recovery-codes", post(recovery_codes))
+        .merge(admins)
         .route_layer(middleware::from_fn_with_state(state, require_session))
         .fallback(|| async { ApiError::Page(Common::NotFound) })
         .method_not_allowed_fallback(|| async { ApiError::MethodNotAllowed })
         .layer(middleware::from_fn(webapi::json_writes))
         .layer(middleware::from_fn(webapi::same_origin))
+        .layer(middleware::from_fn(webapi::own_errors))
         .layer(middleware::from_fn(webapi::no_store))
 }
 
@@ -71,6 +75,8 @@ impl From<PageError> for ApiError {
             PageError::Unavailable => {
                 Common::Unavailable("Identity can't reach its database just now.".into())
             }
+            PageError::NotUnderstood => Common::BadRequest(NOT_UNDERSTOOD.into()),
+            PageError::TooLarge => Common::TooLarge,
             PageError::Internal => Common::Internal,
         })
     }
@@ -95,6 +101,17 @@ async fn require_session(State(s): State<AppState>, mut request: Request, next: 
             ApiError::from(PageError::Unavailable).into_response()
         }
     }
+}
+
+/// Only admins, checked before the request is read: anyone else gets the same 403 whatever
+/// they sent. The handlers check again, so one can't be opened up by a routing mistake.
+async fn require_admin(
+    Extension(Me(me)): Extension<Me>,
+    request: Request,
+    next: Next,
+) -> Result<Response, ApiError> {
+    admin(&me)?;
+    Ok(next.run(request).await)
 }
 
 async fn app(Extension(Me(me)): Extension<Me>) -> Json<AppHeader> {
@@ -247,9 +264,13 @@ async fn end_session(
             "That's this browser's session: sign out instead.".into(),
         )));
     }
-    sessions::end_one(&s.db, me.user_id, &me.user, id)
+    // Someone else's is as missing as one that doesn't exist, or is already over.
+    if !sessions::end_one(&s.db, me.user_id, &me.user, id)
         .await
-        .map_err(PageError::from)?;
+        .map_err(PageError::from)?
+    {
+        return Err(ApiError::Page(Common::NotFound));
+    }
     Ok(done(web::SESSION_ENDED))
 }
 

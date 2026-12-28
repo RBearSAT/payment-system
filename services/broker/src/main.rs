@@ -309,6 +309,7 @@ async fn main() -> anyhow::Result<()> {
         .merge(summary::routes(state.clone()))
         .merge(audit::routes(state.clone()))
         .merge(settlement::routes(state.clone()))
+        .layer(axum::middleware::from_fn(error::own_errors))
         .with_state(state);
 
     server::serve(router, server::port_from_env(8080)).await

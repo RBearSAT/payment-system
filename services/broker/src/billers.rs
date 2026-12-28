@@ -183,7 +183,7 @@ async fn list(
     Extension(actor): Extension<Actor>,
     params: Result<Query<ListParams>, QueryRejection>,
 ) -> Result<Json<Vec<Biller>>, AppError> {
-    let Query(p) = params.map_err(|e| AppError::BadRequest(e.body_text()))?;
+    let Query(p) = params.map_err(AppError::bad_query)?;
     let me = Viewer::of(&actor)?;
     if [p.q.is_some(), p.mine, p.review]
         .iter()
@@ -214,6 +214,12 @@ async fn list(
         if q.chars().count() > 60 {
             return Err(AppError::BadRequest(
                 "that's longer than any biller's name".into(),
+            ));
+        }
+        // No name has one, and Postgres refuses a null character outright.
+        if q.chars().any(char::is_control) {
+            return Err(AppError::BadRequest(
+                "a biller's name has no control characters".into(),
             ));
         }
         let like = like_escaped(q);

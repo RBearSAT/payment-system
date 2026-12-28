@@ -22,8 +22,14 @@ use std::{fs, io::Write, path::Path};
 use chrono::{Datelike, Months, NaiveDate, Utc};
 use rcgen::{
     BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
-    KeyUsagePurpose, PublicKeyData, date_time_ymd,
+    KeyUsagePurpose, PKCS_ECDSA_P256_SHA256, PublicKeyData, date_time_ymd,
 };
+
+/// A key for a certificate, the CA's or a service's: ECDSA P-256, named here because rcgen's
+/// own default changes (0.14.11 made it P-384).
+fn new_key() -> Result<KeyPair, rcgen::Error> {
+    KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)
+}
 
 /// How long the service certificates last.
 const VALID_MONTHS: u32 = 24;
@@ -130,7 +136,7 @@ pub fn run(dir: &Path) -> anyhow::Result<()> {
     fs::create_dir_all(dir)?;
 
     let (from, until) = validity(CA_VALID_MONTHS, None);
-    let ca_key = KeyPair::generate()?;
+    let ca_key = new_key()?;
     let mut ca = CertificateParams::new(Vec::<String>::new())?;
     set_dates(&mut ca, from, until)?;
     ca.distinguished_name
@@ -250,7 +256,7 @@ fn issue(
 ) -> anyhow::Result<NaiveDate> {
     let (from, until) = validity(VALID_MONTHS, Some(cap));
     for (name, sans) in servers().into_iter().filter(|(n, _)| names.contains(n)) {
-        let key = KeyPair::generate()?;
+        let key = new_key()?;
         let mut params = CertificateParams::new(sans.clone())?;
         set_dates(&mut params, from, until)?;
         params.distinguished_name.push(DnType::CommonName, &sans[0]);
@@ -349,6 +355,29 @@ mod tests {
             g,
             x509_parser::extensions::GeneralName::DNSName(d) if *d == LAN_HOST
         )));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Whatever rcgen's default is, when they're made and when they're renewed.
+    #[test]
+    fn every_key_is_p256() {
+        let dir = folder("p256");
+        let check = || {
+            let mut keys = 0;
+            for f in fs::read_dir(&dir).unwrap() {
+                let path = f.unwrap().path();
+                if path.extension().is_some_and(|e| e == "key") {
+                    let key = KeyPair::from_pem(&fs::read_to_string(&path).unwrap()).unwrap();
+                    assert_eq!(key.algorithm(), &PKCS_ECDSA_P256_SHA256, "{path:?}");
+                    keys += 1;
+                }
+            }
+            assert!(keys > APPS.len(), "{keys} keys");
+        };
+        run(&dir).unwrap();
+        check();
+        renew(&dir, &[]).unwrap();
+        check();
         fs::remove_dir_all(&dir).unwrap();
     }
 

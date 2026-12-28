@@ -147,9 +147,7 @@ async fn create_quote(
     let person = actor.user()?.to_string();
     // A user is quoted only between their own accounts, like the payment itself.
     let scope = actor.scope()?;
-    let q = payload
-        .map(|Json(q)| q)
-        .map_err(|e| AppError::BadRequest(e.body_text()))?;
+    let q = payload.map(|Json(q)| q).map_err(AppError::bad_body)?;
     let debtor = q.debtor_account.trim();
     let creditor = q.creditor_account.trim();
     let (amount, sending) = match (q.send_amount_minor, q.receive_amount_minor) {

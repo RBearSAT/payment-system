@@ -69,7 +69,7 @@ def deposit_product_tests(R):
             ("an APY over 20%", dict(hy, name="X4", terms={"apy_bps": 2001}), "APY"),
             ("a fee over 100.00", dict(hy, name="X5", terms={"monthly_fee_minor": 10_001}), "fee"),
             ("no name", dict(hy, name="  "), "name"),
-            ("a term it doesn't know", dict(hy, name="X6", terms={"apr_bps": 5}), "apr_bps"),
+            ("a term it doesn't know", dict(hy, name="X6", terms={"apr_bps": 5}), "couldn't be read"),
             ("a kind it doesn't know", dict(hy, name="X7", kind="business"), "")):
         s, _, text, _ = broker("POST", P_, body, user="alice")
         check(f"... {label} is refused (400)", s == 400 and contains in text, f"{s} {text[:160]}")
