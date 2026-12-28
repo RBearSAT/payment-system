@@ -22,6 +22,8 @@ const account: YourAccount = {
   role: "user",
   expires: "2026-11-29 10:20",
   min_len: 12,
+  authenticator_since: "2026-11-20 08:00",
+  recovery_codes_left: 9,
   sessions: [
     { id: "5", current: true, started: "2026-11-29 09:00", last_seen: "2026-11-29 10:00", from: "10.0.0.1", browser: "Firefox" },
     { id: "4", current: false, started: "2026-11-28 08:00", last_seen: "2026-11-28 09:00", from: "10.0.0.2", browser: "Chrome" },
@@ -95,4 +97,17 @@ test("sign out everywhere: off to the sign-in page", async () => {
   show((c) => (c.method === "POST" ? Response.json({ message: "Signed out everywhere.", id: "" }) : undefined));
   fireEvent.click(await screen.findByRole("button", { name: "Sign out everywhere" }));
   await vi.waitFor(() => expect(away).toHaveBeenCalled());
+});
+
+test("new recovery codes take a code from the app, and are shown once", async () => {
+  const codes = ["AAAA-BBBB-CCCC-DDDD", "EEEE-FFFF-GGGG-HHHH"];
+  const calls = show((c) =>
+    c.path.endsWith("/recovery-codes") ? Response.json({ message: "New recovery codes.", codes }) : undefined,
+  );
+  expect(await screen.findByText(/9 unused recovery codes/)).toBeTruthy();
+  fireEvent.change(screen.getByLabelText("The code your authenticator app shows now"), { target: { value: "123456" } });
+  fireEvent.click(screen.getByRole("button", { name: "New recovery codes" }));
+  expect(await screen.findByText("AAAA-BBBB-CCCC-DDDD")).toBeTruthy();
+  expect(calls.find((c) => c.method === "POST")!.body).toEqual({ code: "123456" });
+  expect((screen.getByLabelText("The code your authenticator app shows now") as HTMLInputElement).value).toBe("");
 });

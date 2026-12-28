@@ -96,7 +96,8 @@ Every account belongs to a person, and you see only your own; admins see everyon
 dates](#payment-dates)). Between two of the Bank's own accounts money moves on that day (a
 book transfer); everything else goes out in a file, sent just before it. Every component also has a
 **Connectivity** page: the full path (component → Broker → database), checked live, hop
-by hop, with pod names, versions and timings (as JSON at `/status`).
+by hop. Admins also see pod names, versions, timings and errors there (and as JSON at
+`/status`, which is for them only); anyone else sees just which hops are up.
 
 **Opening balances are demo money**: see [Balances](#balances-the-ledger).
 
@@ -507,7 +508,8 @@ fingerprint keeps them from ever being issued twice.
   ahead and another when it matures; the day close does the rest. **Closing early**
   (`POST …/certificate/close`, with `GET …/certificate` saying what it would pay) pays
   the interest to date in, takes the penalty, capped at the interest earned this term so
-  the owner never gets back less than the term began with, and pays the rest out. No
+  the owner never gets back less than the term began with (after a renewal that includes
+  what the old term earned, posted yet or not), and pays the rest out. No
   penalty in the 10 days after a renewal. A CD never goes dormant.
 - **What the terms do now.** A product with a minimum needs an `opening_deposit` of at
   least that much. Its source is `"cash"`, posted as the deposit opens, or one of the
@@ -822,8 +824,11 @@ origin), `ACH_ODFI_NAME` and `ACH_COMPANY_ID`; at the correspondent, from
 ### Who may do what
 
 - **People** sign in at Identity and get a session (below). Every page and API of every
-  component needs one; only `/health` and the stylesheet are open. A write sent from
-  another site is refused (403), so a page elsewhere can't use a signed-in browser.
+  component needs one; only `/health` and the stylesheet are open. A write, sign-in and
+  sign-out included, must show it came from the Bank's own pages (`Sec-Fetch-Site`, else
+  `Origin`, else `Referer`); one from another site, or with none of the three, is refused
+  (403), so a page elsewhere can't use someone's browser. A script that posts to these
+  pages must send `Origin`; the Broker's API isn't affected.
 - **The Bank** passes requests on, but never the browser's `Authorization`,
   `X-Acting-User`, `X-Identity-Token`, `X-Forwarded-*`, `Forwarded` or `X-Request-Id`
   headers: it sets `X-Forwarded-For` to the address it saw. It refuses paths that aren't
@@ -843,6 +848,11 @@ origin), `ACH_ODFI_NAME` and `ACH_COMPANY_ID`; at the correspondent, from
   only an admin opens the Bank's own accounts, freezes, closes or reassigns accounts, adds
   an external account for someone else, sees other people's accounts, instructions and
   audit entries, makes disbursements, or uses Money and Settlement.
+- **A request that can't be read** (a field missing, sent twice or of the wrong kind, an
+  ID that isn't one) gets a 400 in our own words, as JSON or a page. The framework's text
+  names Rust types and can quote what was sent, so a middleware in every web app
+  (`own_errors` in `crates/common/src/webapi.rs`) replaces it. The Broker
+  does the same (`services/broker/src/error.rs`).
 - Anything else that can reach the Broker gets 401; only `/health` and `/health/db`
   answer without a token. Rules: `services/broker/src/auth.rs`.
 
@@ -856,7 +866,8 @@ with **its own database** (`identity`, on the same Postgres) and its own role.
   only their SHA-256. A session ends **20 minutes after it was last used**, and **12 hours
   after it began** however busy it's been; also when its user signs out, is disabled or
   has their password changed, or from their account page ("End" or "Sign out
-  everywhere"). Every 30 minutes a sweep deletes expired rows. The table is `UNLOGGED`, so
+  everywhere"). A sign-in still waiting for its code ends too if the password it began with
+  is changed or reset, or the user disabled. Every 30 minutes a sweep deletes expired rows. The table is `UNLOGGED`, so
   Postgres empties it after a crash: everyone signs in again.
 - **Back where you were.** A page without a session sends the browser to
   `/identity/sign-in?return=<path>`, and back afterwards. Only paths on this host under
@@ -877,11 +888,53 @@ to 256 characters with no space at either end, have at least 6 different charact
 be one piece repeated, not contain the person's name, and not contain a very common
 password or keyboard run.
 
-**Sign-in limits** (`crates/common/src/throttle.rs`), so passwords can't be guessed
-quickly:
+**Authenticator codes** (`services/identity/src/mfa.rs`, `pending.rs`). Everyone signs in
+with their password and then a 6-digit code from an authenticator app (TOTP, RFC 6238,
+with **HMAC-SHA-256**, every 30 seconds, one step either side, each code usable once).
 
-- **5 wrong passwords in a row** for a name, from one address: then one more try a
-  minute, even with the right password. A right one clears it. It's per address, so
+- **The password alone is never answered.** The first step checks it but always goes on
+  to the code page. Whether it was right is kept only in the `pending_sign_ins` table (by
+  the SHA-256 of a one-time `__Host-signin` cookie, for 5 minutes, used once). The second
+  step says either that you're in or that the name, password and code don't match.
+- **Setting up** takes a one-use **setup code**, good for 7 days: adding someone shows
+  theirs, `add-admin` prints it, and an admin can issue a new one on the Users page (not
+  for themselves), which resets that person's app and ends their sessions. Give it in
+  person. Entered in place of the app's code, it shows a QR code; the app's first code
+  finishes it. Some apps ignore the algorithm and make SHA-1 codes: their first code
+  never matches, so use another app.
+- **Recovery codes.** Setting up shows 10, once. Each signs you in once in place of the
+  app's code; **Your account** makes new ones, with a code from the app.
+- **At rest.** App secrets are sealed (XChaCha20-Poly1305) with `IDENTITY_TOTP_KEY`, tied
+  to their user; setup and recovery codes are kept only as SHA-256.
+
+An admin who can't sign in (or anyone, with access to the cluster) gets a new setup code
+from the command line:
+
+```bash
+kubectl -n payment-system exec deploy/identity -c identity -- service setup-code <name>  # Kubernetes
+docker compose exec identity service setup-code <name>                                  # Compose
+```
+
+**Test accounts**, strictly for testing, sign in with a password alone: no code page.
+Only the server's command line makes one, with a random 32-character password it prints
+once; a name already in use is refused, so no real user becomes one. A test account is
+always a user, never an admin (the database enforces it), can't be given a setup code,
+and each sign-in is logged as a warning and in the audit log as a test account's. A wrong
+password goes on to the code page like anyone's. Disable it on the Users page when
+testing is done. `scripts/seed-test-account.py <name>` then gives it a checking account
+(2,500.00), a savings account (10,000.00) and a credit card (5,000.00 limit, 125.40
+owed), as an admin: it asks for your name, password and code, and signs out after.
+
+```bash
+kubectl -n payment-system exec deploy/identity -c identity -- service test-account <name>  # Kubernetes
+python3 scripts/seed-test-account.py <name>                                              # on the server
+```
+
+**Sign-in limits** (`crates/common/src/throttle.rs`), so passwords and codes can't be
+guessed quickly:
+
+- **5 wrong sign-ins in a row** (a wrong password, code or both) for a name, from one
+  address: then one more try a minute, even with the right ones. Signing in clears it. It's per address, so
   someone guessing elsewhere can't lock a person out.
 - **30 attempts that aren't right a minute** from one address, whatever the names.
 - Either way the page shows **Too many sign-in attempts** (429) with how long to wait.
@@ -892,15 +945,18 @@ quickly:
 - At most two password checks run at once; one that can't start within 2 seconds gets 503.
 
 The address is the browser's as the Bank sees it (`BEHIND_PROXY=true`: the last
-`X-Forwarded-For` entry, the one Traefik added). The limits are kept in memory: a restart
-clears them.
+`X-Forwarded-For` entry, the one Traefik added). Traefik only knows it if its Service has
+`externalTrafficPolicy: Local`: with Kubernetes' default, everyone comes from one address
+inside the cluster (`10.42.0.1` on k3s) and shares one set of limits, so anyone's wrong
+tries hold up everyone. The k3s steps below set it. The limits are kept in memory: a
+restart clears them.
 
 **Admins** add people at `/identity/users`, choose their role (`admin` or `user`), set a
 new password, and disable or re-enable them. Nobody is deleted, so a name in the audit log
 always means the same person. An admin can't disable or demote themselves, so there's
 always one admin. **Everyone** can change their own password and see and end their
 sessions on **Your account**. **The first admin** comes from the command line, with a
-password typed twice (hidden):
+password typed twice (hidden). It prints their setup code:
 
 ```bash
 kubectl -n payment-system exec -it deploy/identity -c identity -- service add-admin <name>  # Kubernetes
@@ -958,6 +1014,7 @@ cargo run -p identity -- keygen            # Identity's own
 | `IDENTITY_PUBLIC_KEY` | Broker | checks them |
 | `SESSION_CHECK_TOKEN` | Identity, the Bank, every component | asking Identity whether a session is good |
 | `IDENTITY_DB_PASSWORD` | Identity | its own database login |
+| `IDENTITY_TOTP_KEY` | **Identity only** | seals the authenticator apps' secrets; if it's lost, everyone sets up their app again |
 
 If the seal keys don't match, the Settlement page says so and won't write files. Losing
 the private key means the stored numbers can't be decrypted again: keep a copy safe.
@@ -1110,7 +1167,7 @@ service is given it.
 
 | Hop | Protection |
 |---|---|
-| browser → Ingress (Kubernetes) | HTTPS (`web.crt`, HSTS with `includeSubDomains`); `http://` is redirected before reaching an app. Trust `ca.crt` in your browser, or accept the warning once |
+| browser → Ingress (Kubernetes) | HTTPS (`web.crt`, HSTS with `includeSubDomains`), TLS 1.2 or newer with AEAD cipher suites only (`k8s/traefik-tls.yaml`); Traefik puts the security headers on every answer, its own errors included, and drops `Server` (`k8s/traefik-headers.yaml`); `http://` is redirected before reaching an app. Trust `ca.crt` in your browser, or accept the warning once |
 | Ingress → Bank, frontend (Kubernetes) | HTTPS with each one's own certificate; Traefik trusts only `ca.crt` and checks the name (`k8s/traefik-backend-tls.yaml`) |
 | Bank → components, Identity, frontend | HTTPS, trusting only `ca.crt` (`BROKER_CA`) and checking the name |
 | components → Broker | HTTPS (`broker.crt`), trusting only `ca.crt`; no plain-HTTP fallback. This hop carries the tokens and sealed numbers, and full numbers while an account is opened |
@@ -1200,28 +1257,32 @@ same rules (`x-hardened` in `compose.yaml`).
 |---|---|---|
 | the services (`Dockerfile`) | `rust:*-trixie` | `debian:trixie-slim` (Debian 13) |
 | the frontend (`frontend/Dockerfile`) | `node:*-trixie-slim` | `nginxinc/nginx-unprivileged:*-alpine` |
-| Postgres | not built here | `postgres:18-trixie` |
+| Postgres (`postgres/Dockerfile`) | — | `postgres:18-trixie` (Debian 13), plus Debian's fixes |
 
-Third-party images are pinned by digest, so a rebuild starts from exactly what was
-tested. The services' own images are built locally (`docker compose build`) and run with
-`imagePullPolicy: Never`: they're never pulled from anywhere.
+Base images are pinned by digest, so a rebuild starts from exactly what was tested.
+Every image the system runs, Postgres included (`paysys-postgres`), is built locally
+(`docker compose build`) and run with `imagePullPolicy: Never`: none is pulled from
+anywhere at run time. The regression builds the same Postgres image.
 
 **Keeping them current:**
 
-- **Weekly, Dependabot** proposes new digests and tags for every base image. Postgres is
-  pinned in four places (`compose.yaml`, `k8s/db.yaml`, and the wait-for-db init
-  containers in `k8s/broker.yaml` and `k8s/identity.yaml`); one pull request updates all
-  four, only within Postgres 18 (a new major version can't open the cluster's data
-  directory without a dump and restore), and `tests/check_image_pins.py` fails CI if they
-  ever disagree. The regression reads its Postgres image from `k8s/db.yaml`. Merge these
-  once CI is green.
+- **Weekly, Dependabot** proposes new digests and tags for every base image. Postgres's
+  (only in `postgres/Dockerfile`) stays within Postgres 18: a new major version can't
+  open the cluster's data directory without a dump and restore (see "Upgrading
+  Postgres"). `tests/check_image_pins.py` fails CI if any base image isn't pinned. Merge
+  these once CI is green.
 - **Each build** applies Debian's and Alpine's security fixes itself (`apt-get upgrade`
-  and `apk upgrade` in the runtime `base` stages), without waiting for a new base image.
-- **Weekly, CI scans** those base stages with Trivy (`.github/workflows/images.yml`). It
-  fails on a HIGH or CRITICAL finding that has a fix, and reports Postgres's without
-  failing (its fixes come as a new digest). A red scan means rebuild and redeploy.
+  and `apk upgrade` in the runtime `base` stages, and in `postgres/Dockerfile`), without
+  waiting for a new base image. Docker caches that step: to pick up fixes released since
+  the last build, clear the layer cache first (`docker builder prune -af --filter
+  type=regular`; the cargo and npm caches are kept).
+- **Weekly, CI scans** those images with Trivy (`.github/workflows/images.yml`). It fails
+  on a HIGH or CRITICAL finding that has a fix. A red scan means rebuild and redeploy.
+  Postgres's `gosu` is skipped: a Go program used only to drop from root at startup,
+  whose Go findings apt can't fix, and Compose and Kubernetes start Postgres as its own
+  user, so it never runs there.
 - **Any time, locally:** `scripts/scan-images.sh` (from WSL or any Linux shell) scans the
-  images the cluster runs (`paysys-*:latest`) and the pinned Postgres with the same Trivy,
+  images the cluster runs (`paysys-*:latest`, Postgres included) with the same Trivy,
   prints a summary, and saves reports under `./trivy-reports/`. `--all` includes unfixed
   findings, `--severity` changes the levels, naming images scans just those. It exits 1
   if one of our images has findings.
@@ -1290,6 +1351,20 @@ The images are built elsewhere and shipped in.
 ```bash
 # On the cluster's computer (Ubuntu, say): k3s, at a pinned version
 curl -sfL https://get.k3s.io | sudo INSTALL_K3S_VERSION=v1.37.3+k3s1 sh -
+# Its Traefik must see each browser's own address (the sign-in limits and the audit log
+# use it): k3s reads this file by itself, and applies it to every site behind Traefik
+sudo tee /var/lib/rancher/k3s/server/manifests/traefik-config.yaml >/dev/null <<'YAML'
+apiVersion: helm.cattle.io/v1
+kind: HelmChartConfig
+metadata:
+  name: traefik
+  namespace: kube-system
+spec:
+  valuesContent: |-
+    service:
+      spec:
+        externalTrafficPolicy: Local
+YAML
 
 # From the computer that builds: the settings, keys and certificates (secrets: scp, never git)
 scp -r k8s k8s-lan server:paysys/              # k8s/*.env and k8s/certs/ included
@@ -1378,30 +1453,33 @@ directory were closed (they had no address); both keep their history.
 
 ### Upgrading Postgres
 
-A new major version (17 -> 18) can't open the old one's data directory, so Dependabot
-never proposes one: it's a pull request by hand that moves the four pins together and
-gives `PGDATA` in `k8s/db.yaml` a new subfolder (`pgdata18`). Once merged, on the
-cluster's computer, in a checkout of that commit:
+A new major version (18 -> 19) can't open the old one's data directory, so Dependabot
+never proposes one: it's a pull request by hand that changes the `FROM` in
+`postgres/Dockerfile` and gives `PGDATA` in `k8s/db.yaml` a new subfolder (`pgdata19`).
+Once merged, on the cluster's computer, in a checkout of that commit (not
+`paysys-deploy`, which would start the new version on the empty subfolder):
 
 ```bash
+scripts/pg-major-upgrade.sh --check    # first: changes nothing
 scripts/pg-major-upgrade.sh            # the k8s-lan overlay; or name another
 ```
 
-It stops the apps, counts every table's rows, dumps everything with the new version's
+It builds `paysys-postgres`, stops the apps, counts every table's rows, dumps everything with the new version's
 `pg_dumpall` (into `/data/paysys-backups`), starts Postgres on the new version in the
 empty subfolder, restores, and counts again. It starts the apps only if every count and
 role matches. The old data stays beside the new in the same volume: checking out the
-previous commit and `kubectl apply -k` goes back to it. Compose starts the new version
-on a fresh volume (`pgdata18`); the old `pgdata` volume can be removed.
+previous commit, rebuilding Postgres and `kubectl apply -k` goes back to it. Compose
+starts a new major on a fresh volume (rename `pgdata18` in `compose.yaml`).
 
 ## Tests
 
 ```bash
 cargo test --workspace         # unit tests (CI runs these, plus fmt and clippy)
-python tests/regression.py     # end-to-end: about 1,540 checks, a few minutes (CI runs it too)
+python tests/regression.py     # end-to-end: about 1,900 checks, a few minutes (CI runs it too)
 python tests/regression.py --only billers,web   # some areas, with what they need first
 python tests/regression.py --today 2027-03-13 --only payment-dates   # as if today were that day
 python tests/check_image_pins.py                # every third-party image pinned, the same everywhere
+python tests/check_security_headers.py          # the same in the services, nginx and Traefik
 cargo audit                    # known vulnerabilities in the crates (cargo install cargo-audit)
 ```
 
@@ -1563,15 +1641,19 @@ are sent to `/money/transfers` (308).
 
 | Method | Path | Who | What |
 |---|---|---|---|
-| GET / POST | `/identity/sign-in` | anyone | The form; `?return=<path>` says where to go after. Sets `__Host-session` |
+| GET / POST | `/identity/sign-in` | anyone | Name and password; `?return=<path>` says where to go after. Always goes on to the code |
+| GET / POST | `/identity/sign-in/code` | a waiting sign-in | `code`: the app's, a recovery code or a setup code. Sets `__Host-session` |
+| GET / POST | `/identity/setup` | after a setup code | The QR code; the app's first `code` finishes it and shows the recovery codes |
 | POST | `/identity/sign-out` | anyone | End this browser's session, clear the cookie |
 | GET | `/identity/api/account` | signed in | Who you are, your sessions |
 | POST | `/identity/api/account/password` | signed in | `{current_password, new_password, confirm_password}`: other sessions end |
-| POST | `/identity/api/account/sessions/{id}/end` | signed in | End one of your other sessions |
+| POST | `/identity/api/account/recovery-codes` | signed in | `{code}` from your app: 10 new recovery codes, the old ones gone |
+| POST | `/identity/api/account/sessions/{id}/end` | signed in | End one of your other sessions (404 if it isn't yours, or is over) |
 | POST | `/identity/api/account/sign-out-everywhere` | signed in | End all of yours |
 | GET / POST | `/identity/api/users` | admins | List; add someone (`{name, role, password, confirm_password}`) |
 | POST | `/identity/api/users/{id}` | admins | `{to}`: `admin`, `user`, `disable` or `enable` |
 | POST | `/identity/api/users/{id}/password` | admins | Set their password; their sessions end |
+| POST | `/identity/api/users/{id}/setup-code` | admins | Not for yourself or a test account: reset their app, a new setup code; their sessions end |
 | POST | `/internal/sessions/validate` | `SESSION_CHECK_TOKEN` | `{"session"}` → 200 `{user, role, expires_at, token}` or 401 (not routed by the Bank) |
 | GET | `/health`, `/health/db` | none | Process / database |
 
@@ -1587,8 +1669,8 @@ Bank's own pages (403 otherwise); a refusal is a 400 whose `message` says why.
 | Method | Path | What |
 |---|---|---|
 | GET | `/api/app` | Its header: name, links, theme |
-| GET | `/api/connectivity` | Component → Broker → database, every hop (its Connectivity page) |
-| GET | `/status` | The same check as JSON |
+| GET | `/api/connectivity` | Component → Broker → database, every hop (its Connectivity page); hosts, versions, timings and errors are null unless you're an admin |
+| GET | `/status` | The same check as JSON, in full (admins; 403 otherwise) |
 | GET | `/health` | Process is up (open; at the root, not under the path) |
 
 **Funds Transfer** (`/money/transfers`), **Disbursements** (`/money/disbursements`) and

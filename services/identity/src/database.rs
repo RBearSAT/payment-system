@@ -7,8 +7,9 @@
 //!   below, and copies the users across from the Broker's `users` table (see
 //!   [`copy_users`]). Safe to run again.
 //! - Identity itself connects as **`identity`**: it may read, add and change rows, delete
-//!   sessions (the sweep), and only add to the audit log. Nothing else: no schema changes,
-//!   no other databases or roles, no superuser powers.
+//!   sessions and waiting sign-ins (the sweep), replace recovery codes, and only add to
+//!   the audit log. Nothing else: no schema changes, no other databases or roles, no
+//!   superuser powers.
 
 use sqlx::{
     AssertSqlSafe, PgPool,
@@ -85,8 +86,13 @@ async fn set_up_role(db: &PgPool, password: &str) -> anyhow::Result<()> {
             "GRANT SELECT, INSERT, UPDATE ON ALL TABLES IN SCHEMA public TO %I",
             &[role],
         ),
-        // The sweep removes expired and stale sessions; nothing else is ever deleted.
-        ("GRANT DELETE ON sessions TO %I", &[role]),
+        // The sweep removes expired and stale sessions and sign-ins; a sign-in waiting
+        // for its code is deleted when it's used, and old recovery codes when new ones
+        // are made. Nothing else is ever deleted.
+        (
+            "GRANT DELETE ON sessions, pending_sign_ins, recovery_codes TO %I",
+            &[role],
+        ),
         ("REVOKE INSERT, UPDATE ON _sqlx_migrations FROM %I", &[role]),
         ("REVOKE UPDATE ON audit_log FROM %I", &[role]),
         (
@@ -106,7 +112,8 @@ async fn set_up_role(db: &PgPool, password: &str) -> anyhow::Result<()> {
     }
     tx.commit().await?;
     tracing::info!(
-        "role {RUNTIME_ROLE} {}: it may read, add and change rows and delete sessions",
+        "role {RUNTIME_ROLE} {}: it may read, add and change rows, and delete sessions, \
+         sign-ins and recovery codes",
         if exists { "updated" } else { "created" }
     );
     Ok(())

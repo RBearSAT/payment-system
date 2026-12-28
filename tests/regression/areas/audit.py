@@ -72,6 +72,7 @@ def users_tests():
     s, h, text = ident("POST", "/identity/api/users", cookie=H.SESSION,
                        body={"name": "carol", "role": "user", "password": carol_pw, "confirm_password": carol_pw})
     check("an admin adds carol at Identity", s == 200 and "carol added." in text, f"{s} {text[:120]}")
+    check("... and she sets up her app with the setup code", enroll("carol", carol_pw, setup_code_in(text)) is not None)
     carol = session_for("carol", carol_pw)
     # Her own accounts, opened for her by an admin: she pays only from and to her own.
     _, c_acc, _, _ = broker("POST", "/v1/bank-accounts", {"name": "Carol Checking", "owner": "carol",
@@ -212,8 +213,8 @@ def sign_in_limit_tests():
         codes.append(req(P["bank"], "POST", "/identity/sign-in", anon=True,
                          form={"name": "henry", "password": f"not henry's password {i}"},
                          headers={"x-forwarded-for": f"198.51.100.{i}"})[0])
-    check("five wrong passwords through the Bank, each from a made-up address: just wrong (401)",
-          codes == [401] * 5, str(codes))
+    check("five wrong passwords through the Bank, each from a made-up address: on to the code page, as always (303)",
+          codes == [303] * 5, str(codes))
     s, _, page, _ = req(P["bank"], "POST", "/identity/sign-in", anon=True,
                         form={"name": "henry", "password": "not henry's password 6"},
                         headers={"x-forwarded-for": "198.51.100.99"})

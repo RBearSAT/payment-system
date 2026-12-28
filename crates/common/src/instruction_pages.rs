@@ -79,28 +79,6 @@ pub fn note_is_plain(note: &str) -> bool {
         })
 }
 
-#[cfg(test)]
-mod note_tests {
-    use super::note_is_plain;
-
-    #[test]
-    fn plain_notes() {
-        assert!(note_is_plain(
-            "Pay bills under [My bills](/money/bill-payments/bills)."
-        ));
-        assert!(note_is_plain("No links at all."));
-        for bad in [
-            "<a href=\"/x\">x</a>",
-            "[x](https://evil.example)",
-            "[x](//evil.example)",
-            "[x](javascript:alert(1))",
-            "[x](/unclosed",
-        ] {
-            assert!(!note_is_plain(bad), "{bad}");
-        }
-    }
-}
-
 /// Both pickers of Funds Transfer and Disbursements: deposit accounts only, the Bank's own
 /// (ACC-) and other banks' (EXT-, in the US or abroad). A card never pays, and is only
 /// paid as a bill, in Bill Payment; bills (BIL-) are paid there too.
@@ -667,7 +645,16 @@ pub(crate) async fn confirm_step(
 
 /// What to say once `made` #`id` is created (the list after a redirect, and the API).
 pub(crate) fn created_message(made: &str, i: &Instruction) -> String {
-    let (id, date) = (i.id, i.payment_date.format("%a %-d %b %Y"));
+    // With the amount as it was understood, so a slip shows while it can be cancelled.
+    let (id, date) = (
+        i.id,
+        format!(
+            "{}: {} {}",
+            i.payment_date.format("%a %-d %b %Y"),
+            money::format_amount(i.amount_minor, &i.currency),
+            i.currency
+        ),
+    );
     let until = if i.sends_on > crate::dates::today() {
         format!(
             " It can be changed or cancelled until {}.",
@@ -678,7 +665,7 @@ pub(crate) fn created_message(made: &str, i: &Instruction) -> String {
     };
     if !i.rail.is_filed() {
         format!(
-            "{made} #{id} scheduled for {date}: the money stays at this Bank, so it's booked that day.{until}"
+            "{made} #{id} scheduled for {date}. The money stays at this Bank, so it's booked that day.{until}"
         )
     } else if i.sends_on > crate::dates::today() {
         format!("{made} #{id} scheduled for {date}.{until}")
@@ -776,5 +763,27 @@ pub(crate) async fn cancel_step(
             }))
         }
         Err(e) => Err(e.into()),
+    }
+}
+
+#[cfg(test)]
+mod note_tests {
+    use super::note_is_plain;
+
+    #[test]
+    fn plain_notes() {
+        assert!(note_is_plain(
+            "Pay bills under [My bills](/money/bill-payments/bills)."
+        ));
+        assert!(note_is_plain("No links at all."));
+        for bad in [
+            "<a href=\"/x\">x</a>",
+            "[x](https://evil.example)",
+            "[x](//evil.example)",
+            "[x](javascript:alert(1))",
+            "[x](/unclosed",
+        ] {
+            assert!(!note_is_plain(bad), "{bad}");
+        }
     }
 }

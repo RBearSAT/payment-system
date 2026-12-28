@@ -6,6 +6,7 @@ import { useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ApiFailure, api, navigate } from "../api/client";
 import type { Done } from "../api/generated/Done";
+import type { RecoveryCodes } from "../api/generated/RecoveryCodes";
 import type { YourAccount as Data } from "../api/generated/YourAccount";
 import { ErrorCard, Layout } from "../Layout";
 
@@ -104,6 +105,7 @@ export function YourAccount() {
               </button>
             </div>
           </section>
+          <Authenticator since={data.authenticator_since} left={data.recovery_codes_left} say={setNotice} />
           <Password minLen={data.min_len} say={setNotice} />
         </>
       )}
@@ -176,6 +178,66 @@ function Password({ minLen, say }: { minLen: number; say: (n: Notice | null) => 
           </button>
         </div>
       </form>
+    </section>
+  );
+}
+
+function Authenticator({ since, left, say }: { since: string; left: number; say: (n: Notice | null) => void }) {
+  const queries = useQueryClient();
+  const [code, setCode] = useState("");
+  // Shown once, from the answer; never fetched again.
+  const [codes, setCodes] = useState<string[] | null>(null);
+  const renew = useMutation({
+    mutationFn: (sent: { code: string }) => api.post<RecoveryCodes>(`${API}/recovery-codes`, sent),
+    onSuccess: (got) => {
+      setCodes(got.codes);
+      say({ text: got.message, isError: false });
+    },
+    onError: (e) => say({ text: said(e), isError: true }),
+    onSettled: () => void queries.invalidateQueries({ queryKey: ["your-account"] }),
+  });
+  const submit = (e: FormEvent) => {
+    e.preventDefault();
+    say(null);
+    setCodes(null);
+    renew.mutate({ code });
+    setCode("");
+  };
+  return (
+    <section className="card">
+      <h2 className="card-title">Authenticator app</h2>
+      {since ? (
+        <p className="muted">
+          Set up {since} UTC. You have {left} unused recovery {left === 1 ? "code" : "codes"}. Lost your phone? Ask an
+          admin for a new setup code.
+        </p>
+      ) : (
+        <p className="muted">Not set up.</p>
+      )}
+      {codes && (
+        <ol className="codes" aria-label="Your new recovery codes">
+          {codes.map((c) => (
+            <li key={c}>{c}</li>
+          ))}
+        </ol>
+      )}
+      {since && (
+        <form onSubmit={submit} className="inline-form" autoComplete="off">
+          <input
+            value={code}
+            onChange={(e) => setCode(e.target.value)}
+            inputMode="numeric"
+            maxLength={16}
+            required
+            placeholder="code from your app"
+            autoComplete="one-time-code"
+            aria-label="The code your authenticator app shows now"
+          />
+          <button className="small" disabled={renew.isPending}>
+            New recovery codes
+          </button>
+        </form>
+      )}
     </section>
   );
 }

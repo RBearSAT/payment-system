@@ -7,15 +7,15 @@
 //! `{base}/api` (see [`crate::webapi`]): its own endpoints, passed as a
 //! [`Router<AppContext>`] to [`run_with_api`], plus the header (`/app`) and the live
 //! connectivity check (`/connectivity`) for free. Besides that it serves `{base}/status`
-//! (the check as JSON, for scripts), anything else an app passes to [`run`] (e.g. its
+//! (the check as JSON, for admins' scripts), anything else an app passes to [`run`] (e.g. its
 //! home card's `summary.json`), the open `/health`, error pages and security headers.
 //!
 //! Everything but `/health` needs a session: the browser's `__Host-session` cookie,
 //! checked with Identity (see [`crate::session`]). Who signed in goes to the Broker with
 //! each call (their name and Identity's token), for its audit log. A write only works
-//! when sent from the Bank's own pages: one from another site is refused (see
-//! [`is_cross_origin`]), so a page elsewhere can't use a signed-in browser to create
-//! payments or write files.
+//! when sent from the Bank's own pages: one from another site, or that doesn't say where
+//! it's from, is refused (see [`is_cross_origin`]), so a page elsewhere can't use a
+//! signed-in browser to create payments or write files.
 
 use std::{
     env,
@@ -29,7 +29,7 @@ use axum::{
     extract::{ConnectInfo, Request, State},
     http::{
         HeaderMap, HeaderValue, Method, StatusCode,
-        header::{HOST, ORIGIN, RETRY_AFTER},
+        header::{HOST, ORIGIN, REFERER, RETRY_AFTER},
     },
     middleware::{self, Next},
     response::{Html, IntoResponse, Redirect, Response},
@@ -261,11 +261,13 @@ fn app_routes(s: Served, ctx: AppContext) -> Router {
         ))
         .layer(middleware::from_fn(webapi::json_writes))
         .layer(middleware::from_fn(webapi::same_origin))
+        .layer(middleware::from_fn(webapi::own_errors))
         .layer(middleware::from_fn(webapi::no_store));
     let signed_in = pages
         .route("/status", get(status_json))
         .fallback(|| async { PageError::NotFound })
         .layer(middleware::from_fn(same_origin_forms))
+        .layer(middleware::from_fn(own_errors))
         .layer(middleware::from_fn_with_state(ctx.clone(), require_session));
     let base = app.base;
     Router::new()
@@ -386,8 +388,8 @@ fn to_sign_in(app: &AppInfo, request: &Request) -> Response {
 
 // ---- Cross-site forms ----
 
-/// Refuse any request that changes something (anything but GET, HEAD, OPTIONS) when a
-/// browser says it came from another site.
+/// Refuse any request that changes something (anything but GET, HEAD, OPTIONS) unless
+/// its headers show it came from our own pages.
 async fn same_origin_forms(request: Request, next: Next) -> Response {
     let safe = matches!(
         *request.method(),
@@ -400,30 +402,34 @@ async fn same_origin_forms(request: Request, next: Next) -> Response {
     next.run(request).await
 }
 
-/// Whether a browser sent this request from a page on another origin.
+/// Whether this request can't be shown to come from one of our own pages. Used on writes.
 ///
 /// Browsers add `Sec-Fetch-Site` to every request; only `same-origin` (our own page)
 /// and `none` (typed in, or a bookmark) are ours. `same-site` is refused too: on
 /// `*.localhost` every app is the same site as the others. Older browsers send only
-/// `Origin`, which must then be this host. A request with neither isn't from a browser
-/// (curl, a script), and a cross-site attack needs a browser, so it's let through: the
-/// sign-in still applies.
+/// `Origin`, which must then be this host; some left even that off a form sent to their
+/// own site, and then `Referer` must be this host (our pages' `Referrer-Policy` sends it
+/// to ourselves).
+///
+/// A request with none of the three is refused. Being signed in is no defence where it
+/// matters most: a forged sign-in or sign-out needs no session. A script that posts here
+/// must send `Origin`.
 pub fn is_cross_origin(headers: &HeaderMap) -> bool {
     if let Some(site) = headers.get("sec-fetch-site") {
         return !matches!(site.as_bytes(), b"same-origin" | b"none");
     }
-    let Some(origin) = headers.get(ORIGIN) else {
-        return false;
+    let Some(from) = headers.get(ORIGIN).or_else(|| headers.get(REFERER)) else {
+        return true;
     };
-    // "http://payments.localhost" → "payments.localhost". "null" (sandboxed or
+    // "http://payments.localhost/page?x" → "payments.localhost". "null" (sandboxed or
     // privacy-sensitive pages) has no host, so it never matches.
-    let origin_host = origin
+    let from_host = from
         .to_str()
         .ok()
         .and_then(|o| o.split_once("://"))
-        .map(|(_, host)| host);
+        .and_then(|(_, rest)| rest.split(['/', '?', '#']).next());
     let host = headers.get(HOST).and_then(|h| h.to_str().ok());
-    match (origin_host, host) {
+    match (from_host, host) {
         (Some(o), Some(h)) => !o.eq_ignore_ascii_case(h),
         _ => true,
     }
@@ -431,12 +437,27 @@ pub fn is_cross_origin(headers: &HeaderMap) -> bool {
 
 // ---- Error pages ----
 
+/// [`webapi::own_errors`], for pages.
+async fn own_errors(request: Request, next: Next) -> Response {
+    let path = request.uri().path().to_string();
+    let response = next.run(request).await;
+    match webapi::framework_error(&response) {
+        Some(status) => {
+            tracing::warn!(%path, status = status.as_u16(), "request not understood");
+            PageError::from_framework(status).into_response()
+        }
+        None => response,
+    }
+}
+
 /// Returned by page handlers; becomes an HTML error page in the shared layout.
 #[derive(Debug)]
 pub enum PageError {
     NotFound,
     /// Bad input; the message is shown to the user.
     BadRequest(String),
+    /// More than the server takes in one request.
+    TooLarge,
     /// A form sent from another site.
     Forbidden,
     /// Signed in, but this app is for admins only.
@@ -461,6 +482,10 @@ impl From<BrokerError> for PageError {
     }
 }
 
+/// All that's said about a request that couldn't be read.
+pub const NOT_UNDERSTOOD: &str =
+    "That request couldn't be read: something in it is missing, repeated or of the wrong kind.";
+
 /// What a [`PageError`] says, as a page or as JSON ([`crate::webapi::ApiError`]).
 pub(crate) struct Described {
     pub status: StatusCode,
@@ -471,6 +496,18 @@ pub(crate) struct Described {
 }
 
 impl PageError {
+    /// What to say in place of an error the framework wrote ([`webapi::framework_error`]).
+    /// A 422 (JSON, but not the right fields) is a 400 like any other bad input.
+    pub(crate) fn from_framework(status: StatusCode) -> Self {
+        if status == StatusCode::PAYLOAD_TOO_LARGE {
+            Self::TooLarge
+        } else if status.is_server_error() {
+            Self::Internal
+        } else {
+            Self::BadRequest(NOT_UNDERSTOOD.into())
+        }
+    }
+
     /// Its status, code, title and message. Details meant only for the log are logged
     /// here, so call it once per answer.
     pub(crate) fn describe(self) -> Described {
@@ -484,6 +521,12 @@ impl PageError {
             PageError::BadRequest(msg) => {
                 (StatusCode::BAD_REQUEST, "bad_request", "Can't do that", msg)
             }
+            PageError::TooLarge => (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "too_large",
+                "Too large",
+                "That's more than can be sent at once.".to_string(),
+            ),
             PageError::AdminsOnly => (
                 StatusCode::FORBIDDEN,
                 "admins_only",
@@ -639,9 +682,15 @@ async fn check(ctx: &AppContext) -> SystemStatus {
     }
 }
 
-/// The same check for the React frontend (`{base}/api/connectivity`).
+/// The same check for the React frontend (`{base}/api/connectivity`): in full for admins,
+/// only which hops are up for anyone else.
 async fn connectivity_json(State(ctx): State<AppContext>) -> Json<webapi::Connectivity> {
-    Json(check(&ctx).await.into())
+    let full: webapi::Connectivity = check(&ctx).await.into();
+    Json(if users::acting_is_admin() {
+        full
+    } else {
+        full.without_details()
+    })
 }
 
 impl From<SystemStatus> for webapi::Connectivity {
@@ -668,11 +717,11 @@ impl From<SystemStatus> for webapi::Connectivity {
         webapi::Connectivity {
             app: webapi::AppHop {
                 name: s.app.into(),
-                hostname: s.hostname,
-                version: s.version.into(),
+                hostname: Some(s.hostname),
+                version: Some(s.version.into()),
             },
             broker: webapi::BrokerHop {
-                url: s.broker.url,
+                url: Some(s.broker.url),
                 reachable: s.broker.reachable,
                 hostname,
                 version,
@@ -685,9 +734,13 @@ impl From<SystemStatus> for webapi::Connectivity {
     }
 }
 
-/// The same check as JSON, for curl and scripts.
-async fn status_json(State(ctx): State<AppContext>) -> Json<SystemStatus> {
-    Json(check(&ctx).await)
+/// The same check as JSON, for curl and scripts. Admins only: it names hosts, versions
+/// and what went wrong.
+async fn status_json(State(ctx): State<AppContext>) -> Result<Json<SystemStatus>, PageError> {
+    if !users::acting_is_admin() {
+        return Err(PageError::AdminsOnly);
+    }
+    Ok(Json(check(&ctx).await))
 }
 
 #[cfg(test)]
@@ -860,7 +913,10 @@ mod tests {
                 (status, body["error"].as_str().unwrap().to_string(), cache)
             }
         };
-        let json = [("content-type", "application/json")];
+        let json = [
+            ("content-type", "application/json"),
+            ("sec-fetch-site", "same-origin"),
+        ];
         for path in [
             "/money/payments/api/app",
             "/money/payments/api",
@@ -878,7 +934,10 @@ mod tests {
             api(
                 "POST",
                 "/money/payments/api/x",
-                &[("content-type", "application/x-www-form-urlencoded")]
+                &[
+                    ("content-type", "application/x-www-form-urlencoded"),
+                    ("sec-fetch-site", "same-origin")
+                ]
             )
             .await,
             (415, "json_only".into(), "no-store".into())
@@ -898,6 +957,86 @@ mod tests {
         );
         // A page called "api…" is still a page.
         assert_eq!(location("/money/payments/apiary").await.0, 303);
+    }
+
+    /// What a handler can't take is refused in our words, not the framework's (which name
+    /// Rust types and quote what was sent).
+    #[tokio::test]
+    async fn unreadable_requests_get_our_own_errors() {
+        use axum::{
+            Form, Json,
+            body::{Body, to_bytes},
+            extract::{Path, Query},
+            http::header::CONTENT_TYPE,
+            routing::post,
+        };
+        use tower::ServiceExt;
+
+        #[derive(serde::Deserialize)]
+        struct Wanted {
+            #[allow(dead_code)]
+            limit: u8,
+        }
+        let routes = || {
+            Router::new()
+                .route("/json", post(|_: Json<Wanted>| async { "ok" }))
+                .route("/form", post(|_: Form<Wanted>| async { "ok" }))
+                .route("/query", get(|_: Query<Wanted>| async { "ok" }))
+                .route("/id/{id}", get(|_: Path<i64>| async { "ok" }))
+        };
+        let api = routes().layer(middleware::from_fn(webapi::own_errors));
+        let pages = routes().layer(middleware::from_fn(own_errors));
+        let (json, form) = ("application/json", "application/x-www-form-urlencoded");
+        let big = format!("{{\"limit\": \"{}\"}}", "9".repeat(3 << 20));
+        let cases = [
+            ("POST", "/json", json, r#"{"limit": "secret-4111"}"#, 400),
+            ("POST", "/json", json, "{}", 400),
+            ("POST", "/json", json, "{nonsense", 400),
+            ("POST", "/json", json, big.as_str(), 413),
+            ("POST", "/form", form, "limit=1&limit=2", 400),
+            ("POST", "/form", form, "limit=secret-4111", 400),
+            ("GET", "/query?limit=secret-4111", json, "", 400),
+            ("GET", "/id/secret-4111", json, "", 400),
+        ];
+        for (method, path, content_type, body, want) in cases {
+            for (router, is_api) in [(&api, true), (&pages, false)] {
+                let request = Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header(CONTENT_TYPE, content_type)
+                    .body(Body::from(body.to_string()))
+                    .unwrap();
+                let r = router.clone().oneshot(request).await.unwrap();
+                assert_eq!(r.status().as_u16(), want, "{method} {path}");
+                let bytes = to_bytes(r.into_body(), 1 << 20).await.unwrap();
+                let text = String::from_utf8(bytes.to_vec()).unwrap();
+                for leak in [
+                    "deserialize",
+                    "secret-4111",
+                    "u8",
+                    "i64",
+                    "line 1",
+                    "duplicate",
+                ] {
+                    assert!(!text.contains(leak), "{method} {path}: {text}");
+                }
+                if is_api {
+                    let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+                    let code = if want == 413 {
+                        "too_large"
+                    } else {
+                        "bad_request"
+                    };
+                    assert_eq!(v["error"], code, "{method} {path}");
+                }
+            }
+        }
+        // What a handler takes, and its own errors, pass through.
+        let fine = Request::builder()
+            .uri("/query?limit=3")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(api.oneshot(fine).await.unwrap().status(), 200);
     }
 
     fn headers(pairs: &[(&'static str, &'static str)]) -> HeaderMap {
@@ -975,7 +1114,33 @@ mod tests {
             ("origin", "null"),
             ("host", "localhost")
         ])));
-        // Neither header: not a browser.
-        assert!(!is_cross_origin(&headers(&[("host", "localhost")])));
+        // No Origin either: Referer must be this host.
+        let referer = |url| headers(&[("referer", url), ("host", "bank.home.arpa")]);
+        for ours in [
+            "https://bank.home.arpa/identity/sign-in?return=/",
+            "https://bank.home.arpa",
+        ] {
+            assert!(!is_cross_origin(&referer(ours)), "{ours}");
+        }
+        for theirs in [
+            "https://evil.com/attack.html",
+            "https://evil.com/bank.home.arpa",
+            "https://evil.com?https://bank.home.arpa/",
+            "https://bank.home.arpa.evil.com/",
+            "https://bank.home.arpa@evil.com/",
+            "https://bank.home.arpa:8443/",
+            "about:blank",
+            "",
+        ] {
+            assert!(is_cross_origin(&referer(theirs)), "{theirs}");
+        }
+        // Origin decides when both are there.
+        assert!(is_cross_origin(&headers(&[
+            ("origin", "https://evil.com"),
+            ("referer", "https://bank.home.arpa/"),
+            ("host", "bank.home.arpa"),
+        ])));
+        // None of them: nothing shows it's ours.
+        assert!(is_cross_origin(&headers(&[("host", "localhost")])));
     }
 }

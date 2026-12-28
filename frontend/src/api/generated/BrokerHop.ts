@@ -4,7 +4,7 @@ export type BrokerHop = {
 /**
  * Where this app reaches it.
  */
-url: string, reachable: boolean, 
+url: string | null, reachable: boolean, 
 /**
  * What it says about itself, when it answered.
  */

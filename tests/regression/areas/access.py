@@ -116,7 +116,9 @@ def access_tests(R):
                      ("Sec-Fetch-Site: same-site (another app)", {"sec-fetch-site": "same-site"}),
                      ("Origin of another site", {"origin": "http://evil.example"}),
                      ("Origin of another app", {"origin": f"http://127.0.0.1:{P['accounts']}"}),
-                     ("Origin: null", {"origin": "null"})]:
+                     ("Origin: null", {"origin": "null"}),
+                     ("only a Referer of another site", {"referer": "http://evil.example/attack.html"}),
+                     ("nothing that says where it's from", {"sec-fetch-site": None})]:
         h = dict(h, authorization=H.WEB_AUTH)
         s, _, _, _ = req(P["instructions"], "POST", "/api/transfers", body=pay, headers=h)
         check(f"{label}: refused (403)", s == 403, str(s))

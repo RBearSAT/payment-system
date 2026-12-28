@@ -501,7 +501,8 @@ fn group4(s: &str) -> String {
         .join(" ")
 }
 
-/// Collapse runs of spaces ("Jane   Doe" → "Jane Doe") and check the length.
+/// Collapse runs of spaces ("Jane   Doe" → "Jane Doe"), check the length, and refuse
+/// control characters (Postgres can't store a null one, and names go into bank files).
 fn clean_name(name: &str) -> Result<String, String> {
     let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
     if name.is_empty() {
@@ -509,6 +510,9 @@ fn clean_name(name: &str) -> Result<String, String> {
     }
     if name.chars().count() > MAX_NAME_LEN {
         return Err(format!("name must be at most {MAX_NAME_LEN} characters"));
+    }
+    if name.chars().any(char::is_control) {
+        return Err("name can't contain control characters".into());
     }
     Ok(name)
 }
@@ -1113,9 +1117,11 @@ mod tests {
 
     #[test]
     fn rejects_bad_input() {
-        let cases: [fn(&mut NewExternalAccount); 4] = [
+        let cases: [fn(&mut NewExternalAccount); 6] = [
             |a| a.name = "   ".into(),
             |a| a.name = "A".repeat(MAX_NAME_LEN + 1),
+            |a| a.name = "Jane\0Doe".into(),
+            |a| a.name = "Jane\u{1b}Doe".into(),
             |a| a.currency = "DOLLARS".into(),
             |a| {
                 a.details = NewAccountDetails::UsBank {

@@ -6,8 +6,10 @@
 #   and frontend/Dockerfile): the base image plus the distro's security fixes, applied at
 #   build time. Fails on a HIGH or CRITICAL finding that has a fix: rebuild and redeploy
 #   (if the fix is in Debian or Alpine but not yet in their mirrors, run it again later).
-# - Postgres, which isn't built here: reported, never failing. Its fixes come with a new
-#   digest, which Dependabot proposes weekly (.github/dependabot.yml).
+# - Postgres (postgres/Dockerfile): the official image plus Debian's fixes, the same way.
+#   Its gosu is skipped: a Go program used only to drop from root at startup, whose Go
+#   standard-library findings apt can't fix; Compose and Kubernetes start Postgres as its
+#   own user, so it never runs there.
 #
 # The Rust crates and npm packages are checked by ci.yml (cargo audit, npm audit).
 name: Images
@@ -20,6 +22,7 @@ on:
     paths:
       - Dockerfile
       - frontend/Dockerfile
+      - postgres/Dockerfile
       - compose.yaml
       - k8s/**
       - .github/workflows/images.yml
@@ -46,15 +49,16 @@ jobs:
         run: |
           docker build --target base -t paysys-scan:services .
           docker build --target base -t paysys-scan:frontend frontend
+          docker build -t paysys-scan:postgres postgres
 
-      - name: Scan the services' and the frontend's images
+      - name: Scan the services', the frontend's and Postgres's images
         run: |
           status=0
-          for image in paysys-scan:services paysys-scan:frontend; do
+          for image in paysys-scan:services paysys-scan:frontend paysys-scan:postgres; do
             echo "### $image" >> "$GITHUB_STEP_SUMMARY"
             docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v trivy-cache:/root/.cache \
               "$TRIVY" image --quiet --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 \
-              --format table "$image" > scan.txt || status=1
+              --skip-files usr/local/bin/gosu --format table "$image" > scan.txt || status=1
             cat scan.txt
             if [ -s scan.txt ]; then
               { echo '```'; cat scan.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
@@ -66,18 +70,3 @@ jobs:
             echo "::error::an image has a HIGH or CRITICAL finding with a fix: rebuild and redeploy"
           fi
           exit "$status"
-
-      - name: Scan Postgres (reported, never failing)
-        if: always()
-        run: |
-          image=$(grep -oE 'postgres:[^ "]+@sha256:[0-9a-f]{64}' k8s/db.yaml)
-          echo "### $image (not built here: fixes come as a new digest from Dependabot)" >> "$GITHUB_STEP_SUMMARY"
-          docker run --rm -v trivy-cache:/root/.cache "$TRIVY" image --quiet \
-            --severity HIGH,CRITICAL --ignore-unfixed --format table "$image" > scan.txt
-          cat scan.txt
-          if [ -s scan.txt ]; then
-            { echo '```'; cat scan.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-            echo "::warning::Postgres has HIGH or CRITICAL findings with fixes: see the job summary"
-          else
-            echo "No HIGH or CRITICAL finding with a fix." >> "$GITHUB_STEP_SUMMARY"
-          fi

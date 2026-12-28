@@ -3,16 +3,11 @@
 # packages, and the digest-pinned base images (pinned digests never move on their own,
 # so without this the images' OS packages would never get security fixes).
 version: 2
-# Postgres is pinned in k8s/ (db.yaml, and the wait-for-db init containers) and in
-# compose.yaml: one pull request updates all of them, so they never disagree
-# (tests/check_image_pins.py fails CI if they do). Only new digests of the same major
-# version: a new major (18 -> 19) can't open the cluster's data directory, so it needs
-# a dump and restore or pg_upgrade, done by hand; CI wouldn't catch it, since the
-# regression always starts from an empty database.
-multi-ecosystem-groups:
-  postgres:
-    schedule:
-      interval: weekly
+# Postgres is pinned once, in postgres/Dockerfile (Compose, Kubernetes and the
+# regression all build paysys-postgres from it). Only new digests of the same major
+# version: a new major (18 -> 19) can't open the cluster's data directory, so it needs a
+# dump and restore (scripts/pg-major-upgrade.sh), done by hand; CI wouldn't catch it,
+# since the regression always starts from an empty database.
 updates:
   - package-ecosystem: github-actions
     directory: /
@@ -38,20 +33,10 @@ updates:
     directories: [/, /frontend]
     schedule:
       interval: weekly
-    # Postgres comes through the group below, never on its own.
-    ignore:
-      - dependency-name: postgres
   - package-ecosystem: docker
-    directory: /k8s
-    patterns: [postgres]
-    multi-ecosystem-group: postgres
-    ignore:
-      - dependency-name: postgres
-        update-types: [version-update:semver-major]
-  - package-ecosystem: docker-compose
-    directory: /
-    patterns: [postgres]
-    multi-ecosystem-group: postgres
+    directory: /postgres  # Postgres (see the top): same major only
+    schedule:
+      interval: weekly
     ignore:
       - dependency-name: postgres
         update-types: [version-update:semver-major]

@@ -1,13 +1,18 @@
 #!/usr/bin/env bash
-# Move the cluster's Postgres to the major version k8s/db.yaml now names, by dump and
-# restore. A new major can't open the old one's data directory, so db.yaml gives each
-# major its own PGDATA subfolder in the same volume: the old data stays untouched beside
-# the new, as the fallback.
+# Move the cluster's Postgres to the major version postgres/Dockerfile now names, by
+# dump and restore. A new major can't open the old one's data directory, so k8s/db.yaml
+# gives each major its own PGDATA subfolder in the same volume: the old data stays
+# untouched beside the new, as the fallback.
 #
-# Run it on the cluster's computer, in a checkout of the commit that changes db.yaml
-# (the services' images are unchanged by it, so nothing needs building):
+# Run it on the cluster's computer, in a checkout of the commit that changes the
+# Dockerfile and db.yaml's PGDATA. It builds paysys-postgres itself (the services'
+# images are unchanged by such a commit) and loads it into the cluster at step 4:
 #
 #   scripts/pg-major-upgrade.sh [overlay]     # default: k8s-lan
+#   scripts/pg-major-upgrade.sh --check [overlay]
+#
+# --check changes nothing: it finds the credentials, counts, tries the new version's
+# pg_dumpall (roles only, to /dev/null), and dry-runs step 4 on the server. Run it first.
 #
 # 1. Stops every app (scaled to 0), so nothing writes during the move.
 # 2. Counts the rows of every table in every database, and the roles.
@@ -21,17 +26,41 @@
 #
 # Way back (old data untouched): check out the previous commit and `kubectl apply -k`.
 set -euo pipefail
+CHECK=false
+if [ "${1:-}" = "--check" ]; then CHECK=true; shift; fi
 OVERLAY=${1:-k8s-lan}
 REPO="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
 cd "$REPO"
 K="sudo k3s kubectl -n payment-system"
 BACKUPS=/data/paysys-backups
 
-NEW_IMAGE=$(grep -oP '^\s*image:\s*\Kpostgres:\S+' k8s/db.yaml | head -1)
+NEW_IMAGE=paysys-postgres:latest
+NEW_MAJOR=$(grep -oP '^FROM\s+postgres:\K[0-9]+' postgres/Dockerfile)
 NEW_PGDATA=$(grep -A1 'name: PGDATA' k8s/db.yaml | grep -oP 'value:\s*\K\S+')
-secret() { $K get secret db-credentials -o "jsonpath={.data.$1}" | base64 -d; }
+# The running database's credentials: kustomize's secretGenerator adds a content hash to
+# the name (db-credentials-<hash>), so take the name the StatefulSet uses now.
+SECRET=$($K get sts db -o jsonpath='{.spec.template.spec.containers[0].envFrom[0].secretRef.name}')
+secret() { $K get secret "$SECRET" -o "jsonpath={.data.$1}" | base64 -d; }
 PGUSER=$(secret POSTGRES_USER)
+[ -n "$PGUSER" ] || { echo "no POSTGRES_USER in secret $SECRET" >&2; exit 2; }
 psql_db() { $K exec -i db-0 -- psql -U "$PGUSER" -v ON_ERROR_STOP=1 -tA "$@"; }
+# The new version's pg_dumpall, over TLS to the running Postgres. The password goes
+# through the environment, never the command line (`ps` shows that).
+dumpall() {
+  PGPASSWORD=$(secret POSTGRES_PASSWORD) sudo --preserve-env=PGPASSWORD docker run --rm \
+    --network host -e PGPASSWORD -e PGSSLMODE=require "$NEW_IMAGE" \
+    pg_dumpall -h "$($K get pod db-0 -o jsonpath='{.status.podIP}')" -U "$PGUSER" "$@"
+}
+# Just the database's StatefulSet and config, from the overlay.
+db_manifests() {
+  sudo k3s kubectl kustomize "$OVERLAY" | python3 -c '
+import sys, yaml
+docs = [d for d in yaml.safe_load_all(sys.stdin) if d and (
+    (d["kind"] == "StatefulSet" and d["metadata"]["name"] == "db")
+    or (d["kind"] == "ConfigMap" and d["metadata"]["name"].startswith("postgres-config")))]
+assert len(docs) == 2, [d["kind"] for d in docs]
+yaml.safe_dump_all(docs, sys.stdout)'
+}
 
 COUNT_SQL="SELECT table_schema || '.' || table_name || ' ' ||
   (xpath('/row/c/text()', query_to_xml(format('SELECT count(*) AS c FROM %I.%I',
@@ -47,11 +76,24 @@ snapshot() {
 }
 
 old=$(psql_db -d postgres -c "SHOW server_version")
-echo "== from Postgres $old to $NEW_IMAGE (PGDATA $NEW_PGDATA)"
-current=$($K get sts db -o jsonpath='{.spec.template.spec.containers[0].image}')
-if [ "$current" = "$NEW_IMAGE" ]; then
-  echo "the cluster already runs $NEW_IMAGE: nothing to do" >&2
+echo "== from Postgres $old to $NEW_MAJOR (PGDATA $NEW_PGDATA)"
+if [ "${old%%.*}" = "$NEW_MAJOR" ]; then
+  echo "the cluster already runs Postgres $NEW_MAJOR: nothing to do" >&2
   exit 1
+fi
+# Built here, not yet loaded into the cluster (step 4 does that): until then a restart
+# of db-0 would still use the old version's image.
+sudo docker compose build -q db
+
+if $CHECK; then
+  echo "== check: credentials from $SECRET (user $PGUSER)"
+  snap=$(snapshot)
+  echo "   counts: $(grep -vc '^role ' <<<"$snap") tables, $(grep -c '^role ' <<<"$snap") roles"
+  echo "   $NEW_IMAGE's pg_dumpall: $(dumpall --globals-only | grep -c '^CREATE ROLE') roles dumped"
+  echo "   step 4, dry run on the server:"
+  db_manifests | sudo k3s kubectl apply --dry-run=server -f - | sed 's/^/     /'
+  echo "== check passed: nothing was changed"
+  exit 0
 fi
 
 echo "== 1. stopping the apps"
@@ -68,20 +110,12 @@ DUMP="$BACKUPS/$STAMP-major-upgrade-from-${old%% *}.sql"
 echo "   $(grep -vc '^role ' "$BEFORE") tables, $(grep -c '^role ' "$BEFORE") roles"
 
 echo "== 3. dumping with $NEW_IMAGE's pg_dumpall"
-IP=$($K get pod db-0 -o jsonpath='{.status.podIP}')
-# The password goes through the environment, never the command line (`ps` shows that).
-(umask 077; PGPASSWORD=$(secret POSTGRES_PASSWORD) sudo --preserve-env=PGPASSWORD docker run --rm \
-  --network host -e PGPASSWORD -e PGSSLMODE=require "$NEW_IMAGE" pg_dumpall -h "$IP" -U "$PGUSER" > "$DUMP")
+(umask 077; dumpall > "$DUMP")
 echo "   $DUMP ($(du -h "$DUMP" | cut -f1))"
 
 echo "== 4. Postgres on the new version"
-sudo k3s kubectl kustomize "$OVERLAY" | python3 -c '
-import sys, yaml
-docs = [d for d in yaml.safe_load_all(sys.stdin) if d and (
-    (d["kind"] == "StatefulSet" and d["metadata"]["name"] == "db")
-    or (d["kind"] == "ConfigMap" and d["metadata"]["name"].startswith("postgres-config")))]
-assert len(docs) == 2, [d["kind"] for d in docs]
-yaml.safe_dump_all(docs, sys.stdout)' | sudo k3s kubectl apply -f -
+sudo docker save "$NEW_IMAGE" | sudo k3s ctr -n k8s.io images import - >/dev/null
+db_manifests | sudo k3s kubectl apply -f -
 $K rollout status sts/db --timeout=300s
 for _ in $(seq 60); do
   psql_db -d postgres -c "SELECT 1" >/dev/null 2>&1 && break

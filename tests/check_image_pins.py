@@ -2,11 +2,11 @@
 """Every image this repo runs is pinned by digest, and each image is pinned the same way
 everywhere it appears.
 
-Postgres appears five times (compose.yaml, k8s/db.yaml, the wait-for-db init containers
-in k8s/broker.yaml and k8s/identity.yaml, and the regression test, which reads
-k8s/db.yaml). Dependabot updates them together in one pull request (the `postgres`
-group in .github/dependabot.yml); this fails CI if they ever disagree, so the database
-the tests use is always the one that's deployed.
+- `image:` in compose.yaml and k8s/*.yaml: pulled images must be pinned. Ours (paysys-*)
+  are built here, including Postgres (paysys-postgres, from postgres/Dockerfile), which
+  Compose, Kubernetes and the regression all build from the same file.
+- `FROM` in the Dockerfiles: every base image must be pinned too (Dependabot proposes
+  new digests weekly).
 
     python3 tests/check_image_pins.py
 """
@@ -17,6 +17,9 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 FILES = [ROOT / "compose.yaml", *sorted((ROOT / "k8s").glob("*.yaml"))]
+DOCKERFILES = [ROOT / "Dockerfile", ROOT / "frontend" / "Dockerfile", ROOT / "postgres" / "Dockerfile"]
+# `FROM image [AS stage]`; a FROM naming an earlier stage isn't an image.
+FROM = re.compile(r"^FROM\s+(?:--platform=\S+\s+)?(\S+)(?:\s+AS\s+(\S+))?", re.M | re.I)
 # `image: name:tag@sha256:...` in YAML; ours (paysys-*) are built locally, not pulled.
 IMAGE = re.compile(r"^\s*-?\s*image:\s*[\"']?([^\s\"'#]+)", re.M)
 PINNED = re.compile(r"^[^@\s]+:[^@\s]+@sha256:[0-9a-f]{64}$")
@@ -37,6 +40,20 @@ def main() -> int:
                 continue
             name = ref.split(":", 1)[0]
             seen.setdefault(name, {}).setdefault(ref, []).append(where)
+    for path in DOCKERFILES:
+        text = path.read_text(encoding="utf-8")
+        stages = set()
+        for m in FROM.finditer(text):
+            ref, stage = m.group(1), m.group(2)
+            if stage:
+                stages.add(stage.lower())
+            if ref.lower() in stages:
+                continue
+            where = f"{path.relative_to(ROOT).as_posix()}:{text.count(chr(10), 0, m.start()) + 1}"
+            if not PINNED.match(ref):
+                problems.append(f"{where}: FROM {ref} isn't pinned as name:tag@sha256:<digest>")
+                continue
+            seen.setdefault(ref.split(":", 1)[0], {}).setdefault(ref, []).append(where)
     for name, refs in sorted(seen.items()):
         if len(refs) > 1:
             listed = "; ".join(f"{ref} at {', '.join(w)}" for ref, w in refs.items())
