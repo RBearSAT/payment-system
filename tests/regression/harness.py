@@ -74,13 +74,14 @@ P = dict(broker=18181, money=13100, instructions=13101, accounts=13103,
          settlement=13104, wrongkey=13105, othercak=13106, tlsapp=13107, tlshub=13108, bank=13109,
          identity=13110, identity2=13111, noident=13112, external=13113, disbursements=13114,
          billpay=13115, settlement2=13116, correspondent=13117, wrongbic=13118, broker2=18182,
-         frontend=13119)
+         frontend=13119, paced=13120)
 # Where each component lives on the Bank: tests give paths relative to it ("/transfers"),
 # and req() puts them under it ("/money/transfers/transfers").
 BASES = dict(money="/money", instructions="/money/transfers", accounts="/accounts",
              settlement="/money/settlement", wrongkey="/money/settlement", othercak="/money/transfers",
              tlsapp="/money/transfers", tlshub="/money", noident="/money/transfers", external="/accounts/external",
              disbursements="/money/disbursements", billpay="/money/bill-payments",
+             paced="/money/transfers",
              settlement2="/money/settlement", wrongbic="/money/settlement")
 BASE_OF = {P[k]: v for k, v in BASES.items()}
 # Served over HTTPS (our CA), like every hop in Kubernetes: the Broker, one web app, and
@@ -767,7 +768,10 @@ def boot():
     made = [add_user("bob", bob_pw), add_user("regress-bot", secrets.token_urlsafe(18))]
     check("an admin adds bob and regress-bot at Identity", made == [True, True], str(made))
     web = dict(IDENTITY_URL=f"http://127.0.0.1:{P['identity']}",
-               SESSION_CHECK_TOKEN=IKEYS["SESSION_CHECK_TOKEN"])
+               SESSION_CHECK_TOKEN=IKEYS["SESSION_CHECK_TOKEN"],
+               # The suite starts many payments at once. Production leaves these unset:
+               # 5 a minute for one sign-in, 30 a minute from one address.
+               PAYSYS_PACE_PER_USER="100000", PAYSYS_PACE_PER_IP="100000")
     burl = f"https://127.0.0.1:{P['broker']}"
     corr = dict(CORRESPONDENT_URL=f"https://127.0.0.1:{P['correspondent']}",
                 CORRESPONDENT_TOKEN=CORRESPONDENT_TOKEN, CORRESPONDENT_POLL_SECONDS="1")
@@ -819,7 +823,13 @@ def boot():
     serve_frontend()
     launch("bank", "bank", dict(FUNCTIONS_FILE=functions, PORT=str(P["bank"]), PUBLIC_URL="https://bank.localhost",
                                 **web))
-    for app in ("settlement", "wrongkey", "wrongbic", *WEB_APPS, "money", "othercak", "tlsapp", "tlshub", "noident", "bank"):
+    # Funds Transfer again, with the production limit, so a burst can be refused.
+    # Assigned after `web`: that dict raises the limit for the rest of the suite.
+    paced_env = dict(BROKER_URL=burl, PORT=str(P["paced"]), **component_env("paced"), **web, **ca)
+    paced_env["PAYSYS_PACE_PER_USER"] = "5"
+    paced_env["PAYSYS_PACE_PER_IP"] = "30"
+    launch("paced", "instruction-app", paced_env)
+    for app in ("settlement", "wrongkey", "wrongbic", *WEB_APPS, "money", "othercak", "tlsapp", "tlshub", "noident", "bank", "paced"):
         check(f"{app} app starts", wait_up(P[app]))
     names = {base: (req(P["instructions"], "GET", f"{base}/api/app", exact=True)[1] or {}).get("name")
              for base in ("/money/transfers", "/money/disbursements", "/money/bill-payments")}

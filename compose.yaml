@@ -126,6 +126,9 @@ services:
     environment:
       <<: *web-env
       INSTRUCTION_TOKEN: ${INSTRUCTION_TOKEN}
+      # The Bank sets X-Forwarded-For to the browser and overwrites any value the
+      # browser sent. Starting a payment is limited per address from that header.
+      BEHIND_PROXY: "true"
       TLS_CERT: /certs/instruction-app.crt
       TLS_KEY: /certs/instruction-app.key
     volumes:

@@ -1724,13 +1724,20 @@ Bank's own pages (403 otherwise); a refusal is a 400 whose `message` says why.
 | POST | `/api/{kind}/{id}/cancel` | Cancel a pending one, before it's sent |
 | POST | `/api/{kind}/{id}/change` | A new amount or date (`{amount, payment_date}`), before it's sent |
 
+Creating or confirming one is limited to 5 a minute for a sign-in and 30 a minute from
+one address. The next one is refused (429) until that minute has passed. Cancelling or
+changing one is not limited. The address is the one the Bank puts in `X-Forwarded-For`.
+If every browser shares one cluster address, the per-address limit is shared too; the
+per-sign-in limit still applies. The count is kept in memory on that app, so a restart
+forgets it.
+
 **Bill Payment's My bills and Billers**
 
 | Method | Path | What |
 |---|---|---|
 | GET / POST | `/api/bills` | My bills (admins: everyone's, grouped by owner); add one (`{biller_id, nickname, customer_number, owner}`) |
 | POST | `/api/bills/{id}/status`, `/api/bills/{id}/owner` | Freeze / unfreeze / close a bill; give it to someone else (admins) |
-| GET | `/api/billers?q=`, `/api/billers/{id}` | Search the directory, to add a bill; one biller |
+| GET | `/api/billers?q=`, `/api/billers/{id}` | Search the directory, to add a bill; one biller. A shared biller is visible to every signed-in customer. A private one is visible only to whoever added it, and to admins; anyone else gets 404 |
 | GET | `/api/directory?q=&status=` | The Billers page: your billers waiting for review; admins all of it (`status=review`), bank details masked |
 | POST | `/api/billers` | Add a biller (private; with bank details, admins: shared) |
 | POST | `/api/billers/{id}`, `/clear`, `/merge` | Correct or retire a biller; clear it for electronic payment; merge it into shared biller `into` (admins) |

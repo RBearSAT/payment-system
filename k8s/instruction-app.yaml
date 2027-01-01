@@ -56,6 +56,10 @@ spec:
               value: /certs/instruction-app.key
             - name: RUST_LOG
               value: info
+            # The Bank sets X-Forwarded-For to the browser and overwrites any value the
+            # browser sent. Starting a payment is limited per address from that header.
+            - name: BEHIND_PROXY
+              value: "true"
             # Its Broker token (web-keys). Sign-ins are checked by the Broker.
             - name: INSTRUCTION_TOKEN
               valueFrom: { secretKeyRef: { name: web-keys, key: INSTRUCTION_TOKEN } }
