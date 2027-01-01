@@ -115,7 +115,8 @@ fn svg(body: &'static str) -> impl IntoResponse {
 // ---- Home ----
 
 /// Who is signed in, or the answer that sends the browser to sign in (and back to
-/// `back_to`), or says Identity can't be asked.
+/// `back_to`), or says Identity can't be asked. These are pages, so a remembered answer
+/// is enough. A change is checked again by the component that carries it out.
 async fn signed_in(
     s: &AppState,
     headers: &axum::http::HeaderMap,
@@ -164,6 +165,7 @@ async fn load_home(
 // ---- The React frontend ----
 
 /// Who is signed in, for the JSON API: a 401 (`sign_in`), not a redirect, without one.
+/// These routes are reads. A change is checked again by the component that carries it out.
 async fn api_session(
     s: &AppState,
     headers: &axum::http::HeaderMap,

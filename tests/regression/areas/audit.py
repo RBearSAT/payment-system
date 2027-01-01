@@ -144,29 +144,25 @@ def users_tests():
     if s == 201:
         set_status(js["id"], "cancelled")
 
-    # A disabled user is refused everywhere within 10 s (each component remembers a good
-    # session for at most that long).
+    # A page may still use a session Identity confirmed in the last 10 s. A change asks
+    # again, and a refusal forgets that answer, so the next page is refused too.
     carol_id = ipsql("SELECT id FROM users WHERE name = 'carol'")
     ft = "/money/transfers/api/transfers"
     check("carol's session is good at Funds Transfer", bank("GET", ft, carol)[0] == 200)
     s, _, _ = ident("POST", f"/identity/api/users/{carol_id}", cookie=H.SESSION, body={"to": "disable"})
-    started = time.monotonic()
-    while True:
-        s, _, _, _ = bank("GET", ft, carol)
-        if s == 401 or time.monotonic() - started > 20:
-            break
-        time.sleep(0.5)
-    took = time.monotonic() - started
-    check("a disabled user's session is refused by a component within 10 s", s == 401 and took <= 11,
-          f"{s} after {took:.1f} s")
-    s, _, _, _ = bank("POST", ft, carol, body=pay)
-    check("... and her payments aren't carried out (401)", s == 401, str(s))
+    s, js, _, _ = bank("POST", ft, carol, body=pay)
+    check("a disabled user's payment is refused at once, not from a remembered session (401)",
+          s == 401, f"{s} {js}")
+    if s == 200 and isinstance(js, dict) and js.get("id"):
+        set_status(int(js["id"]), "cancelled")
+    s, _, _, _ = bank("GET", ft, carol)
+    check("... and that refusal is forgotten, so the next page is refused too (401)", s == 401, str(s))
     check("... and she can't sign in", session_for("carol", carol_pw) is None)
     s, _, _ = ident("POST", f"/identity/api/users/{carol_id}", cookie=H.SESSION, body={"to": "enable"})
     carol = session_for("carol", carol_pw)
     check("re-enabled, she signs in and carries on", carol and bank("GET", ft, carol)[0] == 200)
 
-    # Signing out reaches every component within 10 s too.
+    # A page by itself still catches up within 10 s: nothing has asked Identity again.
     dis = "/money/disbursements/api/disbursements"
     bank("GET", dis, carol)
     s, _, _, _ = bank("POST", "/identity/sign-out", carol)
@@ -177,7 +173,7 @@ def users_tests():
             break
         time.sleep(0.5)
     took = time.monotonic() - started
-    check("signing out at the Bank ends the session at every component within 10 s",
+    check("signing out at the Bank reaches a component's page within 10 s",
           s == 401 and took <= 11, f"{s} after {took:.1f} s")
     check("passwords never appear in any app's log",
           not any(carol_pw in open(os.path.join(H.WORK, f), encoding="utf-8", errors="replace").read()

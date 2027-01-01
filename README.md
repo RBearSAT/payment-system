@@ -882,10 +882,13 @@ with **its own database** (`identity`, on the same Postgres) and its own role.
 - **Back where you were.** A page without a session sends the browser to
   `/identity/sign-in?return=<path>`, and back afterwards. Only paths on this host under
   `RETURN_PREFIXES` (default `/`) are followed.
-- **Every component checks the session** with Identity (`crates/common/src/session.rs`)
-  and remembers a good answer for at most 10 seconds (never past the session's end), so a
-  signed-out or disabled user is refused everywhere within 10 seconds. If Identity can't
-  be reached, the component lets no one in (503).
+- **Every component checks the session** with Identity (`crates/common/src/session.rs`).
+  A page may use a good answer for at most 10 seconds (never past the session's end).
+  A change asks Identity again before it is carried out, and a refusal forgets that
+  answer, so a sign-out, disable, demotion, or password change is not carried out on a
+  remembered session. A page can still be served from the previous answer for up to 10
+  seconds. If Identity can't be reached, a change is refused and a page with nothing
+  remembered lets no one in (503).
 - **Checking a session.** Components `POST /internal/sessions/validate` with
   `{"session": "<cookie value>"}` and `Authorization: Bearer <SESSION_CHECK_TOKEN>`. A good
   session answers 200 with `user`, `role`, `expires_at` and a 60-second identity token for

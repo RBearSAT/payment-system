@@ -350,7 +350,7 @@ pub async fn own_errors(request: Request, next: Next) -> Response {
 }
 
 fn is_write(method: &Method) -> bool {
-    !matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
+    session::is_write(method)
 }
 
 /// A write not shown to come from our own pages is refused, as for forms.
@@ -385,7 +385,10 @@ pub(crate) async fn require_session(
     request: Request,
     next: Next,
 ) -> Response {
+    // A read may use a remembered answer. A change asks Identity again, so a session
+    // that has ended is not carried out from the cache.
     let checked = match session::cookie_token(request.headers()) {
+        Some(token) if is_write(request.method()) => ctx.sessions().check_fresh(&token).await,
         Some(token) => ctx.sessions().check(&token).await,
         None => Checked::SignIn,
     };
