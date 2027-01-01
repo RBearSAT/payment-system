@@ -82,6 +82,18 @@ def idempotency_tests(R):
     n = psql("SELECT count(*) FROM payment_instructions WHERE reference = 'web idempotent'")
     check("the same form sent twice: one instruction, and both lead to it",
           s1 == s2 == 200 and j1.get("id") and j1["id"] == j2.get("id") and n == "1", f"{s1} {s2} {j1} {j2} {n}")
+    bare = {"amount": "1.00", "currency": "USD", "debtor_account": R["Jane Doe"],
+            "creditor_account": R["Acme Supplies"], "reference": "replay without a key"}
+    s1, j1, _, _ = req(P["instructions"], "POST", "/api/transfers", body=bare)
+    s2, j2, _, _ = req(P["instructions"], "POST", "/api/transfers", body=bare)
+    n = psql("SELECT count(*) FROM payment_instructions WHERE reference = 'replay without a key'")
+    check("the same form twice, with no idempotency key: both refused, and nothing is made",
+          s1 == s2 == 400 and "idempotency_key" in (j1 or {}).get("message", "")
+          and "idempotency_key" in (j2 or {}).get("message", "") and n == "0", f"{s1} {s2} {j1} {j2} {n}")
+    s, j, _, _ = req(P["instructions"], "POST", "/api/transfers",
+                     body=dict(bare, idempotency_key="too-short", reference="short key"))
+    check("... and a key too short to be random is refused too (400)",
+          s == 400 and "16 to 64" in (j or {}).get("message", ""), f"{s} {j}")
     for ref in ("idempotent", "idempotent, fixed", "idempotent race", "idempotent abroad", "web idempotent"):
         for i in broker("GET", "/v1/transactions?status=pending&limit=200")[1]:
             if i["reference"] == ref:

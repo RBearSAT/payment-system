@@ -11,7 +11,8 @@ def audit_tests(R):
     def pay(auth, ref, d=R["Jane Doe"], c=R["Acme Supplies"]):
         return req(P["instructions"], "POST", "/api/transfers", headers={"authorization": auth},
                    body={"amount": "2.50", "currency": "USD", "debtor_account": d,
-                         "creditor_account": c, "reference": ref})[0]
+                         "creditor_account": c, "reference": ref,
+                         "idempotency_key": secrets.token_hex(16)})[0]
     # bob pays only between his own accounts.
     _, bob_acc, _, _ = broker("POST", "/v1/bank-accounts", {"name": "Bob Audit", "owner": "bob",
                               "details": {"kind": "deposit", "account_type": "checking"}}, user="alice")
@@ -82,7 +83,8 @@ def users_tests():
         "kind": "us_bank", "routing_number": "021000021", "account_number": "4400440044", "account_type": "checking"}},
         user="alice")
     pay = {"amount": "3.00", "currency": "USD", "debtor_account": c_acc["account_ref"],
-           "creditor_account": c_ext["account_ref"], "reference": "carol"}
+           "creditor_account": c_ext["account_ref"], "reference": "carol",
+           "idempotency_key": secrets.token_hex(16)}
     bank = lambda method, path, who, **kw: req(P["bank"], method, path, headers={"cookie": f"__Host-session={who}"}, **kw)
     codes = {path: bank("GET", path, carol)[0] for path in
              ("/", "/money", "/money/transfers", "/money/disbursements", "/money/bill-payments",

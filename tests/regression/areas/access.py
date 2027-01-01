@@ -154,12 +154,14 @@ def access_tests(R):
     check("a cross-site 'write file' is refused (403)", s == 403)
     after = len(broker("GET", "/v1/transactions?status=pending&limit=200")[1])
     check("nothing was created by the refused forms", before == after, f"{before} -> {after}")
-    s, js, _, _ = req(P["instructions"], "POST", "/api/transfers", body=dict(pay, reference="same-origin"),
+    s, js, _, _ = req(P["instructions"], "POST", "/api/transfers",
+                      body=dict(pay, reference="same-origin", idempotency_key=secrets.token_hex(16)),
                       headers={"sec-fetch-site": "same-origin", "authorization": H.WEB_AUTH})
     check("the app's own page (Sec-Fetch-Site: same-origin) works", s == 200 and js.get("id"), f"{s} {js}")
     if s == 200:
         set_status(int(js["id"]), "cancelled")
-    s, js, _, _ = req(P["instructions"], "POST", "/api/transfers", body=dict(pay, reference="same-origin-2"),
+    s, js, _, _ = req(P["instructions"], "POST", "/api/transfers",
+                      body=dict(pay, reference="same-origin-2", idempotency_key=secrets.token_hex(16)),
                       headers={"origin": f"http://127.0.0.1:{P['instructions']}", "authorization": H.WEB_AUTH})
     check("the app's own page (matching Origin) works", s == 200 and js.get("id"), f"{s} {js}")
     if s == 200:

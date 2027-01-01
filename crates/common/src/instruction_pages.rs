@@ -345,7 +345,8 @@ pub(crate) struct NewForm {
     #[serde(default)]
     pub(crate) payment_date: String,
     /// One per form shown, kept through a refusal or a quote, so the same form sent
-    /// twice makes one instruction (see `IDEMPOTENCY_HEADER`).
+    /// twice makes one instruction (see `IDEMPOTENCY_HEADER`). Required: a request
+    /// without one is refused, rather than given a fresh key.
     #[serde(default)]
     pub(crate) idempotency_key: String,
 }
@@ -375,13 +376,18 @@ impl Default for NewForm {
     }
 }
 
-/// The form's key, or a fresh one if it came without a usable one (a page from before
-/// keys): that submit is then simply unprotected.
-pub(crate) fn key_or_new(key: &str) -> String {
-    if valid_idempotency_key(key.trim()) {
-        key.trim().to_string()
+/// The form's idempotency key. A missing or unusable one is refused. Giving it a fresh
+/// key here would make a replay of the same request a new instruction.
+pub(crate) fn require_key(key: &str) -> Result<String, String> {
+    let key = key.trim();
+    if valid_idempotency_key(key) {
+        Ok(key.to_string())
     } else {
-        new_idempotency_key()
+        Err(
+            "an idempotency_key is required: 16 to 64 letters, digits, - or _ (a UUID fits). \
+             Send the same key again to retry, so this isn't made twice"
+                .into(),
+        )
     }
 }
 
@@ -422,7 +428,10 @@ pub(crate) async fn create_step(
     ctx: &AppContext,
     form: &mut NewForm,
 ) -> Result<Step, PageError> {
-    form.idempotency_key = key_or_new(&form.idempotency_key);
+    form.idempotency_key = match require_key(&form.idempotency_key) {
+        Ok(key) => key,
+        Err(msg) => return Ok(Step::Refused(capitalize(&msg))),
+    };
     // A payee abroad: quote it first, and pay once it's confirmed.
     let accounts = ctx
         .broker
@@ -598,7 +607,10 @@ pub(crate) async fn confirm_step(
         .trim()
         .parse()
         .map_err(|_| PageError::BadRequest("The amount isn't a number.".into()))?;
-    let key = key_or_new(&form.idempotency_key);
+    let key = match require_key(&form.idempotency_key) {
+        Ok(key) => key,
+        Err(msg) => return Ok(Confirmed::Refused(capitalize(&msg))),
+    };
     let new = NewInstruction {
         kind: pages.collection.kinds()[0],
         amount_minor,

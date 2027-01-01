@@ -1719,7 +1719,7 @@ Bank's own pages (403 otherwise); a refusal is a 400 whose `message` says why.
 | Method | Path | What |
 |---|---|---|
 | GET | `/api/{kind}?status=` | The list, the pickers and the page's words |
-| POST | `/api/{kind}` | Create one (`{amount, currency, debtor_account, creditor_account, reference, idempotency_key}`): created, or a quote to confirm for a payee abroad |
+| POST | `/api/{kind}` | Create one (`{amount, currency, debtor_account, creditor_account, reference, idempotency_key}`). `idempotency_key` is required (16 to 64 letters, digits, `-` or `_`); the same key again returns the instruction already made, and a request without one is refused. A payee abroad answers with a quote to confirm |
 | POST | `/api/{kind}/confirm` | Pay abroad at a quote |
 | POST | `/api/{kind}/{id}/cancel` | Cancel a pending one, before it's sent |
 | POST | `/api/{kind}/{id}/change` | A new amount or date (`{amount, payment_date}`), before it's sent |

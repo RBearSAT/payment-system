@@ -15,7 +15,8 @@ def web_fx_tests(R):
           and labels.get(R["Tokyo Trading"], "").endswith("· abroad: 25.00 USD fee")
           and "abroad" not in labels.get(R["Jane Doe"], ""), str(s))
     form = {"amount": "100.00", "currency": "USD", "debtor_account": R["Jane Doe"],
-            "creditor_account": R["Thames Lettings"], "reference": "rent abroad"}
+            "creditor_account": R["Thames Lettings"], "reference": "rent abroad",
+            "idempotency_key": secrets.token_hex(16)}
     s, js, _, _ = req(P["instructions"], "POST", ft, body=form)
     q = (js or {}).get("quote") or {}
     q1 = q.get("quote_id")
