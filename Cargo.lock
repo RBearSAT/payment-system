@@ -1872,15 +1872,16 @@ dependencies = [
 
 [[package]]
 name = "pasetors"
-version = "0.8.1"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8ec9d69d491936c29fa2684dcb50d4c7503a405f4e972066e344ff2a4f639195"
+checksum = "ca0b4531b1a5f57115750dc00b76d85aff31d36b9f7b78bb8935f9e018da277a"
 dependencies = [
  "ct-codecs",
  "ed25519-compact",
  "getrandom 0.4.4",
  "orion",
  "regex",
+ "serde",
  "serde_json",
  "subtle",
  "time",
@@ -2436,6 +2437,8 @@ version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
+ "foldhash",
+ "indexmap",
  "itoa",
  "memchr",
  "serde",
