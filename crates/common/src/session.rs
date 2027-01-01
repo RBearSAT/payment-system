@@ -3,30 +3,23 @@
 //!
 //! 1. Read the `__Host-session` cookie. No cookie: not signed in.
 //! 2. Ask Identity (`POST {IDENTITY_URL}/internal/sessions/validate`, with
-//!    `SESSION_CHECK_TOKEN`). A good session comes back as who it is, their role, when it
-//!    ends, and an identity token for the Broker; anything else (401) means sign in.
-//! 3. Remember a good answer for at most [`CACHE_FOR`] (10 s), and never past the
-//!    session's end. A page (GET, HEAD, OPTIONS) may use that answer, so Identity sees
-//!    at most one such check per session per component every 10 s. A change asks again
-//!    ([`SessionChecker::check_fresh`]): a sign-out, disable, demotion, or password
-//!    change is not carried out on a remembered answer, and a refusal forgets it.
+//!    `SESSION_CHECK_TOKEN`) on every request, including a page. A good session comes
+//!    back as who it is, their role, when it ends, and an identity token for the Broker;
+//!    anything else (401) means sign in. Nothing is remembered, so a sign-out, disable,
+//!    demotion, or password change is seen on the next request.
 //!
-//! Identity unreachable is neither: the component shows an error page and doesn't send
-//! the browser to sign in (fail closed, without a redirect loop). A change fails the
-//! same way and does not fall back to the remembered answer.
+//! Identity unreachable is not a session: the component shows an error page and doesn't
+//! send the browser to sign in (fail closed, without a redirect loop). Checking counts
+//! as activity. Identity records that at most once a minute, so a session still ends 20
+//! minutes after it was last used. A token already issued stays usable at the Broker
+//! until that token expires (60 seconds).
 
-use std::{
-    collections::HashMap,
-    sync::Mutex,
-    time::{Duration, Instant},
-};
+use std::time::Duration;
 
 use axum::{
     http::{HeaderMap, Method, StatusCode, header::COOKIE},
     response::{IntoResponse, Redirect, Response},
 };
-use chrono::Utc;
-use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use crate::{
@@ -38,16 +31,12 @@ use crate::{
 pub const COOKIE_NAME: &str = "__Host-session";
 /// Where to sign in.
 pub const SIGN_IN: &str = "/identity/sign-in";
-/// Longest a good answer is remembered for a page. A change does not use it.
-pub const CACHE_FOR: Duration = Duration::from_secs(10);
 
-/// Whether this request can change something. Pages (GET, HEAD, OPTIONS) may use a
-/// remembered session; anything else asks Identity again.
+/// Whether this request can change stored state. Session checks do not use it: every
+/// request asks Identity. The cross-origin and content-type checks do.
 pub fn is_write(method: &Method) -> bool {
     !matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
 }
-/// Most sessions remembered at once; past that, the expired ones are dropped first.
-const CACHE_MAX: usize = 10_000;
 
 /// The session token in a request's cookies, if any.
 pub fn cookie_token(headers: &HeaderMap) -> Option<String> {
@@ -95,21 +84,11 @@ pub enum Checked {
     Unavailable(String),
 }
 
-struct Remembered {
-    session: CheckedSession,
-    until: Instant,
-}
-
-fn cache_key(token: &str) -> [u8; 32] {
-    Sha256::digest(token.as_bytes()).into()
-}
-
-/// Checks sessions with Identity, remembering good answers briefly.
+/// Checks sessions with Identity. Every call asks again; a good answer is not remembered.
 pub struct SessionChecker {
     http: reqwest::Client,
     url: String,
     check_token: Zeroizing<String>,
-    cache: Mutex<HashMap<[u8; 32], Remembered>>,
 }
 
 impl SessionChecker {
@@ -139,75 +118,17 @@ impl SessionChecker {
             http: internal_http_client("IDENTITY_URL", https, Duration::from_secs(3))?,
             url: format!("{}/internal/sessions/validate", base.trim_end_matches('/')),
             check_token: Zeroizing::new(check_token.to_string()),
-            cache: Mutex::new(HashMap::new()),
         })
     }
 
-    /// Is the session behind `token` good? A page may use a good answer remembered for
-    /// up to [`CACHE_FOR`]. A change must call [`Self::check_fresh`] instead.
+    /// Ask Identity whether the session behind `token` is good.
     pub async fn check(&self, token: &str) -> Checked {
-        let key = cache_key(token);
-        if let Some(session) = self.remembered(&key) {
-            return Checked::Valid(session);
-        }
-        self.refresh(token, key).await
+        self.ask(token).await
     }
 
-    /// Ask Identity now, even when a good answer is remembered.
-    ///
-    /// A write uses this so a sign-out, disable, demotion, or password change is not
-    /// carried out on a remembered answer. The new answer replaces what was remembered:
-    /// a refusal forgets it, and a new role or identity token replaces the old one.
-    /// Identity unreachable is [`Checked::Unavailable`] and is not replaced by the
-    /// remembered answer. A page may still use that remembered answer until it expires.
+    /// Ask Identity now. The same as [`Self::check`]: a page is not served from memory.
     pub async fn check_fresh(&self, token: &str) -> Checked {
-        self.refresh(token, cache_key(token)).await
-    }
-
-    /// A remembered answer that is still inside its time, if any.
-    fn remembered(&self, key: &[u8; 32]) -> Option<CheckedSession> {
-        let now = Instant::now();
-        self.cache
-            .lock()
-            .unwrap()
-            .get(key)
-            .filter(|r| r.until > now)
-            .map(|r| r.session.clone())
-    }
-
-    /// Ask Identity and store the answer. A [`Checked::Valid`] is kept for at most
-    /// [`CACHE_FOR`] and never past the session's own end. [`Checked::SignIn`] forgets
-    /// it. [`Checked::Unavailable`] leaves whatever was already remembered.
-    async fn refresh(&self, token: &str, key: [u8; 32]) -> Checked {
-        let checked = self.ask(token).await;
-        let now = Instant::now();
-        let mut cache = self.cache.lock().unwrap();
-        match &checked {
-            Checked::Valid(session) => {
-                // Never past the session's own end.
-                let left = (session.expires_at - Utc::now())
-                    .to_std()
-                    .unwrap_or_default();
-                if cache.len() >= CACHE_MAX {
-                    cache.retain(|_, r| r.until > now);
-                    if cache.len() >= CACHE_MAX {
-                        cache.clear();
-                    }
-                }
-                cache.insert(
-                    key,
-                    Remembered {
-                        session: session.clone(),
-                        until: now + CACHE_FOR.min(left),
-                    },
-                );
-            }
-            Checked::SignIn => {
-                cache.remove(&key);
-            }
-            Checked::Unavailable(_) => {}
-        }
-        checked
+        self.check(token).await
     }
 
     async fn ask(&self, token: &str) -> Checked {
@@ -235,16 +156,12 @@ impl SessionChecker {
             other => Checked::Unavailable(format!("Identity answered {other}")),
         }
     }
-
-    /// Forget every remembered answer (for tests).
-    pub fn forget_all(&self) {
-        self.cache.lock().unwrap().clear();
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use axum::http::HeaderValue;
+    use chrono::Utc;
 
     use super::*;
 
@@ -371,11 +288,10 @@ mod tests {
         }
     }
 
-    /// A page may reuse a good answer. A change asks again, and a refusal or a new
-    /// role replaces what the next page sees. An ended session is not remembered.
-    /// Identity being down fails the change and leaves the page's answer in place.
+    /// Every request asks Identity. A demotion, Identity being down, and a refusal are
+    /// seen on the next request, including a page. Nothing is reused from memory.
     #[tokio::test]
-    async fn a_change_rechecks_and_a_refusal_forgets_the_session() {
+    async fn every_request_asks_identity_again() {
         use std::sync::atomic::Ordering;
 
         use crate::users::Role;
@@ -392,56 +308,37 @@ mod tests {
             "the first page asks Identity"
         );
         let again = checker.check(cookie).await;
-        assert_eq!(valid(&again), Some(("carol", Role::Admin, "tok-1")));
-        assert_eq!(hits(&fake), 1, "a page reuses the remembered answer");
+        assert_eq!(
+            valid(&again),
+            Some(("carol", Role::Admin, "tok-2")),
+            "the next page asks again and takes a new token"
+        );
+        assert_eq!(hits(&fake), 2, "a page does not reuse an answer");
 
         fake.admin.store(false, Ordering::SeqCst);
-        let still = checker.check(cookie).await;
+        let demoted = checker.check(cookie).await;
         assert_eq!(
-            valid(&still).map(|(_, role, _)| role),
-            Some(Role::Admin),
-            "a page still has the remembered role"
-        );
-        let fresh = checker.check_fresh(cookie).await;
-        assert_eq!(
-            valid(&fresh),
-            Some(("carol", Role::User, "tok-2")),
-            "a change asks again and takes the new role and token"
-        );
-        let page = checker.check(cookie).await;
-        assert_eq!(
-            valid(&page).map(|(_, role, token)| (role, token)),
-            Some((Role::User, "tok-2")),
-            "the next page sees the answer the change just stored"
+            valid(&demoted).map(|(_, role, token)| (role, token)),
+            Some((Role::User, "tok-3")),
+            "a page sees a demotion at once"
         );
 
         fake.code.store(503, Ordering::SeqCst);
         assert!(
-            matches!(checker.check_fresh(cookie).await, Checked::Unavailable(_)),
-            "a change does not fall back to the remembered answer"
+            matches!(checker.check(cookie).await, Checked::Unavailable(_)),
+            "a page is refused when Identity can't be asked"
         );
-        assert_eq!(
-            valid(&checker.check(cookie).await).map(|(_, role, _)| role),
-            Some(Role::User),
-            "a page may still use the answer from before Identity was down"
+        assert!(
+            matches!(checker.check_fresh(cookie).await, Checked::Unavailable(_)),
+            "a change is refused when Identity can't be asked"
         );
 
         fake.code.store(401, Ordering::SeqCst);
-        assert!(matches!(checker.check_fresh(cookie).await, Checked::SignIn));
+        assert!(matches!(checker.check(cookie).await, Checked::SignIn));
         assert!(
-            matches!(checker.check(cookie).await, Checked::SignIn),
-            "a refusal forgets the remembered answer"
+            matches!(checker.check_fresh(cookie).await, Checked::SignIn),
+            "a page and a change both see that the session is over"
         );
-        // The page's check above asked too, because the refusal had forgotten it.
-        let after_refusal = hits(&fake);
-
-        fake.code.store(200, Ordering::SeqCst);
-        fake.ended.store(true, Ordering::SeqCst);
-        assert!(matches!(checker.check(cookie).await, Checked::Valid(_)));
-        assert!(
-            matches!(checker.check(cookie).await, Checked::Valid(_)),
-            "an answer is not remembered past the session's own end"
-        );
-        assert_eq!(hits(&fake), after_refusal + 2);
+        assert_eq!(hits(&fake), 7, "every one of those asked Identity");
     }
 }

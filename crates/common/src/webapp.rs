@@ -343,12 +343,8 @@ pub fn client_address(request: &Request, behind_proxy: bool) -> Option<IpAddr> {
 /// Let the request through only with a good session (checked with Identity), as that
 /// person: their name and identity token go with every Broker call it makes.
 async fn require_session(State(ctx): State<AppContext>, request: Request, next: Next) -> Response {
-    // A page may use a remembered answer. A change asks Identity again, so a session
-    // that has ended is not carried out from the cache.
+    // Every request asks Identity, so a session that has ended is not served from memory.
     let checked = match session::cookie_token(request.headers()) {
-        Some(token) if session::is_write(request.method()) => {
-            ctx.sessions.check_fresh(&token).await
-        }
         Some(token) => ctx.sessions.check(&token).await,
         None => Checked::SignIn,
     };

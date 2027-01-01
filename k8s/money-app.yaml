@@ -44,7 +44,7 @@ spec:
               value: https://broker:8080
             - name: BROKER_CA
               value: /certs/ca.crt
-            # A page may use a session Identity confirmed in the last 10 s. A change asks again.
+            # Every request asks Identity. A session that has ended is not served from memory.
             - name: IDENTITY_URL
               value: https://identity:3000
             - name: SESSION_CHECK_TOKEN

@@ -385,10 +385,8 @@ pub(crate) async fn require_session(
     request: Request,
     next: Next,
 ) -> Response {
-    // A read may use a remembered answer. A change asks Identity again, so a session
-    // that has ended is not carried out from the cache.
+    // Every request asks Identity, so a session that has ended is not served from memory.
     let checked = match session::cookie_token(request.headers()) {
-        Some(token) if is_write(request.method()) => ctx.sessions().check_fresh(&token).await,
         Some(token) => ctx.sessions().check(&token).await,
         None => Checked::SignIn,
     };

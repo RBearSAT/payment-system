@@ -38,7 +38,7 @@ pub async fn record(
     detail: &str,
 ) -> Result<(), AppError> {
     // Only an active user may change anything: Identity checked that when it signed
-    // their token (at most a minute ago; a component asks again every 10 s).
+    // their token, which lasts at most a minute. A component asks Identity on every request.
     let user = actor.user()?;
     sqlx::query(
         "INSERT INTO audit_log (actor, via, action, target, detail, request_id)
