@@ -961,8 +961,8 @@ The address is the browser's as the Bank sees it (`BEHIND_PROXY=true`: the last
 `X-Forwarded-For` entry, the one Traefik added). Traefik only knows it if its Service has
 `externalTrafficPolicy: Local`: with Kubernetes' default, everyone comes from one address
 inside the cluster (`10.42.0.1` on k3s) and shares one set of limits, so anyone's wrong
-tries hold up everyone. The k3s steps below set it. The limits are kept in memory: a
-restart clears them.
+tries hold up everyone. The k3s steps below set it. The limits are kept in Identity's
+database, so a restart does not clear them. If they can't be written, the attempt is refused.
 
 **Admins** add people at `/identity/users`, choose their role (`admin` or `user`), set a
 new password, and disable or re-enable them. Nobody is deleted, so a name in the audit log

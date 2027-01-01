@@ -8,14 +8,11 @@
 //!   ([`CLIENT_WINDOW`]), whatever the names.
 //!
 //! An attempt counts as soon as it starts, and a right one is given back, so a burst sent
-//! all at once can't get past the limit before the first answers come back. Kept in
-//! memory: a restart forgets it, which only ever gives a few more tries.
+//! all at once can't get past the limit before the first answers come back. Identity
+//! keeps the counters in its database (`sign_in_name_strikes`, `sign_in_client_strikes`),
+//! so a restart does not forget them. This module only decides; it holds nothing.
 
-use std::{
-    collections::HashMap,
-    sync::Mutex,
-    time::{Duration, Instant},
-};
+use std::time::Duration;
 
 /// Wrong passwords in a row for one name, from one address, before the pause.
 pub const NAME_TRIES: u32 = 5;
@@ -25,108 +22,68 @@ pub const NAME_PAUSE: Duration = Duration::from_secs(60);
 pub const CLIENT_TRIES: u32 = 30;
 pub const CLIENT_WINDOW: Duration = Duration::from_secs(60);
 /// Entries not touched for this long are dropped once there are [`PRUNE_AT`] of them.
-const FORGET_AFTER: Duration = Duration::from_secs(15 * 60);
-const PRUNE_AT: usize = 10_000;
+pub const FORGET_AFTER: Duration = Duration::from_secs(15 * 60);
+pub const PRUNE_AT: i64 = 10_000;
+/// Strikes are not stored past this. The pause still applies.
+const COUNT_CAP: u32 = 1_000_000;
 
-#[derive(Default)]
-pub struct Throttle {
-    inner: Mutex<Inner>,
+/// Strikes so far for one name from one address.
+#[derive(Clone, Copy, Debug)]
+pub struct NameStrikes {
+    pub count: u32,
+    /// How long since the latest attempt.
+    pub last_ago: Duration,
 }
 
-#[derive(Default)]
-struct Inner {
-    names: HashMap<(String, String), Strikes>,
-    clients: HashMap<String, Strikes>,
+/// Strikes so far for one address, across every name.
+#[derive(Clone, Copy, Debug)]
+pub struct ClientStrikes {
+    pub count: u32,
+    /// How long since this window started.
+    pub since_ago: Duration,
+    /// How long since the latest attempt.
+    pub last_ago: Duration,
 }
 
-#[derive(Clone, Copy)]
-struct Strikes {
-    count: u32,
-    /// When this window started (addresses) and the latest attempt (both).
-    since: Instant,
-    last: Instant,
+/// What to store when an attempt is let through.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Counted {
+    pub name_count: u32,
+    pub client_count: u32,
+    /// The address window starts again. Otherwise its start is unchanged.
+    pub client_window_reset: bool,
 }
 
-impl Strikes {
-    fn new(now: Instant) -> Self {
-        Self {
-            count: 0,
-            since: now,
-            last: now,
-        }
+/// Let one attempt through, or say how long to wait. `name` and `client` are the counters
+/// already stored (none, if this is the first). A right sign-in later clears the name and
+/// gives the address one try back ([`credit`]).
+pub fn admit(
+    name: Option<NameStrikes>,
+    client: Option<ClientStrikes>,
+) -> Result<Counted, Duration> {
+    let (client_count, since_ago, window_reset) = match client {
+        Some(c) if c.since_ago >= CLIENT_WINDOW => (0, Duration::ZERO, true),
+        Some(c) => (c.count, c.since_ago, false),
+        None => (0, Duration::ZERO, true),
+    };
+    if client_count >= CLIENT_TRIES {
+        return Err(CLIENT_WINDOW.saturating_sub(since_ago));
     }
+    let name_count = name.map(|n| n.count).unwrap_or(0);
+    let last_ago = name.map(|n| n.last_ago).unwrap_or(NAME_PAUSE);
+    if name_count >= NAME_TRIES && last_ago < NAME_PAUSE {
+        return Err(NAME_PAUSE.saturating_sub(last_ago));
+    }
+    Ok(Counted {
+        name_count: name_count.saturating_add(1).min(COUNT_CAP),
+        client_count: client_count.saturating_add(1).min(COUNT_CAP),
+        client_window_reset: window_reset,
+    })
 }
 
-/// An attempt that has been let through; tell the throttle if it was right.
-pub struct Attempt {
-    name: String,
-    client: String,
-}
-
-impl Throttle {
-    /// Let an attempt through, or say how long to wait.
-    pub fn start(&self, name: &str, client: &str, now: Instant) -> Result<Attempt, Duration> {
-        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        inner.prune(now);
-        let key = (name.to_string(), client.to_string());
-
-        let mut by_client = inner
-            .clients
-            .get(client)
-            .copied()
-            .unwrap_or(Strikes::new(now));
-        if now.duration_since(by_client.since) >= CLIENT_WINDOW {
-            by_client = Strikes::new(now);
-        }
-        if by_client.count >= CLIENT_TRIES {
-            return Err(CLIENT_WINDOW.saturating_sub(now.duration_since(by_client.since)));
-        }
-        let mut by_name = inner.names.get(&key).copied().unwrap_or(Strikes::new(now));
-        let since_last = now.duration_since(by_name.last);
-        if by_name.count >= NAME_TRIES && since_last < NAME_PAUSE {
-            return Err(NAME_PAUSE.saturating_sub(since_last));
-        }
-
-        by_client.count += 1;
-        by_client.last = now;
-        by_name.count += 1;
-        by_name.last = now;
-        inner.clients.insert(client.to_string(), by_client);
-        inner.names.insert(key, by_name);
-        Ok(Attempt {
-            name: name.to_string(),
-            client: client.to_string(),
-        })
-    }
-
-    /// The attempt was right: clear the name's wrong tries and give the address its
-    /// attempt back. (A wrong one needs no call: it stays counted.)
-    pub fn succeeded(&self, attempt: Attempt) {
-        self.forgive(&attempt.name, &attempt.client);
-    }
-
-    /// The same as [`succeeded`](Self::succeeded), for an attempt that was let through
-    /// in an earlier request: a sign-in whose password came in one request and whose
-    /// code came in the next.
-    pub fn forgive(&self, name: &str, client: &str) {
-        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        inner.names.remove(&(name.to_string(), client.to_string()));
-        if let Some(c) = inner.clients.get_mut(client) {
-            c.count = c.count.saturating_sub(1);
-        }
-    }
-}
-
-impl Inner {
-    fn prune(&mut self, now: Instant) {
-        let fresh = |s: &Strikes| now.duration_since(s.last) < FORGET_AFTER;
-        if self.names.len() >= PRUNE_AT {
-            self.names.retain(|_, s| fresh(s));
-        }
-        if self.clients.len() >= PRUNE_AT {
-            self.clients.retain(|_, s| fresh(s));
-        }
-    }
+/// Give one address attempt back after a sign-in that went through.
+pub fn credit(client_count: u32) -> u32 {
+    client_count.saturating_sub(1)
 }
 
 #[cfg(test)]
@@ -135,81 +92,135 @@ mod tests {
 
     const SEC: Duration = Duration::from_secs(1);
 
+    struct Mem {
+        name: Option<NameStrikes>,
+        client: Option<ClientStrikes>,
+    }
+
+    impl Mem {
+        fn new() -> Self {
+            Self {
+                name: None,
+                client: None,
+            }
+        }
+
+        fn elapse(&mut self, by: Duration) {
+            if let Some(n) = &mut self.name {
+                n.last_ago += by;
+            }
+            if let Some(c) = &mut self.client {
+                c.last_ago += by;
+                c.since_ago += by;
+            }
+        }
+
+        fn admit(&mut self) -> Result<(), Duration> {
+            self.record(self.name, true)
+        }
+
+        /// One try under a name this address has not used. The address counter still applies.
+        fn admit_new_name(&mut self) -> Result<(), Duration> {
+            self.record(None, false)
+        }
+
+        fn record(&mut self, name: Option<NameStrikes>, keep_name: bool) -> Result<(), Duration> {
+            let since_ago = self.client.map(|c| c.since_ago).unwrap_or(Duration::ZERO);
+            let counted = admit(name, self.client)?;
+            if keep_name {
+                self.name = Some(NameStrikes {
+                    count: counted.name_count,
+                    last_ago: Duration::ZERO,
+                });
+            }
+            self.client = Some(ClientStrikes {
+                count: counted.client_count,
+                since_ago: if counted.client_window_reset {
+                    Duration::ZERO
+                } else {
+                    since_ago
+                },
+                last_ago: Duration::ZERO,
+            });
+            Ok(())
+        }
+
+        fn credit(&mut self) {
+            self.name = None;
+            if let Some(c) = &mut self.client {
+                c.count = credit(c.count);
+            }
+        }
+    }
+
     #[test]
     fn a_name_pauses_after_five_wrong_tries_then_allows_one_a_minute() {
-        let t = Throttle::default();
-        let now = Instant::now();
+        let mut carol = Mem::new();
         for _ in 0..NAME_TRIES {
-            assert!(t.start("carol", "10.0.0.1", now).is_ok());
+            assert!(carol.admit().is_ok());
         }
-        let wait = t.start("carol", "10.0.0.1", now).err();
-        assert_eq!(wait, Some(NAME_PAUSE), "the sixth waits a minute");
+        assert_eq!(
+            carol.admit().err(),
+            Some(NAME_PAUSE),
+            "the sixth waits a minute"
+        );
         // Another address isn't held up by these guesses, nor is another name.
-        assert!(t.start("carol", "10.0.0.2", now).is_ok());
-        assert!(t.start("dave", "10.0.0.1", now).is_ok());
+        let mut other_address = Mem::new();
+        assert!(other_address.admit().is_ok());
+        let mut dave = Mem::new();
+        assert!(dave.admit().is_ok());
         // After the pause: one more try, then another pause.
-        let later = now + NAME_PAUSE;
-        assert!(t.start("carol", "10.0.0.1", later).is_ok());
-        assert!(t.start("carol", "10.0.0.1", later + SEC).is_err());
+        carol.elapse(NAME_PAUSE);
+        assert!(carol.admit().is_ok());
+        carol.elapse(SEC);
+        assert!(carol.admit().is_err());
     }
 
     #[test]
     fn a_right_password_clears_the_wrong_tries() {
-        let t = Throttle::default();
-        let now = Instant::now();
+        let mut carol = Mem::new();
         for _ in 0..NAME_TRIES - 1 {
-            t.start("carol", "10.0.0.1", now).unwrap();
+            carol.admit().unwrap();
         }
-        t.succeeded(t.start("carol", "10.0.0.1", now).unwrap());
+        carol.admit().unwrap();
+        carol.credit();
         for _ in 0..NAME_TRIES {
-            assert!(t.start("carol", "10.0.0.1", now).is_ok());
+            assert!(carol.admit().is_ok());
         }
-    }
-
-    #[test]
-    fn forgiving_later_clears_the_name_as_succeeding_does() {
-        let t = Throttle::default();
-        let now = Instant::now();
-        for _ in 0..NAME_TRIES {
-            t.start("carol", "10.0.0.1", now).unwrap();
-        }
-        assert!(t.start("carol", "10.0.0.1", now).is_err());
-        t.forgive("carol", "10.0.0.1");
-        assert!(t.start("carol", "10.0.0.1", now).is_ok());
     }
 
     #[test]
     fn an_address_gets_thirty_wrong_tries_a_minute_across_names() {
-        let t = Throttle::default();
-        let now = Instant::now();
-        for i in 0..CLIENT_TRIES {
-            assert!(t.start(&format!("user{i}"), "10.0.0.1", now).is_ok());
+        let mut address = Mem::new();
+        for _ in 0..CLIENT_TRIES {
+            assert!(address.admit_new_name().is_ok());
         }
-        assert!(t.start("someone-else", "10.0.0.1", now).is_err());
-        assert!(t.start("someone-else", "10.0.0.2", now).is_ok());
-        assert!(
-            t.start("someone-else", "10.0.0.1", now + CLIENT_WINDOW)
-                .is_ok()
-        );
+        assert!(address.admit_new_name().is_err());
+        let mut other = Mem::new();
+        assert!(other.admit().is_ok());
+        address.elapse(CLIENT_WINDOW);
+        assert!(address.admit_new_name().is_ok());
     }
 
     #[test]
     fn right_sign_ins_dont_use_up_an_address() {
-        let t = Throttle::default();
-        let now = Instant::now();
+        let mut address = Mem::new();
         for _ in 0..CLIENT_TRIES * 3 {
-            t.succeeded(t.start("carol", "10.0.0.1", now).unwrap());
+            address.admit().unwrap();
+            address.credit();
         }
-        assert!(t.start("dave", "10.0.0.1", now).is_ok());
+        assert!(address.admit().is_ok());
     }
 
     #[test]
     fn a_burst_is_counted_before_any_answer() {
-        let t = Throttle::default();
-        let now = Instant::now();
-        let started: Vec<_> = (0..100)
-            .filter_map(|_| t.start("carol", "10.0.0.1", now).ok())
-            .collect();
-        assert_eq!(started.len(), NAME_TRIES as usize);
+        let mut carol = Mem::new();
+        let mut allowed = 0;
+        for _ in 0..100 {
+            if carol.admit().is_ok() {
+                allowed += 1;
+            }
+        }
+        assert_eq!(allowed, NAME_TRIES);
     }
 }

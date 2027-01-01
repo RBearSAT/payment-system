@@ -7,8 +7,8 @@
 //!   below, and copies the users across from the Broker's `users` table (see
 //!   [`copy_users`]). Safe to run again.
 //! - Identity itself connects as **`identity`**: it may read, add and change rows, delete
-//!   sessions and waiting sign-ins (the sweep), replace recovery codes, and only add to
-//!   the audit log. Nothing else: no schema changes, no other databases or roles, no
+//!   sessions, waiting sign-ins and sign-in limits, replace recovery codes, and only add
+//!   to the audit log. Nothing else: no schema changes, no other databases or roles, no
 //!   superuser powers.
 
 use sqlx::{
@@ -88,9 +88,11 @@ async fn set_up_role(db: &PgPool, password: &str) -> anyhow::Result<()> {
         ),
         // The sweep removes expired and stale sessions and sign-ins; a sign-in waiting
         // for its code is deleted when it's used, and old recovery codes when new ones
-        // are made. Nothing else is ever deleted.
+        // are made. A sign-in that goes through deletes that name's strikes, and old
+        // strikes are deleted once there are many. Nothing else is ever deleted.
         (
-            "GRANT DELETE ON sessions, pending_sign_ins, recovery_codes TO %I",
+            "GRANT DELETE ON sessions, pending_sign_ins, recovery_codes, \
+             sign_in_name_strikes, sign_in_client_strikes TO %I",
             &[role],
         ),
         ("REVOKE INSERT, UPDATE ON _sqlx_migrations FROM %I", &[role]),
@@ -113,7 +115,7 @@ async fn set_up_role(db: &PgPool, password: &str) -> anyhow::Result<()> {
     tx.commit().await?;
     tracing::info!(
         "role {RUNTIME_ROLE} {}: it may read, add and change rows, and delete sessions, \
-         sign-ins and recovery codes",
+         sign-ins, recovery codes and sign-in limits",
         if exists { "updated" } else { "created" }
     );
     Ok(())
