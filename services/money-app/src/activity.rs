@@ -48,7 +48,7 @@ pub struct ActivityRow {
     /// When, in UTC: "2026-11-29 14:03:12".
     pub at: String,
     pub actor: String,
-    /// Which part of the Bank: "web apps" or "settlement".
+    /// Which part of the Bank: "instruction", "account", "external-account", "money" or "settlement".
     pub via: String,
     /// "instruction.create".
     pub action: String,

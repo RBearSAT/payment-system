@@ -1,4 +1,5 @@
-//! A shared token a service checks its callers by (`APP_TOKEN`, `SETTLEMENT_TOKEN`,
+//! A shared token a service checks its callers by (`INSTRUCTION_TOKEN`, `ACCOUNT_TOKEN`,
+//! `EXTERNAL_ACCOUNT_TOKEN`, `MONEY_TOKEN`, `SETTLEMENT_TOKEN`,
 //! `SESSION_CHECK_TOKEN`, `CORRESPONDENT_TOKEN`), with room for a change of token.
 //!
 //! While a token is being replaced, the service checking it also accepts the one it

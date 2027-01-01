@@ -119,7 +119,7 @@ pub struct AuditEntry {
     pub at: chrono::DateTime<chrono::Utc>,
     /// The person signed in to the web app.
     pub actor: String,
-    /// "web apps" or "settlement".
+    /// "instruction", "account", "external-account", "money" or "settlement".
     pub via: String,
     /// e.g. "instruction.create".
     pub action: String,
@@ -169,7 +169,7 @@ struct ErrorBody {
 pub struct BrokerClient {
     http: reqwest::Client,
     base_url: String,
-    /// `APP_TOKEN`, sent as `Authorization: Bearer …`. Without it only `/status` answers.
+    /// This app's Broker token, sent as `Authorization: Bearer …`.
     token: Option<Arc<Zeroizing<String>>>,
 }
 

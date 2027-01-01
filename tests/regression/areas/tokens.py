@@ -12,28 +12,33 @@ def token_overlap_tests():
     new_app, new_settle = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
     corr = lambda t: {"authorization": f"Bearer {t}"}
 
-    # The Broker: APP_TOKEN and SETTLEMENT_TOKEN.
-    relaunch("broker", APP_TOKEN=new_app, APP_TOKEN_OLD=H.APP_TOKEN)
-    check("the Broker starts with a new APP_TOKEN and the old one as APP_TOKEN_OLD", wait_up(P["broker"]))
-    check("... and says the old one is still accepted", "APP_TOKEN_OLD" in wait_log("broker", "APP_TOKEN_OLD"))
-    for name, t in (("the old token (the web apps, not yet changed)", H.APP_TOKEN), ("the new one", new_app)):
-        s, _, _, _ = broker("GET", "/v1/bank-accounts?limit=1", token=t)
+    # The Broker: one token per app. Rotate the instruction apps' token; the others stay.
+    relaunch("broker", INSTRUCTION_TOKEN=new_app, INSTRUCTION_TOKEN_OLD=H.INSTRUCTION_TOKEN)
+    check("the Broker starts with a new INSTRUCTION_TOKEN and the old one as INSTRUCTION_TOKEN_OLD",
+          wait_up(P["broker"]))
+    check("... and says the old one is still accepted",
+          "INSTRUCTION_TOKEN_OLD" in wait_log("broker", "INSTRUCTION_TOKEN_OLD"))
+    for name, t in (("the old token (the instruction apps, not yet changed)", H.INSTRUCTION_TOKEN),
+                    ("the new one", new_app)):
+        s, _, _, _ = broker("GET", "/v1/transactions?limit=1", token=t)
         check(f"... {name} is accepted", s == 200, str(s))
     s, js, _, _ = req(P["instructions"], "GET", "/api/transfers")
     check("... so a web app still on the old token works throughout", s == 200, str(s))
-    s, _, _, _ = broker("GET", "/v1/bank-accounts?limit=1", token=secrets.token_urlsafe(32))
+    s, _, _, _ = broker("GET", "/v1/transactions?limit=1", token=secrets.token_urlsafe(32))
     check("... and any other token isn't (401)", s == 401, str(s))
-    s, _, _, _ = broker("GET", "/settlement", token=H.APP_TOKEN)
-    check("... and the old web apps' token is still only theirs (no /settlement: 403)", s == 403, str(s))
+    s, _, _, _ = broker("POST", "/v1/payments", token=H.ACCOUNT_TOKEN)
+    check("... and another app's token can't create a payment (403)", s == 403, str(s))
+    s, _, _, _ = broker("GET", "/settlement", token=H.INSTRUCTION_TOKEN)
+    check("... and the old instruction token is still only theirs (no /settlement: 403)", s == 403, str(s))
 
-    relaunch("broker", APP_TOKEN=new_app, APP_TOKEN_OLD=H.TOKEN)
-    check("a Broker whose APP_TOKEN_OLD is the Settlement app's token doesn't start",
+    relaunch("broker", INSTRUCTION_TOKEN=new_app, INSTRUCTION_TOKEN_OLD=H.TOKEN)
+    check("a Broker whose INSTRUCTION_TOKEN_OLD is the Settlement app's token doesn't start",
           stopped("broker") and "must be different" in log_of("broker"))
-    relaunch("broker", APP_TOKEN=H.APP_TOKEN, APP_TOKEN_OLD=H.APP_TOKEN)
-    check("... nor one whose APP_TOKEN_OLD is its APP_TOKEN",
-          stopped("broker") and "APP_TOKEN_OLD is the same as APP_TOKEN" in log_of("broker"))
+    relaunch("broker", INSTRUCTION_TOKEN=H.INSTRUCTION_TOKEN, INSTRUCTION_TOKEN_OLD=H.INSTRUCTION_TOKEN)
+    check("... nor one whose INSTRUCTION_TOKEN_OLD is its INSTRUCTION_TOKEN",
+          stopped("broker") and "INSTRUCTION_TOKEN_OLD is the same as INSTRUCTION_TOKEN" in log_of("broker"))
 
-    relaunch("broker", APP_TOKEN_OLD=None, SETTLEMENT_TOKEN=new_settle, SETTLEMENT_TOKEN_OLD=H.TOKEN)
+    relaunch("broker", INSTRUCTION_TOKEN_OLD=None, SETTLEMENT_TOKEN=new_settle, SETTLEMENT_TOKEN_OLD=H.TOKEN)
     check("the Broker starts with a new SETTLEMENT_TOKEN and SETTLEMENT_TOKEN_OLD", wait_up(P["broker"]))
     for name, t in (("old", H.TOKEN), ("new", new_settle)):
         s, _, _, _ = broker("GET", "/settlement", token=t, user=None)
@@ -42,16 +47,17 @@ def token_overlap_tests():
     check("... and the Settlement app, still on the old one, works", s == 200, str(s))
 
     # Once every caller has the new one, *_OLD goes: the old token is refused.
-    relaunch("broker", APP_TOKEN=new_app, SETTLEMENT_TOKEN=new_settle, SETTLEMENT_TOKEN_OLD=None)
+    relaunch("broker", INSTRUCTION_TOKEN=new_app, INSTRUCTION_TOKEN_OLD=None,
+             SETTLEMENT_TOKEN=new_settle, SETTLEMENT_TOKEN_OLD=None)
     check("the Broker starts with only the new tokens", wait_up(P["broker"]))
-    s, _, _, _ = broker("GET", "/v1/bank-accounts?limit=1", token=H.APP_TOKEN)
-    check("... and the old APP_TOKEN is refused (401)", s == 401, str(s))
+    s, _, _, _ = broker("GET", "/v1/transactions?limit=1", token=H.INSTRUCTION_TOKEN)
+    check("... and the old INSTRUCTION_TOKEN is refused (401)", s == 401, str(s))
     s, _, _, _ = broker("GET", "/settlement", token=H.TOKEN, user=None)
     check("... and so is the old SETTLEMENT_TOKEN", s == 401, str(s))
-    s, _, _, _ = broker("GET", "/v1/bank-accounts?limit=1", token=new_app)
+    s, _, _, _ = broker("GET", "/v1/transactions?limit=1", token=new_app)
     check("... the new one works", s == 200, str(s))
-    relaunch("broker", APP_TOKEN=H.APP_TOKEN, SETTLEMENT_TOKEN=H.TOKEN)
-    check("(the Broker back on the tokens the web apps have)", wait_up(P["broker"]))
+    relaunch("broker", INSTRUCTION_TOKEN=H.INSTRUCTION_TOKEN, SETTLEMENT_TOKEN=H.TOKEN)
+    check("(the Broker back on the tokens the apps have)", wait_up(P["broker"]))
 
     # Identity: SESSION_CHECK_TOKEN, sent by the Bank and every component.
     old_check, new_check = H.IKEYS["SESSION_CHECK_TOKEN"], secrets.token_urlsafe(32)

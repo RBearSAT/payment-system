@@ -20,7 +20,7 @@ static APP: AppInfo = AppInfo {
         href: "",
         admin_only: false,
     }],
-    broker_token: "APP_TOKEN",
+    broker_token: "EXTERNAL_ACCOUNT_TOKEN",
     admins_only: false,
 };
 

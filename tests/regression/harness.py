@@ -196,7 +196,10 @@ TOKEN = None      # SETTLEMENT_TOKEN
 # The main Settlement app finishes batches claimed this long; tests backdate the ones
 # they leave claimed past it, so nothing else a test claims is touched.
 RECOVER_MINUTES = 600
-APP_TOKEN = None  # the web apps' token
+INSTRUCTION_TOKEN = None
+ACCOUNT_TOKEN = None
+EXTERNAL_ACCOUNT_TOKEN = None
+MONEY_TOKEN = None
 CORRESPONDENT_TOKEN = ""  # the Broker's and Settlement's, for the mock: from keygen in boot()
 SEAL_PRIVATE_KEY = ""  # the Settlement app's, to open sealed outbox files: from keygen in boot()
 RECEIVED = ""  # where the mock correspondent keeps a copy of each file it takes
@@ -243,13 +246,46 @@ def books_due(iid):
         time.sleep(0.1)
 
 
+def app_token_for(method, path):
+    """The component token a direct Broker call uses when the test doesn't name one.
+    Settlement-only paths still get the instruction token, so they are 403 unless the
+    test passes `auth=True`."""
+    bare = path.split("?", 1)[0]
+    if bare == "/summary" or bare.startswith("/v1/bank-accounts") or bare.startswith("/v1/deposit-"):
+        return ACCOUNT_TOKEN
+    if bare.startswith("/v1/notices"):
+        return ACCOUNT_TOKEN
+    if bare == "/audit" or bare.startswith("/v1/ledger/"):
+        return MONEY_TOKEN
+    if bare.startswith("/v1/external-accounts"):
+        return EXTERNAL_ACCOUNT_TOKEN
+    return INSTRUCTION_TOKEN
+
+
+def broker_token_env():
+    """The four component tokens, for launching a Broker."""
+    return dict(INSTRUCTION_TOKEN=INSTRUCTION_TOKEN, ACCOUNT_TOKEN=ACCOUNT_TOKEN,
+                EXTERNAL_ACCOUNT_TOKEN=EXTERNAL_ACCOUNT_TOKEN, MONEY_TOKEN=MONEY_TOKEN)
+
+
+def component_env(app):
+    """The one Broker token `app` is launched with."""
+    if app == "accounts":
+        return dict(ACCOUNT_TOKEN=ACCOUNT_TOKEN)
+    if app == "external":
+        return dict(EXTERNAL_ACCOUNT_TOKEN=EXTERNAL_ACCOUNT_TOKEN)
+    if app in ("money", "tlshub"):
+        return dict(MONEY_TOKEN=MONEY_TOKEN)
+    return dict(INSTRUCTION_TOKEN=INSTRUCTION_TOKEN)
+
+
 def broker(method, path, body=None, raw=None, auth=False, token=None, anon=False, user=...,
            headers=None, port=None):
-    """A Broker call with the web apps' token; `auth` = the Settlement token instead,
-    `token` = that exact token, `anon` = none. `user` is the person it's made for (their
-    identity token from Identity, as a component sends it), None for no one: by default
-    regress-bot (a user), or with `auth` alice, an admin (only admins settle). `port`
-    picks another Broker (the legacy one)."""
+    """A Broker call with the component token that path allows; `auth` = the Settlement
+    token instead, `token` = that exact token, `anon` = none. `user` is the person it's
+    made for (their identity token from Identity, as a component sends it), None for no
+    one: by default regress-bot (a user), or with `auth` alice, an admin (only admins
+    settle). `port` picks another Broker (the legacy one)."""
     if user is ...:
         user = "alice" if auth else "regress-bot"
     h = dict(headers or {})
@@ -261,7 +297,7 @@ def broker(method, path, body=None, raw=None, auth=False, token=None, anon=False
         elif h["idempotency-key"] is None:
             del h["idempotency-key"]
     if not anon:
-        h["authorization"] = f"Bearer {token or (TOKEN if auth else APP_TOKEN)}"
+        h["authorization"] = f"Bearer {token or (TOKEN if auth else app_token_for(method, path))}"
     if user is not None:
         t = identity_token(user)
         if t:
@@ -288,7 +324,7 @@ def broker(method, path, body=None, raw=None, auth=False, token=None, anon=False
             what, body = "charges", {"amount_minor": min(a["details"]["credit_limit_minor"], FUND_MINOR),
                                      "merchant": "regression funding"}
         f = req(port or P["broker"], "POST", f"/v1/bank-accounts/{a['id']}/{what}", body=body,
-                headers={"authorization": f"Bearer {APP_TOKEN}",
+                headers={"authorization": f"Bearer {ACCOUNT_TOKEN}",
                          "x-identity-token": identity_token("alice")})
         assert f[0] == 200, f"funding {a['account_ref']}: {f[0]} {f[2]}"
     return out
@@ -639,7 +675,8 @@ HUB_COMPONENTS = {"INSTRUCTIONS": "instructions", "DISBURSEMENTS": "disbursement
 
 
 def boot():
-    global TOKEN, APP_TOKEN, WEB_AUTH, BOB_AUTH, BOB_PW, DB_URL, BROKER_DB_PASSWORD
+    global TOKEN, INSTRUCTION_TOKEN, ACCOUNT_TOKEN, EXTERNAL_ACCOUNT_TOKEN, MONEY_TOKEN
+    global WEB_AUTH, BOB_AUTH, BOB_PW, DB_URL, BROKER_DB_PASSWORD
     global IKEYS, SESSION, CORRESPONDENT_TOKEN, SEAL_PRIVATE_KEY, RECEIVED, MOCK_STATE
     keys, other = keygen(), keygen()
     # Every Broker and Settlement app shares it (bindings: see services/broker/src/bindings.rs).
@@ -661,8 +698,15 @@ def boot():
     RECEIVED = os.path.join(WORK, "received")
     MOCK_STATE = os.path.join(WORK, "mock-state")
     os.makedirs(MOCK_STATE, exist_ok=True)
-    APP_TOKEN = keys["APP_TOKEN"]
-    check("keygen no longer issues the old Users app's token", "ADMIN_TOKEN" not in keys, str(sorted(keys)))
+    INSTRUCTION_TOKEN = keys["INSTRUCTION_TOKEN"]
+    ACCOUNT_TOKEN = keys["ACCOUNT_TOKEN"]
+    EXTERNAL_ACCOUNT_TOKEN = keys["EXTERNAL_ACCOUNT_TOKEN"]
+    MONEY_TOKEN = keys["MONEY_TOKEN"]
+    app_tokens = [INSTRUCTION_TOKEN, ACCOUNT_TOKEN, EXTERNAL_ACCOUNT_TOKEN, MONEY_TOKEN, TOKEN]
+    check("keygen issues a distinct token per app, and no shared APP_TOKEN",
+          "APP_TOKEN" not in keys and "ADMIN_TOKEN" not in keys
+          and len(app_tokens) == len(set(app_tokens)) and all(len(t) >= 32 for t in app_tokens),
+          str(sorted(keys)))
     # People are Identity's: the Broker's old users table is kept, renamed, for Identity to
     # copy from (an older Broker's users, like this one), and the Broker keeps none.
     check("the Broker's users table is retired (renamed, not dropped)",
@@ -705,7 +749,7 @@ def boot():
     launch("broker", "broker", dict(DATABASE_URL=DB_URL, PORT=str(P["broker"]), **tls,
                                     SEAL_PUBLIC_KEY=keys["SEAL_PUBLIC_KEY"],
                                     FINGERPRINT_KEY=keys["FINGERPRINT_KEY"], SETTLEMENT_TOKEN=TOKEN,
-                                    APP_TOKEN=APP_TOKEN,
+                                    **broker_token_env(),
                                     IDENTITY_PUBLIC_KEY=IKEYS["IDENTITY_PUBLIC_KEY"],
                                     CORRESPONDENT_URL=f"https://127.0.0.1:{P['correspondent']}",
                                     CORRESPONDENT_TOKEN=CORRESPONDENT_TOKEN, BOOK_POST_SECONDS="1", **ca))
@@ -744,24 +788,24 @@ def boot():
                                               OUTBOX_DIR=os.path.join(WORK, "outbox-wrong"),
                                               RECOVER_STALE_MINUTES="0", **web, **ca))
     for app, exe in WEB_APPS.items():
-        launch(app, exe, dict(BROKER_URL=burl, PORT=str(P[app]), APP_TOKEN=APP_TOKEN, **web, **ca))
+        launch(app, exe, dict(BROKER_URL=burl, PORT=str(P[app]), **component_env(app), **web, **ca))
     launch("money", "money-app", dict(
-        BROKER_URL=burl, PORT=str(P["money"]), APP_TOKEN=APP_TOKEN, **web, **ca,
+        BROKER_URL=burl, PORT=str(P["money"]), **component_env("money"), **web, **ca,
         **{f"{c}_INTERNAL_URL": f"http://127.0.0.1:{P[app]}" for c, app in HUB_COMPONENTS.items()}))
     # A component whose Identity can't be reached: it must refuse, not let anyone in.
-    launch("noident", "instruction-app", dict(BROKER_URL=burl, PORT=str(P["noident"]), APP_TOKEN=APP_TOKEN, **ca,
+    launch("noident", "instruction-app", dict(BROKER_URL=burl, PORT=str(P["noident"]), **component_env("noident"), **ca,
                                           IDENTITY_URL="http://127.0.0.1:9",
                                           SESSION_CHECK_TOKEN=IKEYS["SESSION_CHECK_TOKEN"]))
-    launch("othercak", "instruction-app", dict(BROKER_URL=burl, PORT=str(P["othercak"]), APP_TOKEN=APP_TOKEN,
+    launch("othercak", "instruction-app", dict(BROKER_URL=burl, PORT=str(P["othercak"]), **component_env("othercak"),
                                            BROKER_CA=os.path.join(WORK, "other-certs", "ca.crt"), **web))
     # As in Kubernetes: an app serving HTTPS with its own certificate, and a Money hub that
     # checks it over HTTPS (all four cards point at it).
-    launch("tlsapp", "instruction-app", dict(BROKER_URL=burl, PORT=str(P["tlsapp"]), APP_TOKEN=APP_TOKEN, **web, **ca,
+    launch("tlsapp", "instruction-app", dict(BROKER_URL=burl, PORT=str(P["tlsapp"]), **component_env("tlsapp"), **web, **ca,
                                          TLS_CERT=os.path.join(CERTS, "instruction-app.crt"),
                                          TLS_KEY=os.path.join(CERTS, "instruction-app.key")))
     tls_app = f"https://127.0.0.1:{P['tlsapp']}"
     launch("tlshub", "money-app", dict(
-        BROKER_URL=burl, PORT=str(P["tlshub"]), APP_TOKEN=APP_TOKEN, **web, **ca,
+        BROKER_URL=burl, PORT=str(P["tlshub"]), **component_env("tlshub"), **web, **ca,
         **{f"{c}_INTERNAL_URL": tls_app for c in HUB_COMPONENTS}))
     # The Bank in front of them all.
     functions = os.path.join(WORK, "functions.toml")

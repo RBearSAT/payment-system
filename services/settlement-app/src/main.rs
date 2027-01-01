@@ -511,11 +511,18 @@ fn print_keys() {
          SEAL_PUBLIC_KEY={}\n\
          FINGERPRINT_KEY={}\n\
          SETTLEMENT_TOKEN={}\n\
-         APP_TOKEN={}\n\
+         INSTRUCTION_TOKEN={}\n\
+         ACCOUNT_TOKEN={}\n\
+         EXTERNAL_ACCOUNT_TOKEN={}\n\
+         MONEY_TOKEN={}\n\
          BINDING_KEY={}\n\
          \n\
-         # The components: Payments, Transfers, Accounts, Money and the rest (k8s/web-keys.env)\n\
-         APP_TOKEN={}\n\
+         # The web apps (k8s/web-keys.env). Each app is given only its own token:\n\
+         # instruction-app, account-app, external-account-app, money-app.\n\
+         INSTRUCTION_TOKEN={}\n\
+         ACCOUNT_TOKEN={}\n\
+         EXTERNAL_ACCOUNT_TOKEN={}\n\
+         MONEY_TOKEN={}\n\
          \n\
          # Settlement app (k8s/settlement-keys.env)\n\
          SEAL_PRIVATE_KEY={}\n\
@@ -533,9 +540,15 @@ fn print_keys() {
         k.seal_public_key,
         k.fingerprint_key.as_str(),
         k.settlement_token.as_str(),
-        k.app_token.as_str(),
+        k.instruction_token.as_str(),
+        k.account_token.as_str(),
+        k.external_account_token.as_str(),
+        k.money_token.as_str(),
         k.binding_key.as_str(),
-        k.app_token.as_str(),
+        k.instruction_token.as_str(),
+        k.account_token.as_str(),
+        k.external_account_token.as_str(),
+        k.money_token.as_str(),
         k.seal_private_key.as_str(),
         k.settlement_token.as_str(),
         k.binding_key.as_str(),

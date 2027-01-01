@@ -6,7 +6,7 @@ export type ActivityRow = { id: string,
  */
 at: string, actor: string, 
 /**
- * Which part of the Bank: "web apps" or "settlement".
+ * Which part of the Bank: "instruction", "account", "external-account", "money" or "settlement".
  */
 via: string, 
 /**

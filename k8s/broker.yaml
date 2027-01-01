@@ -113,7 +113,7 @@ spec:
             - name: RUST_LOG
               value: info
             # Seals account numbers (public key only), spots duplicates, and tells callers
-            # apart: the web apps (APP_TOKEN) from the Settlement app (SETTLEMENT_TOKEN).
+            # apart: one token per web app, and SETTLEMENT_TOKEN for the Settlement app.
             - name: SEAL_PUBLIC_KEY
               valueFrom: { secretKeyRef: { name: broker-keys, key: SEAL_PUBLIC_KEY } }
             - name: FINGERPRINT_KEY
@@ -133,13 +133,25 @@ spec:
               valueFrom: { secretKeyRef: { name: broker-keys, key: BINDING_KEY_OLD, optional: true } }
             - name: SETTLEMENT_TOKEN
               valueFrom: { secretKeyRef: { name: broker-keys, key: SETTLEMENT_TOKEN } }
-            - name: APP_TOKEN
-              valueFrom: { secretKeyRef: { name: broker-keys, key: APP_TOKEN } }
+            - name: INSTRUCTION_TOKEN
+              valueFrom: { secretKeyRef: { name: broker-keys, key: INSTRUCTION_TOKEN } }
+            - name: ACCOUNT_TOKEN
+              valueFrom: { secretKeyRef: { name: broker-keys, key: ACCOUNT_TOKEN } }
+            - name: EXTERNAL_ACCOUNT_TOKEN
+              valueFrom: { secretKeyRef: { name: broker-keys, key: EXTERNAL_ACCOUNT_TOKEN } }
+            - name: MONEY_TOKEN
+              valueFrom: { secretKeyRef: { name: broker-keys, key: MONEY_TOKEN } }
             # Only while a token is changed (README: Rotating tokens).
             - name: SETTLEMENT_TOKEN_OLD
               valueFrom: { secretKeyRef: { name: broker-keys, key: SETTLEMENT_TOKEN_OLD, optional: true } }
-            - name: APP_TOKEN_OLD
-              valueFrom: { secretKeyRef: { name: broker-keys, key: APP_TOKEN_OLD, optional: true } }
+            - name: INSTRUCTION_TOKEN_OLD
+              valueFrom: { secretKeyRef: { name: broker-keys, key: INSTRUCTION_TOKEN_OLD, optional: true } }
+            - name: ACCOUNT_TOKEN_OLD
+              valueFrom: { secretKeyRef: { name: broker-keys, key: ACCOUNT_TOKEN_OLD, optional: true } }
+            - name: EXTERNAL_ACCOUNT_TOKEN_OLD
+              valueFrom: { secretKeyRef: { name: broker-keys, key: EXTERNAL_ACCOUNT_TOKEN_OLD, optional: true } }
+            - name: MONEY_TOKEN_OLD
+              valueFrom: { secretKeyRef: { name: broker-keys, key: MONEY_TOKEN_OLD, optional: true } }
             # Checks the identity tokens the components send for whoever is signed in.
             - name: IDENTITY_PUBLIC_KEY
               valueFrom: { secretKeyRef: { name: identity-keys, key: IDENTITY_PUBLIC_KEY } }

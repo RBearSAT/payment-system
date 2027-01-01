@@ -30,7 +30,7 @@ static APP: AppInfo = AppInfo {
             admin_only: true,
         },
     ],
-    broker_token: "APP_TOKEN",
+    broker_token: "MONEY_TOKEN",
     admins_only: true,
 };
 

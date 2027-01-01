@@ -368,13 +368,22 @@ def malformed_tests(R):
     for path in sorted(p for p in broker_id_routes() if p.startswith("/v1/")):
         for bad in ("x" + marker, marker * 2):
             url = path.replace("{id}", bad).replace("{month}", eastern_today().strftime("%Y-%m"))
-            answers = [(m, *broker(m, url, {} if m != "GET" else None, user="alice")[:3])
+            # Settlement-only paths (a bank result) need its token to reach the handler.
+            # Any other path uses the app that owns it. A method that app may not use is
+            # 403 from the allow-list, and a method the router doesn't have is 405: both
+            # are our refusal, before a handler. What does reach a handler must be a 400
+            # in our words, and a 403 must not echo the bad id.
+            settlement = path.startswith("/settlement") or "/result" in path
+            answers = [(m, *broker(m, url, {} if m != "GET" else None, user="alice",
+                                   auth=settlement)[:3])
                        for m in ("GET", "POST", "PUT", "PATCH")]
-            answers = [a for a in answers if a[1] != 405]
-            leaks = [a for a in answers if a[1] != 400 or not (a[2] or {}).get("error")
+            reached = [a for a in answers if a[1] not in (403, 405)]
+            leaks = [a for a in reached if a[1] != 400 or not (a[2] or {}).get("error")
                      or any(w in a[3] for w in FRAMEWORK_WORDS + (marker,))]
+            echoed = [a for a in answers if a[1] == 403 and marker in a[3]]
             check(f"the Broker, {path} with {'a long number' if bad.isdigit() else 'text'} for an ID: "
-                  "refused in our words", answers and not leaks, str(leaks or answers)[:300])
+                  "refused in our words", reached and not leaks and not echoed,
+                  str(leaks or echoed or answers)[:300])
 
 
 def tampering_tests(R):
