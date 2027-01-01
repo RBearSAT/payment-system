@@ -9,7 +9,7 @@
 //! | `db.crt`, `db.key`       | Postgres                                                      |
 //! | `web.crt`, `web.key`     | the Kubernetes Ingress (bank.localhost, the old app hosts, and bank.home.arpa for a cluster on your home network) |
 //! | `correspondent-mock.crt`, `.key` | the MOCK correspondent bank's HTTPS; the Broker and the Settlement app connect to it |
-//! | `<app>.crt`, `<app>.key` | each web app's own HTTPS in Kubernetes (`instruction-app`, `external-account-app`, `account-app`, `money-app`, `settlement-app`, `identity`, `bank`, and `frontend`, the React frontend's nginx); the Bank, Traefik (to the Bank and the frontend) and the Money hub connect to them |
+//! | `<app>.crt`, `<app>.key` | each web app's own HTTPS in Kubernetes and Compose (`instruction-app`, `external-account-app`, `account-app`, `money-app`, `settlement-app`, `identity`, `bank`, and `frontend`, the React frontend's nginx); the Bank, Traefik (to the Bank and the frontend) and the Money hub connect to them |
 //!
 //! The CA lasts ten years and its key is kept, so `certgen renew <dir> [name ...]` issues
 //! the named certificates again (every one, if none is named) from the same CA: a new

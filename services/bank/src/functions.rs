@@ -498,6 +498,7 @@ old_prefixes = ["/money/payments"]
                 .map(|f| f.name.as_str())
                 .collect();
             assert_eq!(setters, ["Identity"]);
+            assert!(f.https(), "the shipped function lists are https");
             assert!(f.drawn_by_web("/"));
             assert!(f.drawn_by_web("/web-check"));
             assert!(f.drawn_by_web("/money/activity"));
