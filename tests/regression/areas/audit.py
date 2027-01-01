@@ -218,3 +218,13 @@ def sign_in_limit_tests():
           s == 429 and "Too many sign-in attempts" in page, str(s))
     ilog = open(os.path.join(H.WORK, "identity.log"), encoding="utf-8", errors="replace").read()
     check("... Identity saw the Bank's address for them, not the made-up ones", "198.51.100" not in ilog)
+    check("the counters are in Identity's database, and logged so a crash keeps them",
+          ipsql("SELECT string_agg(relpersistence, '' ORDER BY relname) FROM pg_class "
+                "WHERE relname IN ('sign_in_name_strikes', 'sign_in_client_strikes')") == "pp")
+    relaunch("identity")
+    check("Identity is back after a restart", wait_up(P["identity"]))
+    s, _, page, _ = req(P["bank"], "POST", "/identity/sign-in", anon=True,
+                        form={"name": "henry", "password": "not henry's password 7"},
+                        headers={"x-forwarded-for": "198.51.100.99"})
+    check("... and the restart left the limit in place (429)",
+          s == 429 and "Too many sign-in attempts" in page, str(s))

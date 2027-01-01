@@ -69,3 +69,26 @@ def database_tests(keys):
     out = broker_migrate("short/pass")
     check("`broker migrate` refuses an unsafe password",
           out.returncode != 0 and "BROKER_DB_PASSWORD" in out.stdout + out.stderr, (out.stdout + out.stderr)[-200:])
+
+    refused = subprocess.run(["docker", "exec", DB_CONTAINER, "psql", "-w", "-U", "payments", "-d", "postgres",
+                              "-tAc", "SELECT 1"], capture_output=True, text=True, encoding="utf-8")
+    check("a local connection without a password is refused", refused.returncode != 0, refused.stderr[-160:])
+    health = subprocess.run(["docker", "exec", "-e", f"PGPASSWORD={HEALTH_PASSWORD}", DB_CONTAINER, "psql",
+                             "-U", "healthcheck", "-d", "postgres", "--no-password", "-tAc", "SELECT 1"],
+                            capture_output=True, text=True, encoding="utf-8")
+    check("the health check can ask whether Postgres is up",
+          health.returncode == 0 and health.stdout.strip() == "1", (health.stdout + health.stderr)[-160:])
+    row = psql("SELECT rolsuper OR rolcreaterole OR rolcreatedb OR rolreplication OR rolbypassrls "
+               "OR rolconnlimit <> 5 FROM pg_roles WHERE rolname = 'healthcheck'")
+    check("the health check is not an admin, and only a few connections", row == "f", row)
+    pay = subprocess.run(["docker", "exec", "-e", f"PGPASSWORD={HEALTH_PASSWORD}", DB_CONTAINER, "psql",
+                          "-U", "healthcheck", "-d", "payments", "--no-password", "-tAc",
+                          "SELECT count(*) FROM payment_instructions"],
+                         capture_output=True, text=True, encoding="utf-8")
+    check("the health check can't read payments",
+          pay.returncode != 0 and "permission denied" in pay.stderr, pay.stderr[-160:])
+    health_id = subprocess.run(["docker", "exec", "-e", f"PGPASSWORD={HEALTH_PASSWORD}", DB_CONTAINER, "psql",
+                                "-U", "healthcheck", "-d", "identity", "--no-password", "-tAc", "SELECT 1"],
+                               capture_output=True, text=True, encoding="utf-8")
+    check("the health check can't open Identity's database",
+          health_id.returncode != 0 and "permission denied" in health_id.stderr, health_id.stderr[-160:])

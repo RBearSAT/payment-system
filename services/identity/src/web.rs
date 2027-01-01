@@ -32,13 +32,10 @@ use axum::{
 use chrono::{DateTime, Utc};
 use common::{
     session::cookie_token,
-    throttle::Throttle,
     users::{MAX_PASSWORD_LEN, Role, valid_name},
     webapp::{client_address, is_cross_origin},
 };
 use serde::Deserialize;
-use std::sync::LazyLock;
-use std::time::Instant;
 use zeroize::Zeroizing;
 
 use crate::{
@@ -56,8 +53,6 @@ const ELSEWHERE: &str = "/";
 const SIGN_IN: &str = "/identity/sign-in";
 const SIGN_IN_CODE: &str = "/identity/sign-in/code";
 const SETUP: &str = "/identity/setup";
-
-static THROTTLE: LazyLock<Throttle> = LazyLock::new(Throttle::default);
 
 pub fn routes(state: AppState) -> Router<AppState> {
     Router::new()
@@ -363,15 +358,20 @@ async fn sign_in(
     let name_ok = valid_name(&form.name);
     let shown = if name_ok { form.name.as_str() } else { "" };
     // Counted now, and given back only when the whole sign-in (code too) goes through.
-    if let Err(wait) = THROTTLE.start(&form.name, &client, Instant::now()) {
-        tracing::warn!(user = %shown, client, "sign-in refused: too many attempts");
-        let notice = Notice::error(format!(
-            "Too many sign-in attempts: try again in {} seconds.",
-            wait.as_secs().max(1)
-        ));
-        let page = sign_in_html(&back_to, shown, Some(notice));
-        return Ok((StatusCode::TOO_MANY_REQUESTS, page).into_response());
-    }
+    // If the counters can't be kept, the attempt is refused before the password is checked.
+    let attempt = match crate::limits::start(&s.db, &form.name, &client).await {
+        Ok(attempt) => attempt,
+        Err(crate::limits::Block::Wait(wait)) => {
+            tracing::warn!(user = %shown, client, "sign-in refused: too many attempts");
+            let notice = Notice::error(format!(
+                "Too many sign-in attempts: try again in {} seconds.",
+                wait.as_secs().max(1)
+            ));
+            let page = sign_in_html(&back_to, shown, Some(notice));
+            return Ok((StatusCode::TOO_MANY_REQUESTS, page).into_response());
+        }
+        Err(crate::limits::Block::Unavailable) => return Err(PageError::Unavailable),
+    };
     let (user_id, password_ok, as_of) = if name_ok && password.chars().count() <= MAX_PASSWORD_LEN {
         let found = users::for_sign_in(&s.db, &form.name).await?;
         let (hash, user) = match found {
@@ -406,7 +406,7 @@ async fn sign_in(
     if let (Some(user_id), true) = (user_id, password_ok)
         && users::is_test_account(&s.db, user_id).await?
     {
-        THROTTLE.forgive(shown, &client);
+        crate::limits::clear(&s.db, attempt).await;
         if let Some(old) = cookie_token(&headers) {
             sessions::end(&s.db, &old).await?;
         }
@@ -610,7 +610,7 @@ async fn sign_in_code(
         },
         Factor::Setup(setup_hash) => {
             drop(conn);
-            THROTTLE.forgive(&p.name, &client);
+            crate::limits::forgive(&s.db, &p.name, &client).await;
             let secret = mfa::new_secret();
             let sealed = s.totp_key.seal(user_id, &secret).map_err(|e| {
                 tracing::error!("{e}");
@@ -639,7 +639,7 @@ async fn sign_in_code(
         }
     };
     drop(conn);
-    THROTTLE.forgive(&p.name, &client);
+    crate::limits::forgive(&s.db, &p.name, &client).await;
     // A fresh token every sign-in, and the old one (if any) ended: a token planted in
     // this browser before sign-in is worth nothing after it.
     if let Some(old) = cookie_token(&headers) {
@@ -969,7 +969,7 @@ pub(crate) struct PasswordForm {
 /// (its token, for the cookie). `Ok(Err(why))` when it's refused.
 ///
 /// The current password is a guess like any at sign-in, so it goes through the same
-/// [`THROTTLE`] (this name, from this address): a stolen session can't be used to try
+/// limits (this name, from this address): a stolen session can't be used to try
 /// password after password, and wrong ones here count towards sign-in's pause too. The
 /// new password's rules are checked first, so a rule it breaks costs no try; only a
 /// change that goes through clears the strikes.
@@ -992,15 +992,16 @@ pub(crate) async fn change_own(
         return Ok(Err(sentence(&why)));
     }
     let client = ip.map_or_else(|| "unknown".to_string(), |ip| ip.to_string());
-    let attempt = match THROTTLE.start(&me.user, &client, Instant::now()) {
+    let attempt = match crate::limits::start(&s.db, &me.user, &client).await {
         Ok(attempt) => attempt,
-        Err(wait) => {
+        Err(crate::limits::Block::Wait(wait)) => {
             tracing::warn!(user = %me.user, client, "password change refused: too many attempts");
             return Ok(Err(format!(
                 "Too many wrong passwords: try again in {} seconds.",
                 wait.as_secs().max(1)
             )));
         }
+        Err(crate::limits::Block::Unavailable) => return Err(PageError::Unavailable),
     };
     match users::change_own_password(
         &s.db,
@@ -1012,7 +1013,7 @@ pub(crate) async fn change_own(
     .await
     {
         Ok(()) => {
-            THROTTLE.succeeded(attempt);
+            crate::limits::clear(&s.db, attempt).await;
             let agent = headers.get(USER_AGENT).and_then(|v| v.to_str().ok());
             let token = sessions::start(
                 &s.db,
@@ -1192,15 +1193,16 @@ pub(crate) async fn new_recovery_step(
     form: CodeForm,
 ) -> Result<Result<Vec<Zeroizing<String>>, String>, PageError> {
     let client = ip.map_or_else(|| "unknown".to_string(), |ip| ip.to_string());
-    let attempt = match THROTTLE.start(&me.user, &client, Instant::now()) {
+    let attempt = match crate::limits::start(&s.db, &me.user, &client).await {
         Ok(attempt) => attempt,
-        Err(wait) => {
+        Err(crate::limits::Block::Wait(wait)) => {
             tracing::warn!(user = %me.user, client, "recovery codes refused: too many attempts");
             return Ok(Err(format!(
                 "Too many wrong codes: try again in {} seconds.",
                 wait.as_secs().max(1)
             )));
         }
+        Err(crate::limits::Block::Unavailable) => return Err(PageError::Unavailable),
     };
     let wrong = || {
         tracing::warn!(user = %me.user, client, "recovery codes refused: wrong code");
@@ -1235,7 +1237,7 @@ pub(crate) async fn new_recovery_step(
     )
     .await?;
     tx.commit().await?;
-    THROTTLE.succeeded(attempt);
+    crate::limits::clear(&s.db, attempt).await;
     tracing::info!(user = %me.user, "new recovery codes");
     Ok(Ok(codes))
 }

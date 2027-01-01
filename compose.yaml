@@ -350,6 +350,8 @@ services:
       POSTGRES_USER: ${POSTGRES_USER}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
       POSTGRES_DB: ${POSTGRES_DB}
+      # The readiness check's own login. Not the superuser password.
+      HEALTHCHECK_PASSWORD: ${HEALTHCHECK_PASSWORD}
       # In a subfolder, as in Kubernetes (k8s/db.yaml). pgdata18: a Postgres 17 volume
       # (the old `pgdata`) can't be opened by 18, so it starts on a fresh one.
       PGDATA: /var/lib/postgresql/data/pgdata
@@ -361,7 +363,8 @@ services:
       - ./k8s/postgres:/etc/postgresql-custom:ro
     networks: [data]
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      # $$ so Compose leaves the variable for the container to read at runtime.
+      test: ["CMD-SHELL", "PGPASSWORD=\"$$HEALTHCHECK_PASSWORD\" psql -U healthcheck -d postgres --no-password -tAc 'SELECT 1' | grep -qx 1"]
       interval: 5s
       timeout: 3s
       retries: 10

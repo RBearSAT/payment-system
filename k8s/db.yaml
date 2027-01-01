@@ -64,9 +64,14 @@ spec:
           ports:
             - name: postgres
               containerPort: 5432
+          # Signs in as healthcheck (its own password). pg_isready returns success without
+          # authenticating, so it cannot tell that a password is required.
           readinessProbe:
             exec:
-              command: ["sh", "-c", 'pg_isready -U "$POSTGRES_USER" -d "$POSTGRES_DB"']
+              command:
+                - sh
+                - -c
+                - 'PGPASSWORD="$HEALTHCHECK_PASSWORD" psql -U healthcheck -d postgres --no-password -tAc "SELECT 1" | grep -qx 1'
             periodSeconds: 5
           resources:
             requests: { cpu: 50m, memory: 128Mi }

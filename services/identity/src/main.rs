@@ -30,6 +30,7 @@ mod api;
 mod audit;
 mod database;
 mod internal;
+mod limits;
 mod mfa;
 mod passwords;
 mod pending;
