@@ -54,6 +54,7 @@ EXE = ".exe" if os.name == "nt" else ""
 WORK = ""  # a temporary directory, set in main()
 DB_PORT = int(os.environ.get("REGRESSION_DB_PORT", "55433"))
 DB_CONTAINER = f"paysys-regression-{os.getpid()}"
+DB_VOLUME = f"{DB_CONTAINER}-data"
 # The regression database's passwords. Not production secrets.
 DB_PASSWORD = "regress"
 HEALTH_PASSWORD = "regress-health-check"
@@ -1183,21 +1184,50 @@ def identity_setup(alice_pw):
           and enroll("ida", "identity-admin-pass-0123", ida_code) is not None)
 
 
+def _prepare_db():
+    """Run prepare, which has the superuser password, and wait until it exits."""
+    pg = os.path.join(REPO, "k8s", "postgres")
+    out = subprocess.run(
+        ["docker", "run", "--rm", "--name", f"{DB_CONTAINER}-init",
+         "-e", "POSTGRES_USER=payments", "-e", f"POSTGRES_PASSWORD={DB_PASSWORD}",
+         "-e", "POSTGRES_DB=payments", "-e", f"HEALTHCHECK_PASSWORD={HEALTH_PASSWORD}",
+         "-e", "PGDATA=/var/lib/postgresql/data/pgdata",
+         "-v", f"{DB_VOLUME}:/var/lib/postgresql/data",
+         "-v", f"{os.path.join(CERTS, 'db.crt')}:/certs/db.crt:ro",
+         "-v", f"{os.path.join(CERTS, 'db.key')}:/certs/db.key:ro",
+         "-v", f"{pg}:/etc/postgresql-custom:ro",
+         "--entrypoint", "sh", PG_IMAGE, "/etc/postgresql-custom/start-postgres.sh", "prepare"],
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=240)
+    if out.returncode != 0:
+        raise RuntimeError("Postgres prepare failed\n" + (out.stdout + out.stderr)[-2000:])
+
+
 def start_db():
     # Postgres with TLS, from the image Compose and Kubernetes build, started the way they
-    # start it. A rebuild is quick: Docker reuses the cached layers until the pinned base
-    # image or the Dockerfile changes.
+    # start it: prepare (which has the superuser password) twice, once on an empty
+    # directory and once on the directory it just made, then the server, which is not
+    # given that password. A rebuild is quick: Docker reuses the cached layers until the
+    # pinned base image or the Dockerfile changes.
     subprocess.run(["docker", "build", "-q", "-t", PG_IMAGE, os.path.join(REPO, "postgres")],
                    check=True, stdout=subprocess.DEVNULL)
+    subprocess.run(["docker", "rm", "-f", DB_CONTAINER, f"{DB_CONTAINER}-init"],
+                   capture_output=True)
+    subprocess.run(["docker", "volume", "rm", "-f", DB_VOLUME], capture_output=True)
+    subprocess.run(["docker", "volume", "create", DB_VOLUME], check=True, stdout=subprocess.DEVNULL)
+    _prepare_db()
+    _prepare_db()
     pg = os.path.join(REPO, "k8s", "postgres")
-    subprocess.run(["docker", "run", "-d", "--rm", "--name", DB_CONTAINER, "-e", "POSTGRES_USER=payments",
-                    "-e", f"POSTGRES_PASSWORD={DB_PASSWORD}", "-e", "POSTGRES_DB=payments",
+    subprocess.run(["docker", "run", "-d", "--rm", "--name", DB_CONTAINER,
+                    "-e", "POSTGRES_USER=payments", "-e", "POSTGRES_DB=payments",
                     "-e", f"HEALTHCHECK_PASSWORD={HEALTH_PASSWORD}",
+                    "-e", "PGDATA=/var/lib/postgresql/data/pgdata",
+                    "-v", f"{DB_VOLUME}:/var/lib/postgresql/data",
                     "-v", f"{os.path.join(CERTS, 'db.crt')}:/certs/db.crt:ro",
                     "-v", f"{os.path.join(CERTS, 'db.key')}:/certs/db.key:ro",
                     "-v", f"{pg}:/etc/postgresql-custom:ro",
                     "--entrypoint", "sh",
-                    "-p", f"{DB_PORT}:5432", PG_IMAGE, "/etc/postgresql-custom/start-postgres.sh"],
+                    "-p", f"{DB_PORT}:5432", PG_IMAGE,
+                    "/etc/postgresql-custom/start-postgres.sh", "serve"],
                    check=True, stdout=subprocess.DEVNULL)
     for _ in range(90):
         # Query over TCP (with TLS and the password: that's all pg_hba.conf allows): the

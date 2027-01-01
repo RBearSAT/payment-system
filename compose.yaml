@@ -331,6 +331,33 @@ services:
       - mockstate:/state
     networks: [correspondent]
 
+  # Sets up the data directory and the health-check role, then exits. This is the only
+  # Postgres container given the superuser password. Recreate it when that password or
+  # HEALTHCHECK_PASSWORD changes (`docker compose up --force-recreate db-init`).
+  db-init:
+    build: { context: ./postgres }
+    image: paysys-postgres:latest
+    restart: "no"
+    user: "999:999"
+    read_only: true
+    tmpfs: [/tmp, /var/run/postgresql]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 512m
+    entrypoint: ["sh", "/etc/postgresql-custom/start-postgres.sh", "prepare"]
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+      HEALTHCHECK_PASSWORD: ${HEALTHCHECK_PASSWORD}
+      PGDATA: /var/lib/postgresql/data/pgdata
+    volumes:
+      - pgdata18:/var/lib/postgresql/data
+      - ./certs/db.crt:/certs/db.crt:ro
+      - ./certs/db.key:/certs/db.key:ro
+      - ./k8s/postgres:/etc/postgresql-custom:ro
+    networks: [data]
+
   db:
     # The official Postgres plus Debian's fixes (postgres/Dockerfile, where it's pinned).
     build: { context: ./postgres }
@@ -344,12 +371,9 @@ services:
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     mem_limit: 512m
-    # Installs the TLS key where Postgres accepts it, then starts as usual.
-    entrypoint: ["sh", "/etc/postgresql-custom/start-postgres.sh"]
+    # No superuser password: db-init already prepared the data directory.
+    entrypoint: ["sh", "/etc/postgresql-custom/start-postgres.sh", "serve"]
     environment:
-      POSTGRES_USER: ${POSTGRES_USER}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
-      POSTGRES_DB: ${POSTGRES_DB}
       # The readiness check's own login. Not the superuser password.
       HEALTHCHECK_PASSWORD: ${HEALTHCHECK_PASSWORD}
       # In a subfolder, as in Kubernetes (k8s/db.yaml). pgdata18: a Postgres 17 volume
@@ -362,6 +386,9 @@ services:
       # start-postgres.sh and pg_hba.conf, shared with Kubernetes.
       - ./k8s/postgres:/etc/postgresql-custom:ro
     networks: [data]
+    depends_on:
+      db-init:
+        condition: service_completed_successfully
     healthcheck:
       # $$ so Compose leaves the variable for the container to read at runtime.
       test: ["CMD-SHELL", "PGPASSWORD=\"$$HEALTHCHECK_PASSWORD\" psql -U healthcheck -d postgres --no-password -tAc 'SELECT 1' | grep -qx 1"]

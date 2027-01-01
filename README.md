@@ -1344,8 +1344,11 @@ After changing code, rebuild and restart:
 docker compose build                                       # or one service: docker compose build broker
 kubectl -n payment-system rollout restart deploy/broker    # restart whichever you rebuilt
 kubectl -n payment-system logs -f deploy/broker            # follow logs
-# A local connection needs the admin password. The pod's environment has it.
-kubectl -n payment-system exec -it db-0 -- sh -c 'PGPASSWORD="$POSTGRES_PASSWORD" exec psql -U "$POSTGRES_USER" "$POSTGRES_DB"'
+# A local connection needs the admin password. The running pod does not have it;
+# the prepare container's secret does. The name has a content hash.
+SECRET=$(kubectl -n payment-system get sts db -o jsonpath='{.spec.template.spec.initContainers[0].env[0].valueFrom.secretKeyRef.name}')
+PGPASSWORD=$(kubectl -n payment-system get secret "$SECRET" -o jsonpath='{.data.POSTGRES_PASSWORD}' | base64 -d)
+kubectl -n payment-system exec -it db-0 -- env PGPASSWORD="$PGPASSWORD" psql -U payments payments
 kubectl delete -k k8s/                                     # remove it all, INCLUDING the database volume
 ```
 

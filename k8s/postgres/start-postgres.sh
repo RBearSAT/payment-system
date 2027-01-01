@@ -3,29 +3,29 @@
 # exchange X25519MLKEM768 first, then the classical X25519 and P-256. The certificate and key (from `settlement-app certgen`) are
 # mounted read-only at /certs. Postgres refuses a key anyone but its owner can read,
 # and a mounted file's permissions can't be relied on (Windows bind mounts, Kubernetes
-# Secrets), so copy both into a private folder of our own first, then hand over to the
-# image's usual entrypoint.
+# Secrets), so copy both into a private folder of our own first.
 #
-# Local connections require a password (pg_hba.conf). The image's first start connects
-# locally with PGPASSWORD taken from POSTGRES_PASSWORD, so that works on an empty data
-# directory too. Once the server is up, this creates the `healthcheck` role (not a
-# superuser, its own password) so the readiness check never uses the admin password.
+# Two modes, because the running server must not be given the superuser password:
+#   prepare — has POSTGRES_PASSWORD. Initializes an empty data directory, creates or
+#             updates the healthcheck role, and stops. Run this to completion before serve.
+#   serve   — does not use POSTGRES_PASSWORD. Starts the server and keeps running.
+# Local connections require a password (pg_hba.conf). The image's first start, inside
+# prepare, connects locally with PGPASSWORD taken from POSTGRES_PASSWORD.
 #
 # Normally runs as the postgres user (999) with a read-only root filesystem: /tmp and
-# /var/run/postgresql must then be writable mounts. As root it works too (the files are
-# handed to postgres, and the entrypoint drops to it).
+# /var/run/postgresql must then be writable mounts. As root it works too (prepare's
+# entrypoint drops to postgres; serve uses gosu).
 set -eu
+: "${PGDATA:=/var/lib/postgresql/data}"
 
-if [ -z "${POSTGRES_PASSWORD:-}" ] || [ -z "${POSTGRES_USER:-}" ]; then
-  echo "POSTGRES_USER and POSTGRES_PASSWORD are required" >&2
+mode=${1:-}
+if [ "$mode" != prepare ] && [ "$mode" != serve ]; then
+  echo "usage: start-postgres.sh prepare|serve" >&2
   exit 1
 fi
+
 if [ -z "${HEALTHCHECK_PASSWORD:-}" ]; then
   echo "HEALTHCHECK_PASSWORD is required" >&2
-  exit 1
-fi
-if [ "$HEALTHCHECK_PASSWORD" = "$POSTGRES_PASSWORD" ]; then
-  echo "HEALTHCHECK_PASSWORD must not be the database superuser password" >&2
   exit 1
 fi
 # A newline would not survive the health check's shell quoting.
@@ -41,6 +41,20 @@ if [ "${#HEALTHCHECK_PASSWORD}" -lt 16 ]; then
   exit 1
 fi
 
+if [ "$mode" = prepare ]; then
+  if [ -z "${POSTGRES_PASSWORD:-}" ] || [ -z "${POSTGRES_USER:-}" ]; then
+    echo "POSTGRES_USER and POSTGRES_PASSWORD are required to prepare the database" >&2
+    exit 1
+  fi
+  if [ "$HEALTHCHECK_PASSWORD" = "$POSTGRES_PASSWORD" ]; then
+    echo "HEALTHCHECK_PASSWORD must not be the database superuser password" >&2
+    exit 1
+  fi
+elif [ ! -s "$PGDATA/PG_VERSION" ]; then
+  echo "Postgres has no data directory yet; prepare must run first" >&2
+  exit 1
+fi
+
 tls=$(mktemp -d /tmp/postgres-tls.XXXXXX) # mode 0700
 install -m 644 /certs/db.crt "$tls/server.crt"
 install -m 600 /certs/db.key "$tls/server.key"
@@ -49,22 +63,29 @@ if [ "$(id -u)" = 0 ]; then
   chown -R postgres:postgres "$tls"
 fi
 
-# In the background, so the role can be created once the server accepts the admin
-# password. The entrypoint replaces itself with postgres, so this pid is the server.
-docker-entrypoint.sh postgres \
+set -- \
   -c ssl=on \
   -c ssl_cert_file="$tls/server.crt" \
   -c ssl_key_file="$tls/server.key" \
   -c ssl_min_protocol_version=TLSv1.2 \
   -c ssl_groups=X25519MLKEM768:X25519:prime256v1 \
-  -c hba_file="$tls/pg_hba.conf" &
-child=$!
+  -c hba_file="$tls/pg_hba.conf"
 
-forward_stop() {
-  kill -TERM "$child" 2>/dev/null || true
-  wait "$child" 2>/dev/null || true
-}
-trap 'forward_stop; exit 0' TERM INT
+if [ "$mode" = serve ]; then
+  # The superuser password is not used here. Drop it if a caller passed it anyway, so
+  # the server process does not keep it. A shell still sees whatever the container
+  # spec itself lists; serve is not given the password.
+  unset POSTGRES_PASSWORD || true
+  if [ "$(id -u)" = 0 ]; then
+    exec gosu postgres postgres "$@"
+  fi
+  exec postgres "$@"
+fi
+
+# prepare: the entrypoint replaces itself with postgres, so this pid becomes the server.
+docker-entrypoint.sh postgres "$@" &
+child=$!
+trap 'kill -INT "$child" 2>/dev/null || true; wait "$child" 2>/dev/null || true; exit 1' TERM INT
 
 # The password is hex on the way into SQL, then decoded there, so it is never quoted by
 # the shell and never put on a command line. Errors from this are not printed: they can
@@ -103,18 +124,28 @@ while true; do
     wait "$child" 2>/dev/null || true
     exit 1
   fi
-  if setup_health \
+  # Wait until the entrypoint has become postgres. During a first start it runs a
+  # temporary server of its own; the role has to be set on the server that stays.
+  comm=$(tr -d '\n' < "/proc/$child/comm" 2>/dev/null || true)
+  if [ "$comm" = "postgres" ] && setup_health \
     && PGPASSWORD="$HEALTHCHECK_PASSWORD" psql -U healthcheck -d postgres --no-password -tAc 'SELECT 1' 2>/dev/null | grep -qx 1
   then
     break
   fi
   i=$((i + 1))
-  if [ "$i" -gt 90 ]; then
+  if [ "$i" -gt 180 ]; then
     echo "Postgres did not accept the health check" >&2
-    forward_stop
+    kill -INT "$child" 2>/dev/null || true
+    wait "$child" 2>/dev/null || true
     exit 1
   fi
   sleep 1
 done
 
-wait "$child"
+trap - TERM INT
+kill -INT "$child" 2>/dev/null || true
+wait "$child" 2>/dev/null || true
+if [ -f "$PGDATA/postmaster.pid" ]; then
+  echo "Postgres did not stop after prepare" >&2
+  exit 1
+fi

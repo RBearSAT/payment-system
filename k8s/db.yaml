@@ -1,8 +1,10 @@
 # Postgres. A StatefulSet (not a Deployment) so it keeps the same storage volume
 # across restarts. The volume comes from Rancher Desktop's "local-path" storage class.
-# Only the Broker connects to it, and only with TLS: start-postgres.sh (postgres/, shared
+# The Broker and Identity connect to it, and only with TLS: start-postgres.sh (shared
 # with Compose) installs the certificate from db-tls, and pg_hba.conf rejects anything
-# that arrives over the network unencrypted.
+# that arrives over the network unencrypted. The superuser password is given only to the
+# prepare init container, which sets up the data directory and the health-check role,
+# then stops. The running server is not given that password.
 apiVersion: v1
 kind: Service
 metadata:
@@ -40,6 +42,48 @@ spec:
         runAsUser: 999
         runAsGroup: 999
         seccompProfile: { type: RuntimeDefault }
+      initContainers:
+        - name: prepare
+          # Same image as the server. Has the superuser password only long enough to
+          # initialize an empty data directory and set the health-check role, then exits.
+          # A shell in the running server cannot read that password.
+          image: paysys-postgres:latest
+          imagePullPolicy: Never
+          command: ["sh", "/etc/postgresql-custom/start-postgres.sh", "prepare"]
+          env:
+            - name: POSTGRES_USER
+              valueFrom: { secretKeyRef: { name: db-credentials, key: POSTGRES_USER } }
+            - name: POSTGRES_PASSWORD
+              valueFrom: { secretKeyRef: { name: db-credentials, key: POSTGRES_PASSWORD } }
+            - name: POSTGRES_DB
+              valueFrom: { secretKeyRef: { name: db-credentials, key: POSTGRES_DB } }
+            - name: HEALTHCHECK_PASSWORD
+              valueFrom: { secretKeyRef: { name: db-credentials, key: HEALTHCHECK_PASSWORD } }
+            # Keep data in a subfolder so Postgres never trips over files in the volume root.
+            # One per major version: Postgres 17's data stays in `pgdata` beside it, as the
+            # fallback from the 17 -> 18 upgrade (README: "Upgrading Postgres").
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata18
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+          resources:
+            requests: { cpu: 50m, memory: 128Mi }
+            limits: { memory: 512Mi }
+          volumeMounts:
+            - name: pgdata
+              mountPath: /var/lib/postgresql/data
+            - name: tls
+              mountPath: /certs
+              readOnly: true
+            - name: config
+              mountPath: /etc/postgresql-custom
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+            - name: run
+              mountPath: /var/run/postgresql
       containers:
         - name: postgres
           # The official Postgres plus Debian's fixes, built here (postgres/Dockerfile, where
@@ -47,14 +91,12 @@ spec:
           # the regression builds and tests the same Dockerfile.
           image: paysys-postgres:latest
           imagePullPolicy: Never
-          command: ["sh", "/etc/postgresql-custom/start-postgres.sh"]
-          envFrom:
-            - secretRef:
-                name: db-credentials
+          command: ["sh", "/etc/postgresql-custom/start-postgres.sh", "serve"]
           env:
-            # Keep data in a subfolder so Postgres never trips over files in the volume root.
-            # One per major version: Postgres 17's data stays in `pgdata` beside it, as the
-            # fallback from the 17 -> 18 upgrade (README: "Upgrading Postgres").
+            # The health check's own password. Not the superuser password, which this
+            # container is not given.
+            - name: HEALTHCHECK_PASSWORD
+              valueFrom: { secretKeyRef: { name: db-credentials, key: HEALTHCHECK_PASSWORD } }
             - name: PGDATA
               value: /var/lib/postgresql/data/pgdata18
           securityContext:

@@ -73,6 +73,11 @@ def database_tests(keys):
     refused = subprocess.run(["docker", "exec", DB_CONTAINER, "psql", "-w", "-U", "payments", "-d", "postgres",
                               "-tAc", "SELECT 1"], capture_output=True, text=True, encoding="utf-8")
     check("a local connection without a password is refused", refused.returncode != 0, refused.stderr[-160:])
+    names = subprocess.run(["docker", "exec", DB_CONTAINER, "printenv"],
+                           capture_output=True, text=True, encoding="utf-8").stdout.splitlines()
+    present = [line.split("=", 1)[0] for line in names
+               if line.startswith("POSTGRES_PASSWORD=") or line.startswith("BROKER_DB_PASSWORD=")]
+    check("the running database has no superuser or broker password", not present, ",".join(present))
     health = subprocess.run(["docker", "exec", "-e", f"PGPASSWORD={HEALTH_PASSWORD}", DB_CONTAINER, "psql",
                              "-U", "healthcheck", "-d", "postgres", "--no-password", "-tAc", "SELECT 1"],
                             capture_output=True, text=True, encoding="utf-8")

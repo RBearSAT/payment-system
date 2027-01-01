@@ -214,6 +214,7 @@ def main():
             p.wait()
             log.close()
         subprocess.run(["docker", "stop", DB_CONTAINER], capture_output=True)
+        subprocess.run(["docker", "volume", "rm", "-f", DB_VOLUME], capture_output=True)
     total = len(results)
     failed = [r for r in results if not r[2]]
     print(f"\n{total - len(failed)}/{total} passed")

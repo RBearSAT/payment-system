@@ -36,15 +36,16 @@ BACKUPS=/data/paysys-backups
 
 NEW_IMAGE=paysys-postgres:latest
 NEW_MAJOR=$(grep -oP '^FROM\s+postgres:\K[0-9]+' postgres/Dockerfile)
-NEW_PGDATA=$(grep -A1 'name: PGDATA' k8s/db.yaml | grep -oP 'value:\s*\K\S+')
+NEW_PGDATA=$(grep -A1 'name: PGDATA' k8s/db.yaml | grep -oP 'value:\s*\K\S+' | head -1)
 # The running database's credentials: kustomize's secretGenerator adds a content hash to
-# the name (db-credentials-<hash>), so take the name the StatefulSet uses now.
-SECRET=$($K get sts db -o jsonpath='{.spec.template.spec.containers[0].envFrom[0].secretRef.name}')
+# the name (db-credentials-<hash>). The prepare container is the one that has the
+# superuser password; the running server does not.
+SECRET=$($K get sts db -o jsonpath='{.spec.template.spec.initContainers[0].env[0].valueFrom.secretKeyRef.name}')
 secret() { $K get secret "$SECRET" -o "jsonpath={.data.$1}" | base64 -d; }
 PGUSER=$(secret POSTGRES_USER)
 [ -n "$PGUSER" ] || { echo "no POSTGRES_USER in secret $SECRET" >&2; exit 2; }
-# The password stays in the pod's environment. A local connection will not start without it.
-psql_db() { $K exec -i db-0 -- sh -c 'PGPASSWORD="$POSTGRES_PASSWORD" exec psql -U "$POSTGRES_USER" -v ON_ERROR_STOP=1 -tA "$@"' sh "$@"; }
+# The password is passed only for this command. It is not in the running pod.
+psql_db() { $K exec -i db-0 -- env "PGPASSWORD=$(secret POSTGRES_PASSWORD)" psql -U "$PGUSER" -v ON_ERROR_STOP=1 -tA "$@"; }
 # The new version's pg_dumpall, over TLS to the running Postgres. The password goes
 # through the environment, never the command line (`ps` shows that).
 dumpall() {
@@ -127,9 +128,9 @@ echo "   now $(psql_db -d postgres -c 'SHOW server_version')"
 echo "== 5. restoring"
 # The admin role and its database exist already (the image made them): those two
 # "already exists" errors are expected; anything else stops the upgrade.
-$K exec -i db-0 -- sh -c 'PGPASSWORD="$POSTGRES_PASSWORD" exec psql -U "$POSTGRES_USER" -d postgres -q' < "$DUMP" > "$BACKUPS/$STAMP-restore.log" 2>&1
+$K exec -i db-0 -- env "PGPASSWORD=$(secret POSTGRES_PASSWORD)" psql -U "$PGUSER" -d postgres -q < "$DUMP" > "$BACKUPS/$STAMP-restore.log" 2>&1
 unexpected=$(grep -i 'error' "$BACKUPS/$STAMP-restore.log" | grep -v "already exists" || true)
-$K exec db-0 -- sh -c 'PGPASSWORD="$POSTGRES_PASSWORD" exec vacuumdb -U "$POSTGRES_USER" --all --analyze-only --quiet'
+$K exec db-0 -- env "PGPASSWORD=$(secret POSTGRES_PASSWORD)" vacuumdb -U "$PGUSER" --all --analyze-only --quiet
 (umask 077; snapshot > "$AFTER")
 if [ -n "$unexpected" ] || ! diff "$BEFORE" "$AFTER"; then
   echo "!! the restore doesn't match (above; $BACKUPS/$STAMP-restore.log). The apps stay down." >&2
