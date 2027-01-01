@@ -402,7 +402,7 @@ def tampering_tests(R):
                      ("/money/disbursements/api/disbursements", R["Sid Savings"]),
                      ("/money/bill-payments/api/bill-payments", R["City Power"])):
         good = {"amount": "1.00", "currency": "USD", "debtor_account": R["Jane Doe"], "creditor_account": to,
-                "reference": "tampered"}
+                "reference": "tampered", "idempotency_key": secrets.token_hex(16)}
         changes = [{"amount": a} for a in amounts] + [{"payment_date": d} for d in dates]
         changes += [{"currency": "XXX"}, {"currency": ""}, {"creditor_account": R["Jane Doe"]},
                     {"debtor_account": to, "creditor_account": to}, {"debtor_account": "ACC-99999999"}]
@@ -418,7 +418,7 @@ def tampering_tests(R):
     later = add_weekdays(today, 20).isoformat()
     s, js, text, _ = req(P["bank"], "POST", transfers, body={
         "amount": "1,234.50", "currency": "USD", "debtor_account": R["Jane Doe"], "creditor_account": R["Sam Saver"],
-        "reference": "thousands", "payment_date": later})
+        "reference": "thousands", "payment_date": later, "idempotency_key": secrets.token_hex(16)})
     tid = int(js["id"]) if s == 200 and js.get("id") else 0
     amount = f"SELECT amount_minor FROM payment_instructions WHERE id = {tid}"
     check("1,234.50 is 1234.50, and the answer says so", tid and psql(amount) == "123450"
@@ -433,7 +433,8 @@ def tampering_tests(R):
     for what, url, body in (
             ("a change", f"{transfers}/{tid}/change", {"amount": "1,50", "payment_date": later}),
             ("a quote abroad", transfers, {"amount": "1,50", "currency": "USD", "debtor_account": jane,
-                                           "creditor_account": abroad, "reference": "comma"}),
+                                           "creditor_account": abroad, "reference": "comma",
+                                           "idempotency_key": secrets.token_hex(16)}),
             ("a cash deposit", f"/accounts/api/accounts/{aid}/deposit", {"amount": "1,50", "text": "x"}),
             ("a card's limit", "/accounts/api/accounts", {"kind": "credit_card", "name": "Comma Card",
                                                           "credit_limit": "1,50"})):

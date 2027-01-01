@@ -219,7 +219,8 @@ def web_tests(R):
     check("... and its rows say which kind each one is", js["mixed"] and all(r["kind"] for r in js["rows"]))
     pay = {"amount": "12.34", "currency": "USD", "debtor_account": R["Jane Doe"],
            "creditor_account": R["Acme Supplies"], "reference": "web"}
-    s, js, _, _ = req(P["instructions"], "POST", "/api/transfers", body=pay)
+    s, js, _, _ = req(P["instructions"], "POST", "/api/transfers",
+                      body=dict(pay, idempotency_key=secrets.token_hex(16)))
     pid = int(js["id"]) if s == 200 and js.get("step") == "created" else 0
     check("one form: between two accounts of one person (regress-bot's) it's a transfer, and it says so",
           pid and js["message"].startswith(f"Transfer #{pid} scheduled for"), f"{s} {js}")
@@ -230,7 +231,8 @@ def web_tests(R):
         "kind": "us_bank", "routing_number": "021000021", "account_number": "6600660066",
         "account_type": "checking"}}, user="bob")
     s, js, _, _ = req(P["instructions"], "POST", "/api/transfers",
-                      body=dict(pay, amount="2.00", creditor_account=other["account_ref"], reference="web pay"))
+                      body=dict(pay, amount="2.00", creditor_account=other["account_ref"], reference="web pay",
+                                idempotency_key=secrets.token_hex(16)))
     oid = int(js["id"]) if s == 200 else 0
     check("... and to someone else's account (alice, an admin, paying bob's payee) a payment",
           oid and js["message"].startswith(f"Payment #{oid}")
@@ -248,13 +250,15 @@ def web_tests(R):
     check("... and can't cancel one", s != 200 and broker("GET", f"/v1/transactions/{pid}")[1]["status"] == "pending",
           f"{s} {js}")
     s, js, _, _ = req(P["instructions"], "POST", "/api/transfers",
-                      body=dict(pay, amount="1.00", debtor_account=R["Pat Payee"]))
+                      body=dict(pay, amount="1.00", debtor_account=R["Pat Payee"],
+                                idempotency_key=secrets.token_hex(16)))
     check("a payment between two outside accounts is refused, saying why",
           s == 400 and "one side must be one of its own" in js["message"], f"{s} {js}")
     s, js, _, _ = req(P["instructions"], "POST", f"/api/transfers/{pid}/cancel", body={})
     check("cancel one", s == 200 and broker("GET", f"/v1/transactions/{pid}")[1]["status"] == "cancelled", f"{s} {js}")
     s, js, _, _ = req(P["instructions"], "POST", "/api/transfers",
-                      body=dict(pay, amount="5.00", creditor_account=R["Sam Saver"], reference="web book"))
+                      body=dict(pay, amount="5.00", creditor_account=R["Sam Saver"], reference="web book",
+                                idempotency_key=secrets.token_hex(16)))
     tid = int(js["id"]) if s == 200 else 0
     check("a transfer between two Bank accounts is booked on its date, and says so",
           tid and "booked that day" in js["message"], f"{s} {js}")
@@ -263,7 +267,8 @@ def web_tests(R):
     check("... and is, that day", broker("GET", f"/v1/transactions/{tid}")[1]["status"] == "completed")
     s, js, _, _ = req(P["disbursements"], "POST", "/api/disbursements",
                       body={"amount": "75.00", "currency": "USD", "debtor_account": R["Jane Doe"],
-                            "creditor_account": R["Sid Savings"], "reference": "web refund"})
+                            "creditor_account": R["Sid Savings"], "reference": "web refund",
+                            "idempotency_key": secrets.token_hex(16)})
     did = int(js["id"]) if s == 200 else 0
     b = broker("GET", f"/v1/transactions/{did}")[1] if did else {}
     check("create a disbursement", b.get("kind") == "disbursement" and b.get("rail") == "ach", f"{s} {js}")
@@ -284,13 +289,15 @@ def web_tests(R):
           (js["add_account"] or {}).get("href") == "/money/bill-payments/bills?add=1#open", str(js["add_account"]))
     s, js, _, _ = req(P["billpay"], "POST", "/api/bill-payments",
                       body={"amount": "88.10", "currency": "USD", "debtor_account": R["Jane Doe"],
-                            "creditor_account": R["City Power"], "reference": "web bill"})
+                            "creditor_account": R["City Power"], "reference": "web bill",
+                            "idempotency_key": secrets.token_hex(16)})
     bp = int(js["id"]) if s == 200 else 0
     b = broker("GET", f"/v1/transactions/{bp}")[1] if bp else {}
     check("pay a bill", b.get("kind") == "bill_payment" and b.get("amount_minor") == 8810, f"{s} {js}")
     s, js, _, _ = req(P["billpay"], "POST", "/api/bill-payments",
                       body={"amount": "1.00", "currency": "USD", "debtor_account": R["Jane Doe"],
-                            "creditor_account": R["Acme Supplies"], "reference": "not a bill"})
+                            "creditor_account": R["Acme Supplies"], "reference": "not a bill",
+                            "idempotency_key": secrets.token_hex(16)})
     check("a payee who isn't a biller is refused", s == 400, f"{s} {js}")
     s, js, _, _ = req(P["instructions"], "GET", "/api/transfers")
     check("the bill payment doesn't show in Funds Transfer", not any(r["reference"] == "web bill" for r in js["rows"]))

@@ -97,7 +97,8 @@ def book_payee_tests(R):
     check("... but not from the deposit it matches (400)", s == 400 and "paid from" in text, f"{s} {text[:160]}")
     s, js, _, _ = req(P["instructions"], "POST", "/api/transfers", headers={"authorization": H.BOB_AUTH},
                       body={"amount": "4.00", "currency": "USD", "debtor_account": bob_dep["account_ref"],
-                            "creditor_account": payee["account_ref"], "reference": "web lunch"})
+                            "creditor_account": payee["account_ref"], "reference": "web lunch",
+                            "idempotency_key": secrets.token_hex(16)})
     check("bob pays Sam on the page: a payment, booked on its date", s == 200 and js["message"].startswith("Payment #")
           and "booked that day" in js["message"], f"{s} {js}")
     if s == 200:

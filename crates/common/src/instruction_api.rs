@@ -11,7 +11,8 @@
 //! | POST   | `/transfers/{id}/change` | A new amount or date (`{amount, payment_date}`) → `Done` |
 //!
 //! The page makes each form's idempotency key (a UUID), and keeps it through a refusal
-//! or a quote, so the same form sent twice makes one instruction. A refusal is a 400
+//! or a quote, so the same form sent twice makes one instruction. A create or a confirm
+//! without a usable key is refused: the server does not invent one. A refusal is a 400
 //! saying why (the form keeps what was typed). The rules and words are
 //! [`instruction_pages`]' step functions.
 
@@ -31,7 +32,7 @@ use crate::{
     },
     instructions::{Instruction, InstructionStatus},
     webapi::{ApiError, Done, HeaderLink},
-    webapp::{AppContext, PageError},
+    webapp::{AppContext, PageError, capitalize},
 };
 
 pub fn routes(pages: &'static InstructionPages) -> Router<AppContext> {
@@ -364,7 +365,8 @@ async fn confirm(
     match ip::confirm_step(pages, &ctx, &form).await? {
         // A fresh quote keeps the key: it's still the same payment being confirmed.
         Confirmed::Step(step) => {
-            let key = ip::key_or_new(&form.idempotency_key);
+            let key =
+                ip::require_key(&form.idempotency_key).map_err(|msg| refused(capitalize(&msg)))?;
             answer(pages, &ctx, step, &form.reference, &form.payment_date, &key).await
         }
         Confirmed::Refused(msg) => Err(refused(msg)),
