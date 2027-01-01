@@ -1345,10 +1345,13 @@ docker compose build                                       # or one service: doc
 kubectl -n payment-system rollout restart deploy/broker    # restart whichever you rebuilt
 kubectl -n payment-system logs -f deploy/broker            # follow logs
 # A local connection needs the admin password. The running pod does not have it;
-# the prepare container's secret does. The name has a content hash.
+# the prepare container's secret does. The name has a content hash. The password
+# goes in on stdin and is kept in a file removed when psql exits. It is not a
+# command argument.
 SECRET=$(kubectl -n payment-system get sts db -o jsonpath='{.spec.template.spec.initContainers[0].env[0].valueFrom.secretKeyRef.name}')
-PGPASSWORD=$(kubectl -n payment-system get secret "$SECRET" -o jsonpath='{.data.POSTGRES_PASSWORD}' | base64 -d)
-kubectl -n payment-system exec -it db-0 -- env PGPASSWORD="$PGPASSWORD" psql -U payments payments
+kubectl -n payment-system get secret "$SECRET" -o jsonpath='{.data.POSTGRES_PASSWORD}' | base64 -d \
+  | kubectl -n payment-system exec -i db-0 -- bash -c 'umask 077; IFS= read -r pw || [ -n "$pw" ]; pw=${pw//\\/\\\\}; pw=${pw//:/\\:}; printf "*:*:*:payments:%s\n" "$pw" > /tmp/psql.pgpass'
+kubectl -n payment-system exec -it db-0 -- bash -c 'trap "rm -f /tmp/psql.pgpass" EXIT; PGPASSFILE=/tmp/psql.pgpass psql -U payments payments'
 kubectl delete -k k8s/                                     # remove it all, INCLUDING the database volume
 ```
 

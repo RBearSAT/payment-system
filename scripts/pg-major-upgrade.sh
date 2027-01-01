@@ -44,8 +44,15 @@ SECRET=$($K get sts db -o jsonpath='{.spec.template.spec.initContainers[0].env[0
 secret() { $K get secret "$SECRET" -o "jsonpath={.data.$1}" | base64 -d; }
 PGUSER=$(secret POSTGRES_USER)
 [ -n "$PGUSER" ] || { echo "no POSTGRES_USER in secret $SECRET" >&2; exit 2; }
-# The password is passed only for this command. It is not in the running pod.
-psql_db() { $K exec -i db-0 -- env "PGPASSWORD=$(secret POSTGRES_PASSWORD)" psql -U "$PGUSER" -v ON_ERROR_STOP=1 -tA "$@"; }
+# The password is piped into the client and exported there. It is not a process
+# argument, so ps, the API server's exec audit, and the pod's command line do
+# not show it. The running pod's environment still does not have it.
+with_pw() {
+  secret POSTGRES_PASSWORD | $K exec -i db-0 -- bash -c \
+    'IFS= read -r PGPASSWORD || [ -n "${PGPASSWORD:-}" ]; export PGPASSWORD; exec "$0" "$@"' \
+    "$@"
+}
+psql_db() { with_pw psql -U "$PGUSER" -v ON_ERROR_STOP=1 -tA "$@"; }
 # The new version's pg_dumpall, over TLS to the running Postgres. The password goes
 # through the environment, never the command line (`ps` shows that).
 dumpall() {
@@ -128,9 +135,16 @@ echo "   now $(psql_db -d postgres -c 'SHOW server_version')"
 echo "== 5. restoring"
 # The admin role and its database exist already (the image made them): those two
 # "already exists" errors are expected; anything else stops the upgrade.
-$K exec -i db-0 -- env "PGPASSWORD=$(secret POSTGRES_PASSWORD)" psql -U "$PGUSER" -d postgres -q < "$DUMP" > "$BACKUPS/$STAMP-restore.log" 2>&1
+# The dump needs stdin, so the password cannot share it. Same handoff as the
+# dump: the password is this process's environment, and docker is told the
+# variable's name only.
+db_ip=$($K get pod db-0 -o jsonpath='{.status.podIP}')
+PGPASSWORD=$(secret POSTGRES_PASSWORD) sudo --preserve-env=PGPASSWORD docker run --rm -i \
+  --network host -e PGPASSWORD -e PGSSLMODE=require "$NEW_IMAGE" \
+  psql -h "$db_ip" -U "$PGUSER" -d postgres -q \
+  < "$DUMP" > "$BACKUPS/$STAMP-restore.log" 2>&1
 unexpected=$(grep -i 'error' "$BACKUPS/$STAMP-restore.log" | grep -v "already exists" || true)
-$K exec db-0 -- env "PGPASSWORD=$(secret POSTGRES_PASSWORD)" vacuumdb -U "$PGUSER" --all --analyze-only --quiet
+with_pw vacuumdb -U "$PGUSER" --all --analyze-only --quiet
 (umask 077; snapshot > "$AFTER")
 if [ -n "$unexpected" ] || ! diff "$BEFORE" "$AFTER"; then
   echo "!! the restore doesn't match (above; $BACKUPS/$STAMP-restore.log). The apps stay down." >&2
