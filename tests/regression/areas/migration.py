@@ -119,7 +119,7 @@ def migration_tests(keys, R):
     tls = dict(TLS_CERT=os.path.join(H.CERTS, "broker.crt"), TLS_KEY=os.path.join(H.CERTS, "broker.key"))
     launch("broker2", "broker", dict(DATABASE_URL=legacy_db, PORT=str(P["broker2"]), **tls,
                                      SEAL_PUBLIC_KEY=keys["SEAL_PUBLIC_KEY"], FINGERPRINT_KEY=keys["FINGERPRINT_KEY"],
-                                     SETTLEMENT_TOKEN=H.TOKEN, APP_TOKEN=H.APP_TOKEN,
+                                     SETTLEMENT_TOKEN=H.TOKEN, **H.broker_token_env(),
                                      IDENTITY_PUBLIC_KEY=H.IKEYS["IDENTITY_PUBLIC_KEY"]))
     check("a Broker starts on the migrated database", wait_up(P["broker2"]))
     s, js, _, _ = broker("GET", "/settlement/reseal", auth=True, port=P["broker2"])

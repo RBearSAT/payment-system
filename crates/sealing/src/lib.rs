@@ -551,8 +551,14 @@ pub struct GeneratedKeys {
     pub seal_private_key: Zeroizing<String>,
     pub fingerprint_key: Zeroizing<String>,
     pub settlement_token: Zeroizing<String>,
-    /// The web apps' token for the Broker.
-    pub app_token: Zeroizing<String>,
+    /// The instruction apps' token for the Broker (Funds Transfer, Disbursements, Bill Payment).
+    pub instruction_token: Zeroizing<String>,
+    /// Account Management's token for the Broker.
+    pub account_token: Zeroizing<String>,
+    /// External accounts' token for the Broker.
+    pub external_account_token: Zeroizing<String>,
+    /// Money's token for the Broker.
+    pub money_token: Zeroizing<String>,
     /// The Broker's own Postgres password (48 hex characters: safe inside a URL).
     pub broker_db_password: Zeroizing<String>,
     /// For the correspondent bank: the Broker and the Settlement app present it.
@@ -584,7 +590,10 @@ pub fn generate_keys() -> GeneratedKeys {
         seal_private_key: Zeroizing::new(BASE64.encode(private.to_bytes())),
         fingerprint_key: random(32),
         settlement_token: random(32),
-        app_token: random(32),
+        instruction_token: random(32),
+        account_token: random(32),
+        external_account_token: random(32),
+        money_token: random(32),
         broker_db_password: hex(24),
         correspondent_token: random(32),
         binding_key: random(32),
@@ -675,6 +684,21 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn each_app_has_its_own_token() {
+        let k = generate_keys();
+        let tokens = [
+            k.instruction_token.as_str(),
+            k.account_token.as_str(),
+            k.external_account_token.as_str(),
+            k.money_token.as_str(),
+            k.settlement_token.as_str(),
+        ];
+        assert!(tokens.iter().all(|t| t.len() >= 32));
+        let distinct: std::collections::HashSet<_> = tokens.into_iter().collect();
+        assert_eq!(distinct.len(), 5);
+    }
 
     fn keys() -> (OpeningKey, SealingKey) {
         let g = generate_keys();

@@ -60,7 +60,8 @@ pub struct AppInfo {
     /// "Connectivity" is always added after them).
     pub nav: &'static [NavLink],
     /// The setting holding this app's Broker token, sent on every call (including the
-    /// connectivity check): `APP_TOKEN` for most apps, `SETTLEMENT_TOKEN` for Settlement,
+    /// connectivity check): one of `INSTRUCTION_TOKEN`, `ACCOUNT_TOKEN`,
+    /// `EXTERNAL_ACCOUNT_TOKEN`, `MONEY_TOKEN`, or `SETTLEMENT_TOKEN` for Settlement.
     pub broker_token: &'static str,
     /// Only admins may use it.
     pub admins_only: bool,
@@ -755,7 +756,7 @@ mod tests {
         base: "/money/payments",
         description: "",
         nav: &[],
-        broker_token: "APP_TOKEN",
+        broker_token: "INSTRUCTION_TOKEN",
         admins_only: false,
     };
 
@@ -765,7 +766,7 @@ mod tests {
         base: "/money/bills",
         description: "",
         nav: &[],
-        broker_token: "APP_TOKEN",
+        broker_token: "INSTRUCTION_TOKEN",
         admins_only: false,
     };
 

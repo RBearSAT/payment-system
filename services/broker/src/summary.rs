@@ -1,5 +1,6 @@
 //! `GET /summary`: headline numbers for the Money hub, counted in the database rather
-//! than by fetching every record. Web apps only (`APP_TOKEN`). A user's numbers count
+//! than by fetching every record. Account Management and Money (`ACCOUNT_TOKEN`,
+//! `MONEY_TOKEN`). A user's numbers count
 //! only their own accounts and the instructions they may see; an admin's, everything.
 
 use axum::{Extension, Json, Router, extract::State, middleware, routing::get};

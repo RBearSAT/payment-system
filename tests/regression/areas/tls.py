@@ -112,7 +112,7 @@ def tls_tests():
     s, js, _, _ = req(P["tlshub"], "GET", "/api/overview")
     ups = [c["up"] for c in (js or {}).get("cards", [])]
     check("the Money hub checks the apps' /health over HTTPS", s == 200 and len(ups) == 6 and all(ups), str(ups))
-    hub_env = dict(os.environ, BROKER_URL=f"https://127.0.0.1:{P['broker']}", PORT="13198", APP_TOKEN=H.APP_TOKEN,
+    hub_env = dict(os.environ, BROKER_URL=f"https://127.0.0.1:{P['broker']}", PORT="13198", MONEY_TOKEN=H.MONEY_TOKEN,
                    BROKER_CA=os.path.join(H.CERTS, "ca.crt"),
                    INSTRUCTIONS_INTERNAL_URL=f"https://127.0.0.1:{P['tlsapp']}",
                    DISBURSEMENTS_INTERNAL_URL=f"http://127.0.0.1:{P['disbursements']}",
@@ -156,7 +156,8 @@ def tls_tests():
           hsts.startswith("max-age=") and "includeSubDomains" in hsts, repr(hsts))
 
     # A web app told to use HTTPS without a CA won't start.
-    e = dict(os.environ, BROKER_URL=f"https://127.0.0.1:{P['broker']}", PORT="13199", APP_TOKEN=H.APP_TOKEN)
+    e = dict(os.environ, BROKER_URL=f"https://127.0.0.1:{P['broker']}", PORT="13199",
+             INSTRUCTION_TOKEN=H.INSTRUCTION_TOKEN)
     e.pop("BROKER_CA", None)
     out = subprocess.run([os.path.join(BIN, "instruction-app" + EXE)], env=e, capture_output=True, text=True,
                          timeout=30)

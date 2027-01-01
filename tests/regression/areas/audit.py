@@ -23,8 +23,8 @@ def audit_tests(R):
     rows = psql("SELECT actor || '|' || via || '|' || action || '|' || target || '|' || detail FROM audit_log "
                 "WHERE action = 'instruction.create' ORDER BY id DESC LIMIT 2").splitlines()
     check("a payment made in the web app is logged with who made it",
-          s1 == 200 and s2 == 200 and len(rows) == 2 and rows[1].startswith("alice|web apps|instruction.create|instruction ")
-          and rows[0].startswith("bob|web apps|instruction.create|"), f"{s1} {s2} {rows}")
+          s1 == 200 and s2 == 200 and len(rows) == 2 and rows[1].startswith("alice|instruction|instruction.create|instruction ")
+          and rows[0].startswith("bob|instruction|instruction.create|"), f"{s1} {s2} {rows}")
     check("... and what was done: kind, amount, and the accounts by reference",
           "USD" in rows[0] and bob_acc["account_ref"] in rows[0], rows[0] if rows else "")
     # Everything in the earlier tests was logged too: one row per change.
@@ -60,7 +60,7 @@ def audit_tests(R):
     check("... and can show one person's", s == 200 and js["rows"] and {r["actor"] for r in js["rows"]} == {"bob"},
           str(s))
     s, js, _, _ = broker("GET", "/audit?limit=5", auth=True)
-    check("only the web apps may read the log (the Settlement token gets 403)", s == 403, str(s))
+    check("only Money may read the log (the Settlement token gets 403)", s == 403, str(s))
 
     H.R_GLOBAL = R
     users_tests()
@@ -110,7 +110,7 @@ def users_tests():
     check("a payment carol makes is created: the Broker takes her name from Identity's token",
           s == 200 and js.get("id"), f"{s} {js}")
     row = psql("SELECT actor || '|' || via FROM audit_log WHERE action = 'instruction.create' ORDER BY id DESC LIMIT 1")
-    check("... and logged as hers", row == "carol|web apps", row)
+    check("... and logged as hers", row == "carol|instruction", row)
     if s == 200:
         set_status(int(js["id"]), "cancelled")
     s, _, _, _ = bank("GET", "/identity/api/users", carol)

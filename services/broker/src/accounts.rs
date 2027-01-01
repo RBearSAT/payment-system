@@ -10,7 +10,9 @@
 //! | PUT    | `/v1/{family}/{id}/owner` | Give it to someone else: `{"owner": "alice"}` (admins) |
 //! | GET    | `/v1/accounts`         | Every family, newest first; `?family=bank,external&status=&limit=` |
 //!
-//! Only the components may use these (`APP_TOKEN`; see `auth.rs`), always for a signed-in
+//! Only the app that owns a family may change it (see `auth.rs`): Account Management the
+//! Bank's accounts, External accounts the outside ones, the instruction apps the bills.
+//! The instruction apps may also read bank and external accounts. Always for a signed-in
 //! person. Every account has an owner. A user sees only their own (anyone else's is 404)
 //! and opens accounts for themselves; an admin sees them all, may open one for someone
 //! else (`"owner"` in the body), and alone may freeze, close or reassign one. There's

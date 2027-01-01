@@ -60,7 +60,7 @@ def database_tests(keys):
             "permission denied" in out.stderr or "must be" in out.stderr), (out.stdout + out.stderr).strip()[:160])
     # The Broker won't run with more rights than it needs.
     e = dict(os.environ, DATABASE_URL=H.ADMIN_URL, PORT="13197", SEAL_PUBLIC_KEY=keys["SEAL_PUBLIC_KEY"],
-             FINGERPRINT_KEY=keys["FINGERPRINT_KEY"], SETTLEMENT_TOKEN=H.TOKEN, APP_TOKEN=H.APP_TOKEN,
+             FINGERPRINT_KEY=keys["FINGERPRINT_KEY"], SETTLEMENT_TOKEN=H.TOKEN, **H.broker_token_env(),
              IDENTITY_PUBLIC_KEY=H.IKEYS["IDENTITY_PUBLIC_KEY"])
     out = subprocess.run([os.path.join(BIN, "broker" + EXE)], env=e, capture_output=True, text=True,
                          encoding="utf-8", timeout=60)

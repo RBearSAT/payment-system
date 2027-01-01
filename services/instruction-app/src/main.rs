@@ -32,7 +32,7 @@ static TRANSFERS: AppInfo = AppInfo {
         href: "",
         admin_only: false,
     }],
-    broker_token: "APP_TOKEN",
+    broker_token: "INSTRUCTION_TOKEN",
     admins_only: false,
 };
 
@@ -73,7 +73,7 @@ static DISBURSEMENTS: AppInfo = AppInfo {
         href: "",
         admin_only: false,
     }],
-    broker_token: "APP_TOKEN",
+    broker_token: "INSTRUCTION_TOKEN",
     admins_only: true,
 };
 
@@ -118,7 +118,7 @@ static BILL_PAYMENT: AppInfo = AppInfo {
             admin_only: false,
         },
     ],
-    broker_token: "APP_TOKEN",
+    broker_token: "INSTRUCTION_TOKEN",
     admins_only: false,
 };
 

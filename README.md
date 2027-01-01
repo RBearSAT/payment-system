@@ -18,7 +18,7 @@ and a mock **correspondent bank** pays everything abroad.
              │         │  /money/settlement   → Settlement               │
              │         │  a page              → the frontend's shell     │
              │         └──────┬────────────────────────┬─────────────────┘
-             │                │ session checks         │ JSON (APP_TOKEN + identity token)
+             │                │ session checks         │ JSON (that app's token + identity token)
              │         ┌──────▼─────┐           ┌──────▼─────────┐     ┌──────────┐
              │         │ Identity   │──────────▶│ Postgres       │◀────│ Broker   │
              │         └────────────┘           └────────────────┘     └────┬─────┘
@@ -249,10 +249,12 @@ Every instruction moves money from a **debtor** account (money comes from) to a
 
 ```bash
 # The Broker speaks HTTPS with a certificate from our own CA (see TLS), and every call
-# needs a token: APP_TOKEN as a web app, SETTLEMENT_TOKEN as the Settlement app. Every
-# account and instruction call also needs the person's identity token, which only
-# Identity signs (a component gets one with each session check; it lasts a minute).
-B=https://localhost:8080; CA="--cacert certs/ca.crt"; APP="authorization: Bearer $APP_TOKEN"
+# needs that app's token: INSTRUCTION_TOKEN for a payment, ACCOUNT_TOKEN for a Bank
+# account, EXTERNAL_ACCOUNT_TOKEN for an outside account, MONEY_TOKEN for the ledger
+# and the audit log, SETTLEMENT_TOKEN for the Settlement app. Every account and
+# instruction call also needs the person's identity token, which only Identity signs
+# (a component gets one with each session check; it lasts a minute).
+B=https://localhost:8080; CA="--cacert certs/ca.crt"; APP="authorization: Bearer $INSTRUCTION_TOKEN"
 WHO="x-identity-token: $IDENTITY_TOKEN"
 # Create (the path is the kind: /v1/payments, /v1/transfers, /v1/disbursements,
 # /v1/bill-payments; a body that names one is refused)
@@ -561,6 +563,8 @@ fingerprint keeps them from ever being issued twice.
   created by the migrations in `services/broker/migrations/`.
 
 ```bash
+# Account Management. The payment examples above used INSTRUCTION_TOKEN.
+APP="authorization: Bearer $ACCOUNT_TOKEN"
 # The Bank's own: a deposit, or a credit card (the Broker issues the number)
 curl $CA -X POST $B/v1/bank-accounts -H "$APP" -H "$WHO" -H 'content-type: application/json' \
   -d '{"name": "Jane Doe", "details": {"kind": "deposit", "product_id": 1,
@@ -583,14 +587,16 @@ curl $CA -H "$APP" -H "$WHO" $B/v1/bank-accounts/1/interest       # earned, not 
 curl $CA -H "$APP" -H "$WHO" $B/v1/bank-accounts/1/statements
 curl $CA -H "$APP" -H "$WHO" $B/v1/bank-accounts/1/statements/2026-11
 # (the PDF is the Accounts app's: /accounts/api/accounts/1/statements/2026-11/pdf, signed in)
-# External
+# External accounts
+APP="authorization: Bearer $EXTERNAL_ACCOUNT_TOKEN"
 curl $CA -X POST $B/v1/external-accounts -H "$APP" -H "$WHO" -H 'content-type: application/json' -d '{"name": "Acme",
   "details": {"kind": "us_bank", "routing_number": "021000021", "account_number": "123456789", "account_type": "checking"}}'
 # Other kinds' details:
 #   {"kind": "uk_bank", "sort_code": "12-34-56", "account_number": "31415926"}
 #   {"kind": "eu_bank", "iban": "DE89 3704 0044 0532 0130 00", "bic": "COBADEFFXXX"}
 #   {"kind": "other_bank", "country": "CA", "bic": "ROYCCAT2", "account_number": "0001234567"}  (+ "currency": "CAD")
-# A biller in the directory (anyone; paid by check), then a bill with it
+# Bill Payment: a biller in the directory (anyone; paid by check), then a bill with it
+APP="authorization: Bearer $INSTRUCTION_TOKEN"
 curl $CA -X POST $B/v1/billers -H "$APP" -H "$WHO" -H 'content-type: application/json' \
   -d '{"name": "City Power", "category": "utility", "address": {"line1": "1 Grid Way", "city": "Springfield", "state": "IL", "postal_code": "62701"}}'
 curl $CA -H "$APP" -H "$WHO" "$B/v1/billers?q=power"
@@ -599,8 +605,8 @@ curl $CA -X POST $B/v1/billing-accounts -H "$APP" -H "$WHO" -H 'content-type: ap
 # An admin makes it electronic: its bills are paid by ACH from now on
 curl $CA -X PATCH $B/v1/billers/1 -H "$APP" -H "$WHO" -H 'content-type: application/json' \
   -d '{"bank": {"routing_number": "021000021", "account_number": "7770001112", "account_type": "checking"}}'
-curl $CA -H "$APP" -H "$WHO" "$B/v1/accounts?family=bank,billing"     # every family at once
-curl $CA -X PATCH $B/v1/bank-accounts/1 -H "$APP" -H "$WHO" -H 'content-type: application/json' -d '{"status": "frozen"}'
+curl $CA -H "$APP" -H "$WHO" "$B/v1/accounts?family=bank,billing"     # every family at once: the instruction apps only
+curl $CA -X PATCH $B/v1/bank-accounts/1 -H "authorization: Bearer $ACCOUNT_TOKEN" -H "$WHO" -H 'content-type: application/json' -d '{"status": "frozen"}'
 ```
 
 ### Billers
@@ -717,10 +723,12 @@ back with `balance_minor` and `held_minor`.
   closed that day yet.
 
 ```sh
+APP="authorization: Bearer $ACCOUNT_TOKEN"
 curl $CA -X POST $B/v1/bank-accounts/1/deposits -H "$APP" -H "$WHO" -H 'content-type: application/json' -d '{"amount_minor": 50000, "memo": "branch deposit"}'     # admins
 curl $CA -X POST $B/v1/bank-accounts/2/charges -H "$APP" -H "$WHO" -H 'content-type: application/json' -d '{"amount_minor": 4250, "merchant": "Corner Grocery"}'  # admins, a card
 curl $CA -H "$APP" -H "$WHO" "$B/v1/bank-accounts/1/ledger?limit=50"   # its statement, newest first
-# The Bank's books (admins): trial balance, a GL account's lines, the customers behind a row
+# The Bank's books (admins, Money): trial balance, a GL account's lines, the customers behind a row
+APP="authorization: Bearer $MONEY_TOKEN"
 curl $CA -H "$APP" -H "$WHO" "$B/v1/ledger/trial-balance?as_of=2026-11-30"
 curl $CA -H "$APP" -H "$WHO" "$B/v1/ledger/lines?account=GL:fee-income&from=2026-11-01&to=2026-11-30&limit=50"   # &before=<line id>: older
 curl $CA -H "$APP" -H "$WHO" "$B/v1/ledger/customers?kind=deposits"     # or cards
@@ -835,7 +843,9 @@ origin), `ACH_ODFI_NAME` and `ACH_COMPANY_ID`; at the correspondent, from
   plain (`..`, `//`, encoded dots or slashes: 400) and bodies over 1 MiB (413), and never
   routes `/internal` (Identity's session check). Only Identity's answers may set cookies:
   a `Set-Cookie` from any other component is dropped and logged.
-- **The components** call the Broker with `APP_TOKEN`, and name the signed-in person only
+- **The components** each call the Broker with their own token (`INSTRUCTION_TOKEN`,
+  `ACCOUNT_TOKEN`, `EXTERNAL_ACCOUNT_TOKEN` or `MONEY_TOKEN`), and the Broker allows only
+  the routes that app needs. They name the signed-in person only
   with Identity's token for them (`X-Identity-Token`, 60 seconds, PASETO v4.public). The
   Broker checks it against `IDENTITY_PUBLIC_KEY` (a bad one gets 401), keeps no users of
   its own, and takes no other word for who someone is. Every account and instruction call
@@ -1007,7 +1017,10 @@ cargo run -p identity -- keygen            # Identity's own
 | `FINGERPRINT_KEY` | Broker | spot duplicate accounts, payees at this Bank |
 | `BINDING_KEY` | Broker, Settlement app (the same) | [bindings](#bindings) |
 | `SETTLEMENT_TOKEN` | Broker, Settlement app | the Settlement app's calls |
-| `APP_TOKEN` | Broker, and every component but Settlement | the components' calls to the Broker |
+| `INSTRUCTION_TOKEN` | Broker, instruction-app | Funds Transfer, Disbursements and Bill Payment |
+| `ACCOUNT_TOKEN` | Broker, account-app | the Bank's own accounts |
+| `EXTERNAL_ACCOUNT_TOKEN` | Broker, external-account-app | accounts at other banks |
+| `MONEY_TOKEN` | Broker, money-app | the overview, the activity log and the ledger |
 | `CORRESPONDENT_TOKEN` | Broker, Settlement app, correspondent-mock | calls to the correspondent bank |
 | `BROKER_DB_PASSWORD` | `broker migrate`, Broker | the Broker's own database login |
 | `IDENTITY_SIGNING_KEY` | **Identity only** | signs the identity tokens |
@@ -1137,7 +1150,10 @@ commas); callers only ever send the token itself.
 
 | Token | Checked by | Its `*_OLD` goes in |
 |---|---|---|
-| `APP_TOKEN` | Broker | `k8s/broker-keys.env` |
+| `INSTRUCTION_TOKEN` | Broker | `k8s/broker-keys.env` |
+| `ACCOUNT_TOKEN` | Broker | `k8s/broker-keys.env` |
+| `EXTERNAL_ACCOUNT_TOKEN` | Broker | `k8s/broker-keys.env` |
+| `MONEY_TOKEN` | Broker | `k8s/broker-keys.env` |
 | `SETTLEMENT_TOKEN` | Broker | `k8s/broker-keys.env` |
 | `SESSION_CHECK_TOKEN` | Identity | `k8s/identity-keys.env` |
 | `CORRESPONDENT_TOKEN` | the correspondent (here, the mock) | `k8s/correspondent-keys.env` |
@@ -1151,7 +1167,8 @@ commas); callers only ever send the token itself.
 In Compose, one `.env` serves everyone: set the new token and `*_OLD` together,
 `docker compose up -d`, then remove `*_OLD` and do it again. A service won't start with an
 `*_OLD` that is its own token or shorter than 32 characters, or (the Broker) one shared
-between `APP_TOKEN` and `SETTLEMENT_TOKEN`.
+between `INSTRUCTION_TOKEN`, `ACCOUNT_TOKEN`, `EXTERNAL_ACCOUNT_TOKEN`, `MONEY_TOKEN`
+and `SETTLEMENT_TOKEN`.
 
 ### TLS
 
@@ -1403,7 +1420,8 @@ it won't start, and payments abroad stay off.
 
 ```bash
 # Broker (needs Postgres, SEAL_PUBLIC_KEY, FINGERPRINT_KEY, BINDING_KEY, SETTLEMENT_TOKEN,
-# APP_TOKEN, IDENTITY_PUBLIC_KEY; TLS_CERT / TLS_KEY for HTTPS). First, as the admin:
+# INSTRUCTION_TOKEN, ACCOUNT_TOKEN, EXTERNAL_ACCOUNT_TOKEN, MONEY_TOKEN,
+# IDENTITY_PUBLIC_KEY; TLS_CERT / TLS_KEY for HTTPS). First, as the admin:
 # apply the migrations and set up the broker role; then run it as that role.
 DATABASE_URL='postgres://payments:PASSWORD@localhost:5432/payments?sslmode=verify-full&sslrootcert=certs/ca.crt' \
   BROKER_DB_PASSWORD=... cargo run -p broker -- migrate
@@ -1419,7 +1437,7 @@ cargo run -p identity -- add-admin <your-name>    # same DATABASE_URL; asks for 
 BROKER_URL=https://localhost:8080 BROKER_CA=certs/ca.crt OUTBOX_DIR=./outbox PORT=3004 \
   cargo run -p settlement-app
 
-# A component (needs APP_TOKEN, IDENTITY_URL and SESSION_CHECK_TOKEN)
+# A component (needs its own Broker token, IDENTITY_URL and SESSION_CHECK_TOKEN)
 BROKER_URL=https://localhost:8080 BROKER_CA=certs/ca.crt IDENTITY_URL=http://localhost:3006 PORT=3001 \
   cargo run -p instruction-app
 
@@ -1571,47 +1589,57 @@ dates and windows follow it; session, quote and card-expiry clocks don't. Postgr
 
 ### Broker (internal, port 8080)
 
-Token: **app** = `APP_TOKEN`, **settlement** = `SETTLEMENT_TOKEN`, **none** = open.
-Without the right one: 401 (none or unknown) or 403 (the other token). Every account and
+Token: **instruction** = `INSTRUCTION_TOKEN`, **account** = `ACCOUNT_TOKEN`,
+**external** = `EXTERNAL_ACCOUNT_TOKEN`, **money** = `MONEY_TOKEN`,
+**settlement** = `SETTLEMENT_TOKEN`, **any** = any of those five, **none** = open.
+Without the right one: 401 (none or unknown) or 403 (another app's token). Every account and
 instruction call also needs the person's identity token.
 
 | Method | Path | Token | What |
 |---|---|---|---|
 | GET | `/health`, `/health/db` | none | Process is up; 200 if the database answers, 503 if not |
-| GET | `/status` | either | Broker identity plus a live database check |
-| POST | `/v1/{type}` | app | Create one (`payments`, `transfers`, `disbursements` or `bill-payments`; no `kind` in the body; `fx_quote_id` abroad), or at `instructions` a payment or transfer, whichever it is; 201 (a book transfer comes back `completed`) |
-| GET | `/v1/{type}` | app, settlement | That type, newest first (`instructions`: payments and transfers). `?status=`, `?limit=` (1–200, default 50) |
-| GET | `/v1/{type}/{id}` | app, settlement | Fetch one; 404 if it's another type |
-| POST | `/v1/{type}/{id}/cancel` | app | Cancel a pending one before its window opens (409 after); 403 for a user who didn't submit it |
-| POST | `/v1/{type}/{id}/change` | app | `{amount_minor?, payment_date?}`: change it in place before its window opens (409 after); 403 for a user who didn't submit it, or whose accounts it uses aren't all theirs now |
-| GET | `/v1/transactions`, `/v1/transactions/{id}` | app, settlement | Every type, newest first (`?kind=`, `?status=`, `?limit=`); one, whatever its type |
+| GET | `/status` | any | Broker identity plus a live database check |
+| POST | `/v1/{type}` | instruction | Create one (`payments`, `transfers`, `disbursements` or `bill-payments`; no `kind` in the body; `fx_quote_id` abroad), or at `instructions` a payment or transfer, whichever it is; 201 (a book transfer comes back `completed`) |
+| GET | `/v1/{type}` | instruction | That type, newest first (`instructions`: payments and transfers). `?status=`, `?limit=` (1–200, default 50) |
+| GET | `/v1/{type}/{id}` | instruction | Fetch one; 404 if it's another type |
+| POST | `/v1/{type}/{id}/cancel` | instruction | Cancel a pending one before its window opens (409 after); 403 for a user who didn't submit it |
+| POST | `/v1/{type}/{id}/change` | instruction | `{amount_minor?, payment_date?}`: change it in place before its window opens (409 after); 403 for a user who didn't submit it, or whose accounts it uses aren't all theirs now |
+| GET | `/v1/transactions`, `/v1/transactions/{id}` | instruction, settlement | Every type, newest first (`?kind=`, `?status=`, `?limit=`); one, whatever its type |
 | POST | `/v1/transactions/{id}/result` | settlement | `{"status": "completed" \| "failed"}` for a `submitted` one. ACH and check: a named admin; abroad: the app's poller only |
-| POST | `/v1/fx/quotes` | app | Quote a payment abroad; 201, 503 if the correspondent can't be reached |
-| POST | `/v1/{family}` | app | Open an account (`bank-accounts`, `external-accounts`, `billing-accounts`); 201, or 409 if it's already open |
-| GET | `/v1/{family}`, `/v1/{family}/{id}` | app | That family, newest first (`?status=`, `?limit=`); one (ids are per family) |
-| PATCH | `/v1/{family}/{id}` | app | `{"status": "active" \| "frozen" \| "closed"}`; admins only |
-| POST | `/v1/bank-accounts/{id}/reactivate` | app | Wake a dormant deposit: its owner or an admin; 409 if it isn't dormant |
-| GET | `/v1/bank-accounts/{id}/certificate` | app | A CD: what closing it now would pay (balance, interest to date, penalty, payout); its owner or an admin |
-| PUT | `/v1/bank-accounts/{id}/certificate` | app | `{"at_maturity": "renew" \| "pay_out", "pay_out_to"?}`: what happens when it matures |
-| POST | `/v1/bank-accounts/{id}/certificate/close` | app | `{"pay_to"}`: close it early into one of its owner's checking or savings accounts |
-| GET | `/v1/notices` | app | The signed-in person's own notices, newest first, and how many are unread (`?limit=`, at most 100); 403 with no person |
-| GET | `/v1/notices/unread` | app | How many of their notices are unread |
-| POST | `/v1/notices/read` | app | `{"up_to": id}`: theirs up to that one are read; the unread count after |
-| PUT | `/v1/{family}/{id}/owner` | app | `{"owner": "alice"}`; admins only; 409 if they already have it open, or while someone else has a payment pending on it |
-| GET | `/v1/accounts` | app | Every family, newest first (`?family=bank,external`, `?status=`, `?limit=`) |
-| POST | `/v1/bank-accounts/{id}/deposits` | app | `{"amount_minor", "memo"}`: a cash deposit; admins only |
-| POST | `/v1/bank-accounts/{id}/charges` | app | `{"amount_minor", "merchant"}`: a card purchase, up to its limit; admins only |
-| GET | `/v1/bank-accounts/{id}/ledger` | app | Its statement, newest first, each line with the balance after (`?limit=`) |
-| GET | `/v1/bank-accounts/{id}/interest` | app | A deposit's interest earned and not yet paid, with the days it covers |
-| GET | `/v1/deposit-days` | app | The closed days, newest first, with month ends' interest and fees (admins; `?limit=`, 1-366) |
-| POST | `/v1/deposit-days/close` | app | Close the days waiting now, rather than at the next look (admins) |
-| GET | `/v1/billers?q=` | app | Up to 20 active billers whose name contains `q`; `?mine=true` the asker's private ones; admins: `?review=true`, or no `q` for the whole directory (`?status=`) |
-| GET | `/v1/billers/{id}` | app | One biller; bank details, `added_by` and `duplicate_of` for admins only |
-| POST | `/v1/billers` | app | `{"name", "category", "address"}`, plus `"bank"` (admins); 201, or 409 if it's listed |
-| PATCH | `/v1/billers/{id}` | app | Any of `name`, `category`, `address`, `bank`, `status`; admins only |
-| POST | `/v1/billers/{id}/merge` | app | `{"into"}`: a private biller into a shared one; admins only |
-| GET | `/audit` | app | Recent audit rows (`?actor=`, `?limit=`): a user's own, an admin's everyone's |
-| GET | `/summary` | app | Counts of instructions and accounts, completed volume per kind and currency, files written; for the hub and home page |
+| POST | `/v1/fx/quotes` | instruction | Quote a payment abroad; 201, 503 if the correspondent can't be reached |
+| POST | `/v1/bank-accounts` | account | Open one of the Bank's accounts; 201 |
+| POST | `/v1/external-accounts` | external | Open an account at another bank; 201, or 409 if it's already open |
+| POST | `/v1/billing-accounts` | instruction | Open a bill; 201, or 409 if it's already open |
+| GET | `/v1/bank-accounts`, `/v1/bank-accounts/{id}` | account; instruction may read | That family, newest first (`?status=`, `?limit=`); one (ids are per family). Account Management may also use the subpaths below |
+| GET | `/v1/external-accounts`, `/v1/external-accounts/{id}` | external; instruction may read | Outside accounts, newest first; one |
+| GET | `/v1/billing-accounts`, `/v1/billing-accounts/{id}` | instruction | Bills, newest first; one |
+| PATCH | `/v1/bank-accounts/{id}` | account | `{"status": "active" \| "frozen" \| "closed"}`; admins only |
+| PATCH | `/v1/external-accounts/{id}` | external | `{"status": "active" \| "frozen" \| "closed"}`; admins only |
+| PATCH | `/v1/billing-accounts/{id}` | instruction | `{"status": "active" \| "frozen" \| "closed"}`; admins only |
+| POST | `/v1/bank-accounts/{id}/reactivate` | account | Wake a dormant deposit: its owner or an admin; 409 if it isn't dormant |
+| GET | `/v1/bank-accounts/{id}/certificate` | account | A CD: what closing it now would pay (balance, interest to date, penalty, payout); its owner or an admin |
+| PUT | `/v1/bank-accounts/{id}/certificate` | account | `{"at_maturity": "renew" \| "pay_out", "pay_out_to"?}`: what happens when it matures |
+| POST | `/v1/bank-accounts/{id}/certificate/close` | account | `{"pay_to"}`: close it early into one of its owner's checking or savings accounts |
+| GET | `/v1/notices` | account | The signed-in person's own notices, newest first, and how many are unread (`?limit=`, at most 100); 403 with no person |
+| GET | `/v1/notices/unread` | account | How many of their notices are unread |
+| POST | `/v1/notices/read` | account | `{"up_to": id}`: theirs up to that one are read; the unread count after |
+| PUT | `/v1/bank-accounts/{id}/owner` | account | `{"owner": "alice"}`; admins only; 409 if they already have it open, or while someone else has a payment pending on it |
+| PUT | `/v1/external-accounts/{id}/owner` | external | `{"owner": "alice"}`; admins only |
+| PUT | `/v1/billing-accounts/{id}/owner` | instruction | `{"owner": "alice"}`; admins only |
+| GET | `/v1/accounts` | instruction (any `family`); account only `?family=bank`; external only `?family=external` | Newest first (`?family=`, `?status=`, `?limit=`). Omitting `family` lists every family, and only the instruction apps may |
+| POST | `/v1/bank-accounts/{id}/deposits` | account | `{"amount_minor", "memo"}`: a cash deposit; admins only |
+| POST | `/v1/bank-accounts/{id}/charges` | account | `{"amount_minor", "merchant"}`: a card purchase, up to its limit; admins only |
+| GET | `/v1/bank-accounts/{id}/ledger` | account | Its statement, newest first, each line with the balance after (`?limit=`) |
+| GET | `/v1/bank-accounts/{id}/interest` | account | A deposit's interest earned and not yet paid, with the days it covers |
+| GET | `/v1/deposit-days` | account | The closed days, newest first, with month ends' interest and fees (admins; `?limit=`, 1-366) |
+| POST | `/v1/deposit-days/close` | account | Close the days waiting now, rather than at the next look (admins) |
+| GET | `/v1/billers?q=` | instruction | Up to 20 active billers whose name contains `q`; `?mine=true` the asker's private ones; admins: `?review=true`, or no `q` for the whole directory (`?status=`) |
+| GET | `/v1/billers/{id}` | instruction | One biller; bank details, `added_by` and `duplicate_of` for admins only |
+| POST | `/v1/billers` | instruction | `{"name", "category", "address"}`, plus `"bank"` (admins); 201, or 409 if it's listed |
+| PATCH | `/v1/billers/{id}` | instruction | Any of `name`, `category`, `address`, `bank`, `status`; admins only |
+| POST | `/v1/billers/{id}/merge` | instruction | `{"into"}`: a private biller into a shared one; admins only |
+| GET | `/audit` | money | Recent audit rows (`?actor=`, `?limit=`): a user's own, an admin's everyone's |
+| GET | `/summary` | account, money | Counts of instructions and accounts, completed volume per kind and currency, files written; for the hub and home page |
 | GET | `/settlement` | settlement | Pending per rail and the latest batches |
 | POST | `/settlement/batches` | settlement | `{"rail", "outbox"}`: claim pending instructions (an admin); returns them with sealed numbers and bindings |
 | GET | `/settlement/batches/{id}` | settlement | One batch and its entries, parties masked |

@@ -14,8 +14,9 @@
 //! | GET    | `/v1/transactions/{id}`           | Fetch one, whatever its type                  |
 //! | POST   | `/v1/transactions/{id}/result`    | Record the bank's answer: completed / failed  |
 //!
-//! Who may (see `auth.rs`): the web apps create, list and cancel; the Settlement app
-//! lists, and records the bank's result. Nobody else. Unknown query parameters are
+//! Who may (see `auth.rs`): the instruction apps create, list, cancel and change; the
+//! Settlement app lists every type at `/v1/transactions` and records the bank's result.
+//! Nobody else. Unknown query parameters are
 //! refused (400), so `/v1/payments?kind=transfer` can't quietly mean something else.
 //!
 //! Every instruction records who submitted it (`submitted_by`, from their identity
@@ -265,7 +266,7 @@ async fn create(
     headers: HeaderMap,
     payload: Result<Json<NewTransaction>, JsonRejection>,
 ) -> Result<Response, AppError> {
-    caller.require(Caller::App, "create instructions")?;
+    caller.require(Caller::Instruction, "create instructions")?;
     // Money the Bank pays out (refunds, payroll): admins only.
     if collection.kinds() == [InstructionKind::Disbursement] {
         actor.require_admin("make disbursements")?;
@@ -679,7 +680,7 @@ async fn cancel(
     Extension(actor): Extension<Actor>,
     Path(id): Path<i64>,
 ) -> Result<Json<Instruction>, AppError> {
-    caller.require(Caller::App, "cancel instructions")?;
+    caller.require(Caller::Instruction, "cancel instructions")?;
     // A user cancels only what they submitted; one they can merely see (it touches their
     // account) is 403, and one they can't see is 404.
     let scope = actor.scope()?;
@@ -915,7 +916,7 @@ async fn change(
     Path(id): Path<i64>,
     payload: Result<Json<InstructionChange>, JsonRejection>,
 ) -> Result<Json<Instruction>, AppError> {
-    caller.require(Caller::App, "change instructions")?;
+    caller.require(Caller::Instruction, "change instructions")?;
     let wanted = body(payload)?;
     if wanted.amount_minor.is_none() && wanted.payment_date.is_none() {
         return Err(AppError::BadRequest(

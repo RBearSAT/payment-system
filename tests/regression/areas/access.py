@@ -28,7 +28,8 @@ def access_tests(R):
         check(f"GET {path} without a token (401)", s == 401, str(s))
     s, _, _, _ = broker("GET", "/v1/transactions", token="x" * 44)
     check("an unknown token (401)", s == 401)
-    s, _, _, _ = req(P["broker"], "GET", "/v1/transactions", headers={"authorization": f"Bearer{H.APP_TOKEN}"})
+    s, _, _, _ = req(P["broker"], "GET", "/v1/transactions",
+                     headers={"authorization": f"Bearer{H.INSTRUCTION_TOKEN}"})
     check("'Bearer' without a space (401)", s == 401)
     for path in ("/health", "/health/db"):
         check(f"{path} stays open", broker("GET", path, anon=True)[0] == 200)
@@ -36,7 +37,7 @@ def access_tests(R):
     check("/status without a token (401)", s == 401, str(s))
     check("... and says nothing about the Broker", "hostname" not in str(js) and "database" not in str(js), str(js))
     s, js, _, _ = broker("GET", "/status")
-    check("/status with APP_TOKEN", s == 200 and js["database"]["connected"], str(s))
+    check("/status with a component token", s == 200 and js["database"]["connected"], str(s))
     s, js, _, _ = broker("GET", "/status", auth=True)
     check("/status with SETTLEMENT_TOKEN", s == 200 and js["database"]["connected"], str(s))
     s, js, _, _ = req(P["settlement"], "GET", "/status")
@@ -66,7 +67,33 @@ def access_tests(R):
     check("but can read instructions", s == 200 and js["status"] == "pending")
     s, _, _, _ = broker("POST", f"/v1/payments/{pend['id']}/cancel", anon=True)
     check("cancel without a token (401)", s == 401)
-    check("cancel with the web apps' token", set_status(pend["id"], "cancelled")[0] == 200)
+    check("cancel with the instruction token", set_status(pend["id"], "cancelled")[0] == 200)
+    s, _, _, _ = broker("POST", "/v1/payments", {"amount_minor": 5, "currency": "USD",
+                                                 "debtor_account": R["Jane Doe"],
+                                                 "creditor_account": R["Acme Supplies"],
+                                                 "reference": "as-account"}, token=H.ACCOUNT_TOKEN)
+    check("the Accounts token can't create a payment (403)", s == 403, str(s))
+    s, _, _, _ = broker("POST", "/v1/bank-accounts", {"name": "Not theirs", "details": {"kind": "deposit",
+                                                                                         "account_type": "checking"}},
+                        token=H.INSTRUCTION_TOKEN, user="alice")
+    check("the instruction token can't open a Bank account (403)", s == 403, str(s))
+    s, _, _, _ = broker("GET", "/v1/accounts?limit=1", token=H.ACCOUNT_TOKEN)
+    check("the Accounts token can't list every family (403)", s == 403, str(s))
+    s, _, _, _ = broker("GET", "/v1/accounts?family=bank&limit=1", token=H.ACCOUNT_TOKEN)
+    check("... but can list bank accounts", s == 200, str(s))
+    s, _, _, _ = broker("GET", "/v1/accounts?family=external&limit=1", token=H.ACCOUNT_TOKEN)
+    check("... and not external ones (403)", s == 403, str(s))
+    s, _, _, _ = broker("GET", "/v1/accounts?limit=1", token=H.EXTERNAL_ACCOUNT_TOKEN)
+    check("the external-accounts token can't list every family (403)", s == 403, str(s))
+    s, _, _, _ = broker("GET", "/audit?limit=1", token=H.MONEY_TOKEN, user="alice")
+    check("the Money token can read the audit log", s == 200, str(s))
+    s, _, _, _ = broker("POST", "/v1/payments", {"amount_minor": 5, "currency": "USD",
+                                                 "debtor_account": R["Jane Doe"],
+                                                 "creditor_account": R["Acme Supplies"],
+                                                 "reference": "as-money"}, token=H.MONEY_TOKEN)
+    check("the Money token can't create a payment (403)", s == 403, str(s))
+    s, _, _, _ = broker("GET", "/audit?limit=1", token=H.ACCOUNT_TOKEN, user="alice")
+    check("the Accounts token can't read the audit log (403)", s == 403, str(s))
 
     start("Web apps: sessions")
     for app in ("money", "instructions", "disbursements", "billpay", "accounts", "external", "settlement"):

@@ -143,7 +143,7 @@ async fn create_quote(
     Extension(actor): Extension<Actor>,
     payload: Result<Json<NewQuote>, JsonRejection>,
 ) -> Result<(StatusCode, Json<Quote>), AppError> {
-    caller.require(Caller::App, "quote payments abroad")?;
+    caller.require(Caller::Instruction, "quote payments abroad")?;
     let person = actor.user()?.to_string();
     // A user is quoted only between their own accounts, like the payment itself.
     let scope = actor.scope()?;

@@ -7,10 +7,10 @@
 //! Keys (see `settlement-app keygen`): `SEAL_PUBLIC_KEY` seals account numbers (the
 //! Broker can't open them), `FINGERPRINT_KEY` spots duplicate accounts (and, during a
 //! rotation, `FINGERPRINT_KEY_OLD` the key the stored fingerprints still use: see
-//! `fingerprint_key.rs` and `rotation.rs`), and two tokens
-//! say who's calling: `APP_TOKEN` (the web apps) and `SETTLEMENT_TOKEN` (the Settlement
-//! app). See `auth.rs` for what each may do. `IDENTITY_PUBLIC_KEY` (from `identity keygen`)
-//! checks the identity tokens the components send for the person signed in.
+//! `fingerprint_key.rs` and `rotation.rs`), and one token per caller:
+//! `INSTRUCTION_TOKEN`, `ACCOUNT_TOKEN`, `EXTERNAL_ACCOUNT_TOKEN`, `MONEY_TOKEN` and
+//! `SETTLEMENT_TOKEN`. See `auth.rs` for what each may do. `IDENTITY_PUBLIC_KEY` (from
+//! `identity keygen`) checks the identity tokens the components send for the person signed in.
 
 mod account_checks;
 mod accounts;
@@ -68,7 +68,10 @@ pub struct Keys {
     pub binder: sealing::Binder,
     /// Each with the one it's replacing, during a change (`*_OLD`).
     pub settlement_token: common::shared_token::SharedToken,
-    pub app_token: common::shared_token::SharedToken,
+    pub instruction_token: common::shared_token::SharedToken,
+    pub account_token: common::shared_token::SharedToken,
+    pub external_account_token: common::shared_token::SharedToken,
+    pub money_token: common::shared_token::SharedToken,
     /// Checks Identity's tokens: who is signed in, in Identity's own words.
     pub identity: common::identity_token::Verifier,
 }
@@ -85,11 +88,29 @@ impl Keys {
             common::shared_token::SharedToken::from_env(name)
         };
         let settlement_token = token("SETTLEMENT_TOKEN")?;
-        let app_token = token("APP_TOKEN")?;
-        if settlement_token.overlaps(&app_token) {
-            anyhow::bail!("APP_TOKEN and SETTLEMENT_TOKEN (and their *_OLD) must be different");
+        let instruction_token = token("INSTRUCTION_TOKEN")?;
+        let account_token = token("ACCOUNT_TOKEN")?;
+        let external_account_token = token("EXTERNAL_ACCOUNT_TOKEN")?;
+        let money_token = token("MONEY_TOKEN")?;
+        let callers = [
+            &settlement_token,
+            &instruction_token,
+            &account_token,
+            &external_account_token,
+            &money_token,
+        ];
+        for (i, left) in callers.iter().enumerate() {
+            for right in callers.iter().skip(i + 1) {
+                if left.overlaps(right) {
+                    anyhow::bail!(
+                        "{} and {} (and their *_OLD) must be different",
+                        left.name(),
+                        right.name()
+                    );
+                }
+            }
         }
-        for t in [&settlement_token, &app_token] {
+        for t in callers {
             if t.retired() > 0 {
                 tracing::info!(
                     token = t.name(),
@@ -109,7 +130,10 @@ impl Keys {
                 .filter(|v| !v.is_empty()),
             binder: sealing::Binder::from_env().map_err(|e| anyhow::anyhow!(e))?,
             settlement_token,
-            app_token,
+            instruction_token,
+            account_token,
+            external_account_token,
+            money_token,
             identity: common::identity_token::Verifier::from_base64(
                 &var("IDENTITY_PUBLIC_KEY").map_err(|_| {
                     anyhow::anyhow!("IDENTITY_PUBLIC_KEY must be set (from `identity keygen`)")

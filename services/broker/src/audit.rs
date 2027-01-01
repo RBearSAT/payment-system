@@ -6,7 +6,7 @@
 //! without its row or a row without its change. The Broker's database role may only add
 //! and read these rows: not change or delete them.
 //!
-//! `GET /audit?limit=&actor=` lists the newest first, for the web apps (the Money hub's
+//! `GET /audit?limit=&actor=` lists the newest first, for Money (`MONEY_TOKEN`; the hub's
 //! Activity page). An admin sees everyone's; a user only their own (asking for someone
 //! else's is 403).
 

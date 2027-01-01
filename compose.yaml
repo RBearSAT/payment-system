@@ -27,16 +27,18 @@ x-hardened: &hardened
   security_opt: ["no-new-privileges:true"]
   mem_limit: 128m
 
+x-web-env: &web-env
+  BROKER_URL: https://broker:8080
+  BROKER_CA: /certs/ca.crt
+  IDENTITY_URL: http://identity:3000
+  SESSION_CHECK_TOKEN: ${SESSION_CHECK_TOKEN}
+  RUST_LOG: ${RUST_LOG:-info}
+
 x-app: &web-app
   <<: *hardened
   restart: unless-stopped
   environment:
-    BROKER_URL: https://broker:8080
-    BROKER_CA: /certs/ca.crt
-    IDENTITY_URL: http://identity:3000
-    SESSION_CHECK_TOKEN: ${SESSION_CHECK_TOKEN}
-    RUST_LOG: ${RUST_LOG:-info}
-    APP_TOKEN: ${APP_TOKEN}
+    <<: *web-env
   volumes:
     - *ca
   networks: [apps]
@@ -93,7 +95,7 @@ services:
       ACCOUNTS_INTERNAL_URL: http://account-app:3000
       SETTLEMENT_INTERNAL_URL: http://settlement-app:3000
       RUST_LOG: ${RUST_LOG:-info}
-      APP_TOKEN: ${APP_TOKEN}
+      MONEY_TOKEN: ${MONEY_TOKEN}
     volumes:
       - *ca
     networks: [apps]
@@ -107,16 +109,25 @@ services:
     <<: *web-app
     build: { context: ., args: { SERVICE: instruction-app } }
     image: paysys-instruction-app:latest
+    environment:
+      <<: *web-env
+      INSTRUCTION_TOKEN: ${INSTRUCTION_TOKEN}
 
   account-app:
     <<: *web-app
     build: { context: ., args: { SERVICE: account-app } }
     image: paysys-account-app:latest
+    environment:
+      <<: *web-env
+      ACCOUNT_TOKEN: ${ACCOUNT_TOKEN}
 
   external-account-app:
     <<: *web-app
     build: { context: ., args: { SERVICE: external-account-app } }
     image: paysys-external-account-app:latest
+    environment:
+      <<: *web-env
+      EXTERNAL_ACCOUNT_TOKEN: ${EXTERNAL_ACCOUNT_TOKEN}
 
   # The only holder of the private key; writes transaction files to its own volume.
   settlement-app:
@@ -141,7 +152,6 @@ services:
       BINDING_KEY: ${BINDING_KEY}
       BINDING_KEY_OLD: ${BINDING_KEY_OLD:-}
       SETTLEMENT_TOKEN: ${SETTLEMENT_TOKEN}
-      # Its own token instead of APP_TOKEN.
       # Bacs, SEPA and wire files go to the correspondent bank, over HTTPS.
       CORRESPONDENT_URL: https://correspondent-mock:3000
       CORRESPONDENT_TOKEN: ${CORRESPONDENT_TOKEN}
@@ -231,10 +241,16 @@ services:
       BINDING_KEY: ${BINDING_KEY}
       BINDING_KEY_OLD: ${BINDING_KEY_OLD:-}
       SETTLEMENT_TOKEN: ${SETTLEMENT_TOKEN}
-      APP_TOKEN: ${APP_TOKEN}
+      INSTRUCTION_TOKEN: ${INSTRUCTION_TOKEN}
+      ACCOUNT_TOKEN: ${ACCOUNT_TOKEN}
+      EXTERNAL_ACCOUNT_TOKEN: ${EXTERNAL_ACCOUNT_TOKEN}
+      MONEY_TOKEN: ${MONEY_TOKEN}
       # Only while a token is changed (README: Rotating tokens).
       SETTLEMENT_TOKEN_OLD: ${SETTLEMENT_TOKEN_OLD:-}
-      APP_TOKEN_OLD: ${APP_TOKEN_OLD:-}
+      INSTRUCTION_TOKEN_OLD: ${INSTRUCTION_TOKEN_OLD:-}
+      ACCOUNT_TOKEN_OLD: ${ACCOUNT_TOKEN_OLD:-}
+      EXTERNAL_ACCOUNT_TOKEN_OLD: ${EXTERNAL_ACCOUNT_TOKEN_OLD:-}
+      MONEY_TOKEN_OLD: ${MONEY_TOKEN_OLD:-}
       IDENTITY_PUBLIC_KEY: ${IDENTITY_PUBLIC_KEY}
       # Exchange rates for quotes abroad, checked against the internal CA.
       CORRESPONDENT_URL: https://correspondent-mock:3000
