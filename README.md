@@ -882,13 +882,11 @@ with **its own database** (`identity`, on the same Postgres) and its own role.
 - **Back where you were.** A page without a session sends the browser to
   `/identity/sign-in?return=<path>`, and back afterwards. Only paths on this host under
   `RETURN_PREFIXES` (default `/`) are followed.
-- **Every component checks the session** with Identity (`crates/common/src/session.rs`).
-  A page may use a good answer for at most 10 seconds (never past the session's end).
-  A change asks Identity again before it is carried out, and a refusal forgets that
-  answer, so a sign-out, disable, demotion, or password change is not carried out on a
-  remembered session. A page can still be served from the previous answer for up to 10
-  seconds. If Identity can't be reached, a change is refused and a page with nothing
-  remembered lets no one in (503).
+- **Every component checks the session** with Identity (`crates/common/src/session.rs`)
+  on every request, including a page. A sign-out, disable, demotion, or password change
+  is seen on the next request. If Identity can't be reached, the request is refused
+  (503). Checking counts as activity, and Identity writes that down at most once a
+  minute, so a session still ends 20 minutes after it was last used.
 - **Checking a session.** Components `POST /internal/sessions/validate` with
   `{"session": "<cookie value>"}` and `Authorization: Bearer <SESSION_CHECK_TOKEN>`. A good
   session answers 200 with `user`, `role`, `expires_at` and a 60-second identity token for
@@ -1346,8 +1344,14 @@ After changing code, rebuild and restart:
 docker compose build                                       # or one service: docker compose build broker
 kubectl -n payment-system rollout restart deploy/broker    # restart whichever you rebuilt
 kubectl -n payment-system logs -f deploy/broker            # follow logs
-# A local connection needs the admin password. The pod's environment has it.
-kubectl -n payment-system exec -it db-0 -- sh -c 'PGPASSWORD="$POSTGRES_PASSWORD" exec psql -U "$POSTGRES_USER" "$POSTGRES_DB"'
+# A local connection needs the admin password. The running pod does not have it;
+# the prepare container's secret does. The name has a content hash. The password
+# goes in on stdin and is kept in a file removed when psql exits. It is not a
+# command argument.
+SECRET=$(kubectl -n payment-system get sts db -o jsonpath='{.spec.template.spec.initContainers[0].env[0].valueFrom.secretKeyRef.name}')
+kubectl -n payment-system get secret "$SECRET" -o jsonpath='{.data.POSTGRES_PASSWORD}' | base64 -d \
+  | kubectl -n payment-system exec -i db-0 -- bash -c 'umask 077; IFS= read -r pw || [ -n "$pw" ]; pw=${pw//\\/\\\\}; pw=${pw//:/\\:}; printf "*:*:*:payments:%s\n" "$pw" > /tmp/psql.pgpass'
+kubectl -n payment-system exec -it db-0 -- bash -c 'trap "rm -f /tmp/psql.pgpass" EXIT; PGPASSFILE=/tmp/psql.pgpass psql -U payments payments'
 kubectl delete -k k8s/                                     # remove it all, INCLUDING the database volume
 ```
 

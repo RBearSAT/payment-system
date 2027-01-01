@@ -162,19 +162,12 @@ def users_tests():
     carol = session_for("carol", carol_pw)
     check("re-enabled, she signs in and carries on", carol and bank("GET", ft, carol)[0] == 200)
 
-    # A page by itself still catches up within 10 s: nothing has asked Identity again.
+    # The disbursements page asks Identity itself, so a sign-out is visible on the next read.
     dis = "/money/disbursements/api/disbursements"
     bank("GET", dis, carol)
     s, _, _, _ = bank("POST", "/identity/sign-out", carol)
-    started = time.monotonic()
-    while True:
-        s, _, _, _ = bank("GET", dis, carol)
-        if s == 401 or time.monotonic() - started > 20:
-            break
-        time.sleep(0.5)
-    took = time.monotonic() - started
-    check("signing out at the Bank reaches a component's page within 10 s",
-          s == 401 and took <= 11, f"{s} after {took:.1f} s")
+    s, _, _, _ = bank("GET", dis, carol)
+    check("signing out at the Bank reaches a component's page at once", s == 401, str(s))
     check("passwords never appear in any app's log",
           not any(carol_pw in open(os.path.join(H.WORK, f), encoding="utf-8", errors="replace").read()
                   for f in os.listdir(H.WORK) if f.endswith(".log")))
