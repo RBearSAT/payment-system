@@ -153,9 +153,13 @@ def interest_tests(R):
     check("... each of them once", days == str((month2_end - today).days + 1), days)
     s, js, _, _ = broker("GET", DAYS + "?limit=366", user="alice")
     ends = {d["day"]: d["month_end"] for d in (js or []) if d["month_end"]}
+    # A month end closed before these deposits existed (yesterday, when today is the
+    # 1st) has nothing paid. Judge the two months this test closed.
+    paid = (str(month1_end), str(month2_end))
     check("... and the two month ends say what they paid and charged",
-          s == 200 and set(ends) >= {str(month1_end), str(month2_end)}
-          and all(m["interest_paid_minor"] > 0 and m["interest_paid_to"] > 0 for m in ends.values())
+          s == 200 and all(day in ends for day in paid)
+          and all(ends[day]["interest_paid_minor"] > 0 and ends[day]["interest_paid_to"] > 0
+                  for day in paid)
           and ends[str(month2_end)]["fees_charged"] >= 1 and ends[str(month2_end)]["fees_waived"] >= 1,
           str(ends)[:400])
 
