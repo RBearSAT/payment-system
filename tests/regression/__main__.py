@@ -28,6 +28,7 @@ from .areas.leak import leak_tests
 from .areas.ledger import ledger_tests
 from .areas.migration import migration_tests, past_migration_tests
 from .areas.owners import owner_tests
+from .areas.pace import pace_tests
 from .areas.payment_dates import payment_date_tests
 from .areas.products import deposit_product_tests
 from .areas.recovery import recovery_tests
@@ -54,6 +55,7 @@ STEPS = [
     ("recovery", lambda c: recovery_tests(c["R"], c["outbox"]), ("settlement",)),
     ("stuck-batches", lambda c: stuck_batch_tests(c["R"]), ("settlement", "fx")),
     ("idempotency", lambda c: idempotency_tests(c["R"]), ()),
+    ("pace", lambda c: pace_tests(c["R"]), ()),
     ("migration", lambda c: (migration_tests(c["keys"], c["R"]), past_migration_tests()), ("settlement",)),
     ("settlement-api", lambda c: settlement_api_tests(c["R"]), ("settlement",)),
     ("ledger", lambda c: ledger_tests(c["R"]), ("settlement",)),
@@ -94,7 +96,7 @@ STEPS = [
 # runs what its areas need, and "leak" last, which scans everything that shard did. Each
 # shard's areas take about 60s on CI (`time:` at the end of a run shows them).
 SHARDS = [
-    ("audit", "identity", "tls", "access", "database", "deposit-close", "idempotency", "notices"),
+    ("audit", "identity", "tls", "access", "database", "deposit-close", "idempotency", "pace", "notices"),
     ("owners", "settlement", "book", "billers", "migration", "products", "funding", "interest", "dormancy", "certificates", "tokens",
      "rotation", "fingerprint-recovery"),
     ("fx", "correspondent", "recovery", "stuck-batches", "settlement-api", "ledger", "payment-dates",

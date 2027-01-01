@@ -470,6 +470,8 @@ pub enum PageError {
     Unavailable(String),
     /// Too many sign-in attempts; the message says how long to wait.
     TooManyAttempts(String),
+    /// Too many payments started; the message says how long to wait.
+    TooFast(String),
     Internal,
 }
 
@@ -567,6 +569,12 @@ impl PageError {
                 StatusCode::TOO_MANY_REQUESTS,
                 "too_many_attempts",
                 "Too many sign-in attempts",
+                format!("{}.", capitalize(&msg)),
+            ),
+            PageError::TooFast(msg) => (
+                StatusCode::TOO_MANY_REQUESTS,
+                "too_many_requests",
+                "Too many requests",
                 format!("{}.", capitalize(&msg)),
             ),
             PageError::Internal => (

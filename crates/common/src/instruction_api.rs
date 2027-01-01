@@ -13,12 +13,17 @@
 //! The page makes each form's idempotency key (a UUID), and keeps it through a refusal
 //! or a quote, so the same form sent twice makes one instruction. A create or a confirm
 //! without a usable key is refused: the server does not invent one. A refusal is a 400
-//! saying why (the form keeps what was typed). The rules and words are
-//! [`instruction_pages`]' step functions.
+//! saying why (the form keeps what was typed). Starting too many in a minute is a 429
+//! ([`crate::pace`]). The rules and words are [`instruction_pages`]' step functions.
+
+use std::{sync::LazyLock, time::Instant};
 
 use axum::{
     Json, Router,
-    extract::{Path, Query, State},
+    extract::{Path, Query, Request, State},
+    http::Method,
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
     routing::{get, post},
 };
 use serde::{Deserialize, Serialize};
@@ -31,9 +36,13 @@ use crate::{
         self as ip, ConfirmForm, Confirmed, InstructionPages, LIST_LIMIT, NewForm, Step,
     },
     instructions::{Instruction, InstructionStatus},
+    pace::{self, Pace},
+    users,
     webapi::{ApiError, Done, HeaderLink},
-    webapp::{AppContext, PageError, capitalize},
+    webapp::{self, AppContext, PageError, capitalize},
 };
+
+static PACE: LazyLock<Pace> = LazyLock::new(Pace::from_env);
 
 pub fn routes(pages: &'static InstructionPages) -> Router<AppContext> {
     Router::new()
@@ -54,6 +63,52 @@ pub fn routes(pages: &'static InstructionPages) -> Router<AppContext> {
             &format!("/{}/{{id}}/change", pages.slug),
             post(move |State(ctx), Path(id), Json(form)| change(pages, ctx, id, form)),
         )
+        .layer(middleware::from_fn(pace_creates))
+}
+
+/// A create or a confirm. Cancelling or changing one is not limited.
+///
+/// This runs inside the API router, nested at `{base}/api`, so the path is what remains
+/// (`/transfers`, `/transfers/confirm`). The public path is accepted too.
+fn creates_money(path: &str) -> bool {
+    let rest = path
+        .split_once("/api/")
+        .map(|(_, rest)| rest)
+        .unwrap_or_else(|| path.trim_start_matches('/'));
+    let mut parts = rest.split('/');
+    let Some(slug) = parts.next().filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    if !matches!(slug, "transfers" | "disbursements" | "bill-payments") {
+        return false;
+    }
+    match parts.next() {
+        None => true,
+        Some("confirm") => parts.next().is_none(),
+        Some(_) => false,
+    }
+}
+
+/// Count a create or a confirm, and refuse it once this sign-in or address has started
+/// too many in a minute. The session check has already run: a missing sign-in is refused.
+async fn pace_creates(request: Request, next: Next) -> Response {
+    if request.method() != Method::POST || !creates_money(request.uri().path()) {
+        return next.run(request).await;
+    }
+    let Some(user) = users::acting_user() else {
+        return ApiError::SignIn.into_response();
+    };
+    let address = webapp::client_address(&request, pace::behind_proxy()).map(|ip| ip.to_string());
+    match PACE.allow(&user, address.as_deref(), Instant::now()) {
+        Ok(()) => next.run(request).await,
+        Err(_) => {
+            tracing::warn!(user = %user, "refused: too many payments started");
+            ApiError::Page(PageError::TooFast(
+                "too many payments were started. Wait a minute and try again".into(),
+            ))
+            .into_response()
+        }
+    }
 }
 
 /// `GET /api/{slug}`: what the page shows, and how it talks about them.
@@ -399,5 +454,48 @@ async fn cancel(
             id: id.to_string(),
         })),
         Some(why) => Err(refused(why)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::creates_money;
+
+    #[test]
+    fn only_creating_or_confirming_a_payment_is_limited() {
+        // The middleware sees the path left after `{base}/api` is stripped. The public
+        // path is what a browser asks the Bank for.
+        for path in [
+            "/transfers",
+            "/transfers/confirm",
+            "/disbursements",
+            "/disbursements/confirm",
+            "/bill-payments",
+            "/bill-payments/confirm",
+            "/money/transfers/api/transfers",
+            "/money/transfers/api/transfers/confirm",
+            "/money/disbursements/api/disbursements",
+            "/money/bill-payments/api/bill-payments",
+            "/money/bill-payments/api/bill-payments/confirm",
+        ] {
+            assert!(creates_money(path), "{path}");
+        }
+        for path in [
+            "/transfers/1/cancel",
+            "/transfers/1/change",
+            "/bills",
+            "/billers",
+            "/billers/2",
+            "/app",
+            "/health",
+            "/money/transfers/api/transfers/1/cancel",
+            "/money/transfers/api/transfers/1/change",
+            "/money/bill-payments/api/bills",
+            "/money/bill-payments/api/billers",
+            "/money/bill-payments/api/billers/2",
+            "/money/transfers/api/app",
+        ] {
+            assert!(!creates_money(path), "{path}");
+        }
     }
 }

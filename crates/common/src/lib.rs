@@ -69,6 +69,7 @@ pub mod ledger;
 pub mod money;
 pub mod notices;
 pub mod owner_groups;
+pub mod pace;
 pub mod products;
 pub mod request_id;
 pub mod sensitive;

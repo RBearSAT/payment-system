@@ -46,7 +46,7 @@ use crate::{
 pub struct ApiErrorBody {
     /// What went wrong, for code: `sign_in`, `not_found`, `bad_request`, `forbidden`,
     /// `admins_only`, `identity_unavailable`, `unavailable`, `too_many_attempts`,
-    /// `json_only`, `method_not_allowed`, `too_large` or `internal`.
+    /// `too_many_requests`, `json_only`, `method_not_allowed`, `too_large` or `internal`.
     pub error: String,
     /// A heading for people ("Can't do that").
     pub title: String,

@@ -290,6 +290,10 @@ def api_tests():
         check("... one letter: a 400 that says why", s == 400 and js["error"] == "bad_request", f"{s} {js}")
         s, js, _, _ = req(b, "GET", f"{bp}/billers/{biller_id}", headers=bob_h)
         check("... and one biller, to add a bill with", s == 200 and js["name"] == biller_name, f"{s} {js}")
+        bot_h = {"cookie": f"__Host-session={session_for('regress-bot', H.USER_PW['regress-bot'])}"}
+        s, js, _, _ = req(b, "GET", f"{bp}/billers/{biller_id}", headers=bot_h)
+        check("... a shared biller is visible to every signed-in customer",
+              s == 200 and js["name"] == biller_name, f"{s} {js}")
         s, js, _, _ = req(b, "POST", f"{bp}/bills", body={"biller_id": int(biller_id), "customer_number": "55012345",
                                                           "nickname": "API bill", "owner": ""}, headers=bob_h)
         bill_id = (js or {}).get("id")
@@ -319,6 +323,13 @@ def api_tests():
     priv = (js or {}).get("id")
     check(f"POST {bp}/billers as bob: private, paid by check, and it says so",
           s == 200 and priv and "added for you only, paid by check" in js["message"], f"{s} {js}")
+    bot_h = {"cookie": f"__Host-session={session_for('regress-bot', H.USER_PW['regress-bot'])}"}
+    s, js, _, _ = req(b, "GET", f"{bp}/billers/{priv}", headers=bot_h)
+    check("... someone else's private biller is missing (404)",
+          priv and s == 404 and (js or {}).get("error") == "not_found", f"{s} {js}")
+    s, js, _, _ = req(b, "GET", f"{bp}/billers/{priv}", headers=bob_h)
+    check("... and bob can still open his own",
+          s == 200 and (js or {}).get("name", "").startswith("Api Water"), f"{s} {js}")
     s, js, _, _ = req(b, "GET", f"{bp}/directory", headers=bob_h)
     check(f"{bp}/directory for bob: his biller waiting for review, no directory list, the choices",
           s == 200 and js["admin"] is False and js["rows"] == [] and any(m["id"] == priv for m in js["mine"])
