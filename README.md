@@ -1192,9 +1192,11 @@ service is given it.
 | Broker, Settlement app → correspondent | HTTPS (`correspondent-mock.crt`), trusting only `ca.crt`. This hop carries the files abroad, with full account numbers |
 | browser → Bank (Compose) | plain HTTP, published on 127.0.0.1 only: it never leaves your machine |
 
-In Kubernetes nothing crosses the cluster network unencrypted. Every service serves HTTPS
-whenever `TLS_CERT` and `TLS_KEY` are set; without them (only sensible for `cargo run`)
-it serves plain HTTP, and its callers log a warning.
+In Kubernetes nothing crosses the cluster network unencrypted. Compose is the same on
+every hop above except the last: the browser reaches the Bank over plain HTTP, and only
+on 127.0.0.1. Every service serves HTTPS whenever `TLS_CERT` and `TLS_KEY` are set;
+without them (only sensible for `cargo run`) it serves plain HTTP, and its callers log
+a warning.
 
 **Post-quantum key exchange.** The services' TLS (rustls on `aws-lc-rs`, set up by
 `common::server::install_crypto`) offers the hybrid X25519MLKEM768 first and falls back to
@@ -1412,9 +1414,10 @@ with no way out) that only the Broker and Identity join. The mock correspondent 
 with the Broker and the Settlement app on `correspondent`; without `CORRESPONDENT_TOKEN`
 it won't start, and payments abroad stay off.
 
-> **Linux hosts:** `certgen` writes the keys owner-only (0600), but the Broker runs as
-> user 10001 and Postgres as 999 in their containers. Give them their keys first:
-> `sudo chown 10001 certs/broker.key && sudo chown 999 certs/db.key`.
+> **Linux hosts:** `certgen` writes the keys owner-only (0600). The services run as
+> user 10001, Postgres as 999, and the frontend's nginx as 101. Give them their keys
+> first:
+> `sudo chown 10001 certs/broker.key certs/identity.key certs/instruction-app.key certs/account-app.key certs/external-account-app.key certs/money-app.key certs/settlement-app.key && sudo chown 999 certs/db.key && sudo chown 101 certs/frontend.key`.
 
 ### A service with `cargo run`
 

@@ -13,9 +13,11 @@
 #   correspondent: the Broker, the Settlement app and the MOCK correspondent bank only
 #         (internal): the other apps can't reach it, and it can't reach anything else.
 #
-# TLS (certificates from `settlement-app certgen certs`, see the README): the apps call
-# the Broker over HTTPS and trust only certs/ca.crt; the Broker connects to Postgres with
-# sslmode=verify-full, and Postgres refuses connections without TLS.
+# TLS (certificates from `settlement-app certgen certs`, see the README): the Bank calls
+# Identity, the components and the frontend over HTTPS and trusts only certs/ca.crt; the
+# apps call the Broker the same way; the Broker connects to Postgres with
+# sslmode=verify-full, and Postgres refuses connections without TLS. The browser still
+# reaches the Bank over plain HTTP, on 127.0.0.1 only.
 
 x-ca: &ca ./certs/ca.crt:/certs/ca.crt:ro
 
@@ -30,7 +32,7 @@ x-hardened: &hardened
 x-web-env: &web-env
   BROKER_URL: https://broker:8080
   BROKER_CA: /certs/ca.crt
-  IDENTITY_URL: http://identity:3000
+  IDENTITY_URL: https://identity:3000
   SESSION_CHECK_TOKEN: ${SESSION_CHECK_TOKEN}
   RUST_LOG: ${RUST_LOG:-info}
 
@@ -56,11 +58,14 @@ services:
     ports: ["127.0.0.1:${BANK_PORT:-8000}:3000"]
     environment:
       FUNCTIONS_FILE: /config/functions.toml
-      IDENTITY_URL: http://identity:3000
+      IDENTITY_URL: https://identity:3000
       SESSION_CHECK_TOKEN: ${SESSION_CHECK_TOKEN}
+      # The components are https (checked against this CA, and by name).
+      BROKER_CA: /certs/ca.crt
       RUST_LOG: ${RUST_LOG:-info}
     volumes:
       - ./services/bank/functions.compose.toml:/config/functions.toml:ro
+      - *ca
     networks: [apps]
     depends_on:
       - identity
@@ -73,9 +78,14 @@ services:
     build: { context: ./frontend }
     image: paysys-frontend:latest
     restart: unless-stopped
-    mem_limit: 32m
+    mem_limit: 64m
     # nginx's pid file and temporary files: the rest is read-only.
     tmpfs: [/tmp]
+    # HTTPS, the same certificate Kubernetes mounts. The image's own config is plain HTTP.
+    volumes:
+      - ./k8s/frontend/nginx-tls.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./certs/frontend.crt:/certs/frontend.crt:ro
+      - ./certs/frontend.key:/certs/frontend.key:ro
     networks: [apps]
 
   money-app:
@@ -86,18 +96,22 @@ services:
     environment:
       BROKER_URL: https://broker:8080
       BROKER_CA: /certs/ca.crt
-      IDENTITY_URL: http://identity:3000
+      IDENTITY_URL: https://identity:3000
       SESSION_CHECK_TOKEN: ${SESSION_CHECK_TOKEN}
-      INSTRUCTIONS_INTERNAL_URL: http://instruction-app:3000
-      DISBURSEMENTS_INTERNAL_URL: http://instruction-app:3000
-      BILL_PAYMENTS_INTERNAL_URL: http://instruction-app:3000
-      EXTERNAL_ACCOUNTS_INTERNAL_URL: http://external-account-app:3000
-      ACCOUNTS_INTERNAL_URL: http://account-app:3000
-      SETTLEMENT_INTERNAL_URL: http://settlement-app:3000
+      INSTRUCTIONS_INTERNAL_URL: https://instruction-app:3000
+      DISBURSEMENTS_INTERNAL_URL: https://instruction-app:3000
+      BILL_PAYMENTS_INTERNAL_URL: https://instruction-app:3000
+      EXTERNAL_ACCOUNTS_INTERNAL_URL: https://external-account-app:3000
+      ACCOUNTS_INTERNAL_URL: https://account-app:3000
+      SETTLEMENT_INTERNAL_URL: https://settlement-app:3000
+      TLS_CERT: /certs/money-app.crt
+      TLS_KEY: /certs/money-app.key
       RUST_LOG: ${RUST_LOG:-info}
       MONEY_TOKEN: ${MONEY_TOKEN}
     volumes:
       - *ca
+      - ./certs/money-app.crt:/certs/money-app.crt:ro
+      - ./certs/money-app.key:/certs/money-app.key:ro
     networks: [apps]
     depends_on:
       - broker
@@ -112,6 +126,12 @@ services:
     environment:
       <<: *web-env
       INSTRUCTION_TOKEN: ${INSTRUCTION_TOKEN}
+      TLS_CERT: /certs/instruction-app.crt
+      TLS_KEY: /certs/instruction-app.key
+    volumes:
+      - *ca
+      - ./certs/instruction-app.crt:/certs/instruction-app.crt:ro
+      - ./certs/instruction-app.key:/certs/instruction-app.key:ro
 
   account-app:
     <<: *web-app
@@ -120,6 +140,12 @@ services:
     environment:
       <<: *web-env
       ACCOUNT_TOKEN: ${ACCOUNT_TOKEN}
+      TLS_CERT: /certs/account-app.crt
+      TLS_KEY: /certs/account-app.key
+    volumes:
+      - *ca
+      - ./certs/account-app.crt:/certs/account-app.crt:ro
+      - ./certs/account-app.key:/certs/account-app.key:ro
 
   external-account-app:
     <<: *web-app
@@ -128,6 +154,12 @@ services:
     environment:
       <<: *web-env
       EXTERNAL_ACCOUNT_TOKEN: ${EXTERNAL_ACCOUNT_TOKEN}
+      TLS_CERT: /certs/external-account-app.crt
+      TLS_KEY: /certs/external-account-app.key
+    volumes:
+      - *ca
+      - ./certs/external-account-app.crt:/certs/external-account-app.crt:ro
+      - ./certs/external-account-app.key:/certs/external-account-app.key:ro
 
   # The only holder of the private key; writes transaction files to its own volume.
   settlement-app:
@@ -138,8 +170,10 @@ services:
     environment:
       BROKER_URL: https://broker:8080
       BROKER_CA: /certs/ca.crt
-      IDENTITY_URL: http://identity:3000
+      IDENTITY_URL: https://identity:3000
       SESSION_CHECK_TOKEN: ${SESSION_CHECK_TOKEN}
+      TLS_CERT: /certs/settlement-app.crt
+      TLS_KEY: /certs/settlement-app.key
       RUST_LOG: ${RUST_LOG:-info}
       OUTBOX_DIR: /outbox
       OUTBOX_KEEP_DAYS: ${OUTBOX_KEEP_DAYS:-14}
@@ -158,6 +192,8 @@ services:
     volumes:
       - outbox:/outbox
       - *ca
+      - ./certs/settlement-app.crt:/certs/settlement-app.crt:ro
+      - ./certs/settlement-app.key:/certs/settlement-app.key:ro
     networks: [apps, correspondent]
     depends_on:
       - broker
@@ -194,9 +230,16 @@ services:
       SESSION_CHECK_TOKEN: ${SESSION_CHECK_TOKEN}
       # Only while a token is changed (README: Rotating tokens).
       SESSION_CHECK_TOKEN_OLD: ${SESSION_CHECK_TOKEN_OLD:-}
+      # Only the Bank reaches the pages, and it sets X-Forwarded-For to the browser's
+      # address: the sign-in limits use it.
+      BEHIND_PROXY: "true"
+      TLS_CERT: /certs/identity.crt
+      TLS_KEY: /certs/identity.key
       RUST_LOG: ${RUST_LOG:-info}
     volumes:
       - *ca
+      - ./certs/identity.crt:/certs/identity.crt:ro
+      - ./certs/identity.key:/certs/identity.key:ro
     networks: [apps, data]
     depends_on:
       identity-migrate:

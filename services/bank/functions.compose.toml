@@ -4,7 +4,7 @@
 [[function]]
 name = "Identity"
 prefix = "/identity"
-url = "http://identity:3000"
+url = "https://identity:3000"
 slug = "users"
 description = "Your account, where you're signed in, and your password."
 links = [{ label = "Your account", href = "/identity/account" }]
@@ -16,7 +16,7 @@ sets_cookies = true
 [[function]]
 name = "Account Management"
 prefix = "/accounts"
-url = "http://account-app:3000"
+url = "https://account-app:3000"
 slug = "accounts"
 summary = "/accounts/summary.json"
 description = "Your accounts at this Bank, and the accounts at other banks you move money to and from."
@@ -29,7 +29,7 @@ old_hosts = ["accounts.localhost"]
 [[function]]
 name = "Funds Transfer"
 prefix = "/money/transfers"
-url = "http://instruction-app:3000"
+url = "https://instruction-app:3000"
 slug = "transfers"
 description = "Move money between your accounts, or pay someone at this Bank, another bank or abroad."
 # Payments and transfers together. It replaced the Payments and Transfers apps, and was
@@ -40,7 +40,7 @@ old_prefixes = ["/money/payments", "/money/instructions"]
 [[function]]
 name = "Bill Payment"
 prefix = "/money/bill-payments"
-url = "http://instruction-app:3000"
+url = "https://instruction-app:3000"
 slug = "bill-payments"
 description = "Pay your bills from your accounts at this Bank, and add the bills and billers you pay."
 links = [
@@ -52,7 +52,7 @@ links = [
 [[function]]
 name = "Money"
 prefix = "/money"
-url = "http://money-app:3000"
+url = "https://money-app:3000"
 slug = "money"
 summary = "/money/summary.json"
 # Admins only: users reach what's theirs from Account Management and Funds Transfer.
@@ -70,7 +70,7 @@ old_hosts = ["money.localhost"]
 [[function]]
 name = "Disbursements"
 prefix = "/money/disbursements"
-url = "http://instruction-app:3000"
+url = "https://instruction-app:3000"
 card = false
 
 [[function]]
@@ -78,22 +78,22 @@ name = "External accounts"
 prefix = "/accounts/external"
 # Under Money until change request 2: users don't see Money.
 old_prefixes = ["/money/accounts"]
-url = "http://external-account-app:3000"
+url = "https://external-account-app:3000"
 card = false
 
 [[function]]
 name = "Settlement"
 prefix = "/money/settlement"
-url = "http://settlement-app:3000"
+url = "https://settlement-app:3000"
 card = false
 old_hosts = ["settlement.localhost"]
 
-# The React frontend (frontend/, compose.yaml): its nginx, and the pages it draws (exact
+# The React frontend (frontend/, compose.yaml): its nginx over HTTPS, and the pages it draws (exact
 # paths, where a :name segment stands for any one segment). A GET for one is the
 # frontend's shell, after the session check. The components draw no pages of their own
 # (only their JSON APIs), so every page must be listed here.
 [web]
-url = "http://frontend:8080"
+url = "https://frontend:8443"
 pages = [
   "/",
   "/web-check",
