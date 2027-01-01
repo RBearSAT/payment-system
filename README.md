@@ -1191,7 +1191,7 @@ service is given it.
 | Ingress → Bank, frontend (Kubernetes) | HTTPS with each one's own certificate; Traefik trusts only `ca.crt` and checks the name (`k8s/traefik-backend-tls.yaml`) |
 | Bank → components, Identity, frontend | HTTPS, trusting only `ca.crt` (`BROKER_CA`) and checking the name |
 | components → Broker | HTTPS (`broker.crt`), trusting only `ca.crt`; no plain-HTTP fallback. This hop carries the tokens and sealed numbers, and full numbers while an account is opened |
-| Broker, Identity → Postgres | `sslmode=verify-full` against `ca.crt` (`db.crt`). Postgres refuses any network connection without TLS (`k8s/postgres/pg_hba.conf`) |
+| Broker, Identity → Postgres | `sslmode=verify-full` against `ca.crt` (`db.crt`). Postgres refuses any network connection without TLS, and any local connection without a password (`k8s/postgres/pg_hba.conf`) |
 | Broker, Settlement app → correspondent | HTTPS (`correspondent-mock.crt`), trusting only `ca.crt`. This hop carries the files abroad, with full account numbers |
 | browser → Bank (Compose) | plain HTTP, published on 127.0.0.1 only: it never leaves your machine |
 
@@ -1320,7 +1320,7 @@ anywhere at run time. The regression builds the same Postgres image.
 
 ```bash
 # First time only: settings, keys and certificates
-cp k8s/secrets.env.example k8s/secrets.env       # set POSTGRES_PASSWORD, BROKER_DB_PASSWORD
+cp k8s/secrets.env.example k8s/secrets.env       # set POSTGRES_PASSWORD, HEALTHCHECK_PASSWORD, BROKER_DB_PASSWORD
 cargo run -p settlement-app -- keygen             # split its sections between these files:
 cp k8s/broker-keys.env.example k8s/broker-keys.env
 cp k8s/web-keys.env.example k8s/web-keys.env
@@ -1346,7 +1346,8 @@ After changing code, rebuild and restart:
 docker compose build                                       # or one service: docker compose build broker
 kubectl -n payment-system rollout restart deploy/broker    # restart whichever you rebuilt
 kubectl -n payment-system logs -f deploy/broker            # follow logs
-kubectl -n payment-system exec -it db-0 -- psql -U payments payments   # SQL shell
+# A local connection needs the admin password. The pod's environment has it.
+kubectl -n payment-system exec -it db-0 -- sh -c 'PGPASSWORD="$POSTGRES_PASSWORD" exec psql -U "$POSTGRES_USER" "$POSTGRES_DB"'
 kubectl delete -k k8s/                                     # remove it all, INCLUDING the database volume
 ```
 

@@ -54,6 +54,9 @@ EXE = ".exe" if os.name == "nt" else ""
 WORK = ""  # a temporary directory, set in main()
 DB_PORT = int(os.environ.get("REGRESSION_DB_PORT", "55433"))
 DB_CONTAINER = f"paysys-regression-{os.getpid()}"
+# The regression database's passwords. Not production secrets.
+DB_PASSWORD = "regress"
+HEALTH_PASSWORD = "regress-health-check"
 DB_URL = ""  # set in boot(): the Broker's own role (broker), TLS verified against our CA
 ADMIN_URL = ""  # set in main(): the database admin (a superuser), for `broker migrate` only
 BROKER_DB_PASSWORD = ""
@@ -449,8 +452,9 @@ def acct_status(account, status, user="alice"):
 
 
 def psql(sql):
-    out = subprocess.run(["docker", "exec", DB_CONTAINER, "psql", "-U", "payments", "payments",
-                          "-tAc", sql], capture_output=True, text=True, encoding="utf-8")
+    out = subprocess.run(["docker", "exec", "-e", f"PGPASSWORD={DB_PASSWORD}", DB_CONTAINER, "psql",
+                          "-U", "payments", "payments", "-tAc", sql],
+                         capture_output=True, text=True, encoding="utf-8")
     if out.returncode != 0:
         raise RuntimeError(out.stderr)
     return out.stdout.strip()
@@ -918,8 +922,9 @@ MIGRATIONS = os.path.join(REPO, "services", "broker", "migrations")
 
 
 def psql_in(db, sql=None, stdin=None):
-    out = subprocess.run(["docker", "exec", "-i", DB_CONTAINER, "psql", "-U", "payments", db,
-                          "-v", "ON_ERROR_STOP=1", "-tAq"] + (["-c", sql] if sql else []),
+    out = subprocess.run(["docker", "exec", "-i", "-e", f"PGPASSWORD={DB_PASSWORD}", DB_CONTAINER,
+                          "psql", "-U", "payments", db, "-v", "ON_ERROR_STOP=1", "-tAq"]
+                         + (["-c", sql] if sql else []),
                          input=stdin, capture_output=True, text=True, encoding="utf-8")
     if out.returncode != 0:
         raise RuntimeError(out.stderr)
@@ -1092,8 +1097,9 @@ def identity_cmd(args, env, stdin=None):
 
 def ipsql(sql):
     """psql as the admin, in Identity's database."""
-    out = subprocess.run(["docker", "exec", DB_CONTAINER, "psql", "-U", "payments", "identity",
-                          "-tAc", sql], capture_output=True, text=True, encoding="utf-8")
+    out = subprocess.run(["docker", "exec", "-e", f"PGPASSWORD={DB_PASSWORD}", DB_CONTAINER, "psql",
+                          "-U", "payments", "identity", "-tAc", sql],
+                         capture_output=True, text=True, encoding="utf-8")
     if out.returncode != 0:
         raise RuntimeError(out.stderr)
     return out.stdout.strip()
@@ -1185,19 +1191,33 @@ def start_db():
                    check=True, stdout=subprocess.DEVNULL)
     pg = os.path.join(REPO, "k8s", "postgres")
     subprocess.run(["docker", "run", "-d", "--rm", "--name", DB_CONTAINER, "-e", "POSTGRES_USER=payments",
-                    "-e", "POSTGRES_PASSWORD=regress", "-e", "POSTGRES_DB=payments",
+                    "-e", f"POSTGRES_PASSWORD={DB_PASSWORD}", "-e", "POSTGRES_DB=payments",
+                    "-e", f"HEALTHCHECK_PASSWORD={HEALTH_PASSWORD}",
                     "-v", f"{os.path.join(CERTS, 'db.crt')}:/certs/db.crt:ro",
                     "-v", f"{os.path.join(CERTS, 'db.key')}:/certs/db.key:ro",
                     "-v", f"{pg}:/etc/postgresql-custom:ro",
                     "--entrypoint", "sh",
                     "-p", f"{DB_PORT}:5432", PG_IMAGE, "/etc/postgresql-custom/start-postgres.sh"],
                    check=True, stdout=subprocess.DEVNULL)
-    for _ in range(60):
+    for _ in range(90):
         # Query over TCP (with TLS and the password: that's all pg_hba.conf allows): the
         # image restarts once during its first start, and only listens on TCP after that.
-        if subprocess.run(["docker", "exec", "-e", "PGPASSWORD=regress", DB_CONTAINER, "psql",
-                           "host=127.0.0.1 user=payments dbname=payments sslmode=require",
-                           "-tAc", "SELECT 1"], capture_output=True).returncode == 0:
+        # The health-check role is created once that server is up.
+        admin = subprocess.run(["docker", "exec", "-e", f"PGPASSWORD={DB_PASSWORD}", DB_CONTAINER, "psql",
+                                "host=127.0.0.1 user=payments dbname=payments sslmode=require",
+                                "-tAc", "SELECT 1"], capture_output=True).returncode == 0
+        health = subprocess.run(["docker", "exec", "-e", f"PGPASSWORD={HEALTH_PASSWORD}", DB_CONTAINER,
+                                 "psql", "-U", "healthcheck", "-d", "postgres", "--no-password",
+                                 "-tAc", "SELECT 1"], capture_output=True, text=True, encoding="utf-8")
+        if admin and health.returncode == 0 and health.stdout.strip() == "1":
             return
+        running = subprocess.run(["docker", "inspect", "-f", "{{.State.Running}}", DB_CONTAINER],
+                                 capture_output=True, text=True, encoding="utf-8")
+        if running.returncode != 0 or running.stdout.strip() != "true":
+            logs = subprocess.run(["docker", "logs", DB_CONTAINER], capture_output=True, text=True,
+                                  encoding="utf-8", errors="replace")
+            raise RuntimeError("Postgres exited before it was ready\n" + (logs.stdout + logs.stderr)[-2000:])
         time.sleep(1)
-    raise RuntimeError("Postgres didn't start")
+    logs = subprocess.run(["docker", "logs", DB_CONTAINER], capture_output=True, text=True,
+                          encoding="utf-8", errors="replace")
+    raise RuntimeError("Postgres didn't start\n" + (logs.stdout + logs.stderr)[-2000:])

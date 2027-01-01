@@ -8,7 +8,8 @@ from .. import harness as H  # noqa: F401
 def leak_tests(outbox):
     start("No plain numbers outside the files")
     for db, label in (("payments", "database dump has none"), ("legacy", "... nor does the migrated one's")):
-        dump = subprocess.run(["docker", "exec", DB_CONTAINER, "pg_dump", "-U", "payments", db],
+        dump = subprocess.run(["docker", "exec", "-e", f"PGPASSWORD={DB_PASSWORD}", DB_CONTAINER,
+                               "pg_dump", "-U", "payments", db],
                               capture_output=True, text=True, encoding="utf-8").stdout
         found = [p for p in PLAIN if p in dump]
         check(label, dump and not found, str(found))
